@@ -298,3 +298,51 @@ async fn live_socket_rejects_input_until_takeover() {
     }
     let _ = Node::default();
 }
+
+async fn mcp_post(c: &reqwest::Client, base: &str, sid: Option<&str>, body: serde_json::Value) -> (reqwest::header::HeaderMap, serde_json::Value) {
+    let mut rq = c.post(format!("{base}/mcp")).bearer_auth(OWNER).header("accept", "application/json, text/event-stream").json(&body);
+    if let Some(s) = sid {
+        rq = rq.header("mcp-session-id", s);
+    }
+    let resp = rq.send().await.unwrap();
+    let headers = resp.headers().clone();
+    let text = resp.text().await.unwrap();
+    // The reply is a one-event SSE stream; take the last `data:` line, or plain JSON.
+    let data = text.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim).filter(|l| l.starts_with('{')).last().map(String::from).unwrap_or(text);
+    (headers, serde_json::from_str(&data).unwrap_or(serde_json::Value::Null))
+}
+
+#[tokio::test]
+async fn mcp_over_http_initialize_lists_tools_and_refuses_password_type() {
+    let r = chromium();
+    r.shared[&Engine::Chromium].snapshot.lock().unwrap().nodes = vec![Node { reference: Some("e1".into()), tag: "input".into(), input_type: Some("password".into()), role: "textbox".into(), ..Default::default() }];
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = router(r.state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let c = reqwest::Client::new();
+
+    let unauth = c.post(format!("{base}/mcp")).header("accept", "application/json, text/event-stream").json(&serde_json::json!({})).send().await.unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    let init = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}});
+    let (h, v) = mcp_post(&c, &base, None, init).await;
+    let sid = h.get("mcp-session-id").expect("session id header").to_str().unwrap().to_string();
+    assert!(v["result"]["serverInfo"].is_object(), "{v}");
+    mcp_post(&c, &base, Some(&sid), serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await;
+
+    let (_, v) = mcp_post(&c, &base, Some(&sid), serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).await;
+    let names: Vec<&str> = v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for want in ["session_open", "type", "screenshot", "handoff"] {
+        assert!(names.contains(&want), "{want} missing in {names:?}");
+    }
+
+    let call = |id: u32, name: &str, args: serde_json::Value| serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
+    let (_, v) = mcp_post(&c, &base, Some(&sid), call(3, "session_open", serde_json::json!({"engine": "chromium", "purpose": "test", "policy": "act"}))).await;
+    let text = v["result"]["content"][0]["text"].as_str().unwrap().to_string();
+    let session = text.split("session: ").nth(1).unwrap().lines().next().unwrap().to_string();
+    let (_, v) = mcp_post(&c, &base, Some(&sid), call(4, "type", serde_json::json!({"session": session, "ref": "e1", "text": "hunter2"}))).await;
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    assert!(v.to_string().contains("handoff"), "{v}");
+    assert!(!r.shared[&Engine::Chromium].log.lock().unwrap().iter().any(|l| l.contains("type")));
+}

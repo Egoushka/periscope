@@ -103,7 +103,7 @@ pub fn router(st: AppState) -> Router {
         .layer(middleware::from_fn_with_state(st.clone(), require_auth));
     let index = st.wwwroot.join("index.html");
     let statics = ServeDir::new(&st.wwwroot).fallback(ServeFile::new(index));
-    Router::new().route("/healthz", get(|| async { "ok" })).nest("/api", api).fallback_service(statics).with_state(st)
+    Router::new().route("/healthz", get(|| async { "ok" })).nest("/api", api).fallback_service(statics).with_state(st.clone()).merge(crate::mcp::router(st.manager.clone(), st.auth.clone()))
 }
 
 async fn stats() -> Json<serde_json::Value> {
