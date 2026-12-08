@@ -266,7 +266,7 @@
     let hit = null;
     for (const o of el.options) if (o.value === value) { hit = o; break; }
     if (!hit) for (const o of el.options) if (collapse(o.textContent) === value) { hit = o; break; }
-    if (!hit) throw new Error('NO_OPTION ' + value);
+    if (!hit) throw new Error('NO_OPTION');
     setValue(el, hit.value);
     hit.selected = true;
     fire(el, 'input');

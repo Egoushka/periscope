@@ -149,3 +149,24 @@ async fn no_token_sends_no_authorization() {
 fn token_is_not_in_debug_output() {
     assert!(!format!("{:?}", with_token(Some("s3cret"))).contains("s3cret"));
 }
+
+#[test]
+fn walker_errors_name_a_ref_never_a_value() {
+    for line in include_str!("../js/walker.js").lines().filter(|l| l.contains("throw new Error(")) {
+        let tail = line.split("throw new Error(").nth(1).unwrap();
+        for tainted in ["value", "text", "key", "label"] {
+            assert!(!tail.contains(&format!("+ {tainted}")), "a walker error echoes {tainted}: {line}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn driver_errors_do_not_echo_what_the_caller_sent() {
+    let fake = start(cdp_handler(|_| Ok(json!(false)))).await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let p = b.default_context().new_page().await.unwrap();
+    let e = p.wait_for_text("hunter2-secret", Duration::from_millis(50)).await.unwrap_err();
+    assert!(!e.to_string().contains("hunter2"), "{e}");
+    let e = p.key("Bogus+hunter2").await.unwrap_err();
+    assert!(!e.to_string().contains("hunter2"), "{e}");
+}

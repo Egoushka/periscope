@@ -880,6 +880,32 @@ async fn agent_tier_reads_nothing_while_the_person_drives_and_never_the_query() 
 }
 
 #[tokio::test]
+async fn agent_tier_reads_no_action_log_while_the_person_drives_or_a_handoff_is_pending() {
+    let r = chromium();
+    let (_, v) = json(&r.state, "POST", "/api/sessions", Some(AGENT), Some(open_body("read"))).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    r.state.manager.record(&id, "agent", "navigate", "https://shop.example/pay", "ok").await.unwrap();
+    let log = |tok: &'static str| {
+        let (st, uri) = (r.state.clone(), format!("/api/sessions/{id}/actions"));
+        async move { json(&st, "GET", &uri, Some(tok), None).await }
+    };
+    let (s, body) = log(AGENT).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.to_string().contains("shop.example"));
+
+    let who = periscope::manager::Who::owner();
+    r.state.manager.request_handoff(&who, &id, "type the card", None, "t").await.unwrap();
+    let (s, body) = log(AGENT).await;
+    assert_eq!(s, StatusCode::CONFLICT, "pending hand-off: {body}");
+    assert!(!body.to_string().contains("shop.example"));
+    assert_eq!(log(OWNER).await.0, StatusCode::OK);
+
+    assert_eq!(json(&r.state, "POST", &format!("/api/sessions/{id}/takeover"), Some(OWNER), None).await.0, StatusCode::OK);
+    assert_eq!(log(AGENT).await.0, StatusCode::CONFLICT, "the person drives");
+    assert_eq!(log(OWNER).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn handoff_notification_goes_to_the_operator_only_for_the_operators_own_sessions() {
     let hits = Arc::new(Mutex::new(Vec::<String>::new()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

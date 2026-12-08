@@ -284,8 +284,12 @@ impl Mcp {
 
     pub async fn navigate(&self, c: &Caller, p: NavigateP) -> Out {
         let (page, _) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
+        let mut refused = false;
         let r = async {
-            self.m.guard_navigate(&p.url).await.map_err(|e| format!("navigation refused: {e}"))?;
+            if let Err(e) = self.m.guard_navigate(&p.url).await {
+                refused = true;
+                return Err(format!("navigation refused: {e}"));
+            }
             if let Err(e) = page.goto(&p.url).await {
                 let blocked = self.m.blocked_note(&p.session).await.ok().flatten();
                 return Err(blocked.map_or(e.to_string(), |b| format!("{e}\n{b}")));
@@ -304,8 +308,10 @@ impl Mcp {
             Ok(out)
         }
         .await;
-        // Query strings carry reset tokens and search terms; the trail keeps origin and path only.
-        self.after_write(&p.session, c, "navigate", &crate::handoff::origin_path(&p.url), r).await
+        // Query strings carry reset tokens and search terms; the trail keeps origin and path only. A target the guard
+        // refused is not written at all: it may be an internal name or address the agent was probing.
+        let target = if refused { "refused target".to_string() } else { crate::handoff::origin_path(&p.url) };
+        self.after_write(&p.session, c, "navigate", &target, r).await
     }
 
     pub async fn snapshot(&self, c: &Caller, p: SnapshotP) -> Out {
@@ -727,6 +733,19 @@ mod tests {
         let page = m.page(&Who::owner(), &id).await.unwrap();
         assert_eq!(page.url().await.unwrap(), "");
         assert!(page.take_blocked().is_empty(), "the fake driver saw a request");
+    }
+
+    #[tokio::test]
+    async fn a_refused_navigation_names_no_address_and_no_internal_name() {
+        let (_m, mcp, _d) = setup();
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        for (url, leak) in [("http://10.9.8.7:8123/", "10.9.8"), ("http://[::ffff:127.0.0.1]/", "127.0"), ("http://chromium:9222/json", "chromium"), ("http://box.localhost/", "box.localhost"), ("http://2130706433/", "2130706433")] {
+            let e = format!("{:?}", mcp.navigate(&owner(), NavigateP { session: id.clone(), url: url.into() }).await.unwrap_err());
+            assert!(e.contains("refused") || e.contains("not reachable"), "{e}");
+            assert!(!e.contains(leak) && !e.contains("8123"), "{url}: {e}");
+        }
+        let log = format!("{:?}", _m.actions(&Who::owner(), &id).await.unwrap());
+        assert!(!log.contains("10.9.8") && !log.contains("box.localhost"), "{log}");
     }
 
     fn tree() -> Vec<Node> {

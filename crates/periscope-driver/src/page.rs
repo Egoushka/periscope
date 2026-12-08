@@ -198,7 +198,7 @@ impl Page {
         self.inner.state.lock().unwrap().layout = None;
         let r = self.cdp("Page.navigate", json!({"url": url})).await?;
         if let Some(err) = r["errorText"].as_str().filter(|e| !e.is_empty()) {
-            return Err(Error::protocol(format!("navigation to {url} failed: {err}")));
+            return Err(Error::protocol(format!("navigation failed: {err}")));
         }
         if r.get("loaderId").is_none() {
             return Ok(()); // same-document navigation: no load event follows
@@ -504,10 +504,10 @@ impl Page {
     }
 
     pub async fn wait_for_text(&self, text: &str, timeout: Duration) -> Result<()> {
-        self.poll_until(&format!("text {text:?}"), timeout, "hasText", text).await
+        self.poll_until("text", timeout, "hasText", text).await
     }
     pub async fn wait_for_ref(&self, reference: &str, timeout: Duration) -> Result<()> {
-        self.poll_until(&format!("ref {reference}"), timeout, "has", reference).await
+        self.poll_until("ref", timeout, "has", reference).await
     }
 
     pub async fn back(&self) -> Result<()> {

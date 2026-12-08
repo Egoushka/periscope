@@ -62,6 +62,15 @@ impl NetPolicy {
 /// Names the engines answer to inside the compose network; their debugging ports are unauthenticated.
 pub const ENGINE_SERVICE_NAMES: [&str; 4] = ["chromium", "firefox", "moli", "lightpanda"];
 
+const REFUSED_ADDRESS: &str = "a non-public address is not reachable";
+const REFUSED_NAME: &str = "an internal name is not reachable";
+const REFUSED_UNREADABLE: &str = "the address cannot be read";
+
+/// Names that mean this machine on any resolver: the browser resolves them to loopback itself.
+fn is_loopback_name(d: &str) -> bool {
+    d == "localhost" || d.ends_with(".localhost") || matches!(d, "localhost.localdomain" | "ip6-localhost" | "ip6-loopback")
+}
+
 /// False for every address that is not a routable public unicast one, including IPv4 forms inside IPv6.
 pub fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
@@ -146,24 +155,32 @@ impl NetGuard {
         self.exempt.iter().any(|(h, _)| *h == host)
     }
 
-    /// No DNS: refuses non-public IP literals and engine service names. Used for page-initiated requests and redirect hops.
+    /// No DNS: refuses non-public IP literals (the URL parser has already folded decimal, hex, octal and IPv4-mapped
+    /// forms into one), loopback names and engine service names. Used for page-initiated requests (WebSocket
+    /// upgrades included, where the engine reports them) and redirect hops. The text never names the address,
+    /// so a refusal cannot be used to map the internal network.
     pub fn check_request(&self, url: &str) -> Result<(), String> {
-        let Ok(u) = Url::parse(url) else { return Ok(()) };
+        let Ok(u) = Url::parse(url) else { return Err(REFUSED_UNREADABLE.into()) };
         let port = u.port_or_known_default();
         match u.host() {
-            Some(Host::Ipv4(ip)) if !is_public_ip(IpAddr::V4(ip)) && !self.exempt_for(&ip.to_string(), port) => Err(format!("{ip} is a non-public address")),
-            Some(Host::Ipv6(ip)) if !is_public_ip(IpAddr::V6(ip)) && !self.exempt_for(&ip.to_string(), port) => Err(format!("{ip} is a non-public address")),
+            Some(Host::Ipv4(ip)) if !is_public_ip(IpAddr::V4(ip)) && !self.exempt_for(&ip.to_string(), port) => Err(REFUSED_ADDRESS.into()),
+            Some(Host::Ipv6(ip)) if !is_public_ip(IpAddr::V6(ip)) && !self.exempt_for(&ip.to_string(), port) => Err(REFUSED_ADDRESS.into()),
             Some(Host::Domain(d)) => {
                 let d = d.trim_end_matches('.').to_ascii_lowercase();
-                let svc = ENGINE_SERVICE_NAMES.iter().any(|n| *n == d) || self.services.contains(&d);
-                if svc && !self.exempt_for(&d, port) {
-                    Err(format!("{d} is an engine service"))
+                let internal = is_loopback_name(&d) || ENGINE_SERVICE_NAMES.iter().any(|n| *n == d) || self.services.contains(&d);
+                if internal && !self.exempt_for(&d, port) {
+                    Err(REFUSED_NAME.into())
                 } else {
                     Ok(())
                 }
             }
             _ => Ok(()),
         }
+    }
+
+    /// True when `check_request` would refuse this URL as internal, so a caller can show a note without the address.
+    pub fn is_internal(&self, url: &str) -> bool {
+        self.check_request(url).is_err()
     }
 
     /// Scheme, literal and service-name rules, then DNS: every resolved address must be public.
@@ -180,9 +197,9 @@ impl NetGuard {
         if let Some(Host::Domain(d)) = u.host() {
             if !self.exempt_for(d, u.port_or_known_default()) {
                 let port = u.port_or_known_default().unwrap_or(80);
-                let addrs = tokio::net::lookup_host((d.trim_end_matches('.'), port)).await.map_err(|e| format!("cannot resolve {d}: {e}"))?;
-                if let Some(a) = addrs.map(|a| a.ip()).find(|ip| !is_public_ip(*ip)) {
-                    return Err(format!("{d} resolves to non-public address {a}"));
+                let addrs = tokio::net::lookup_host((d.trim_end_matches('.'), port)).await.map_err(|_| "the name cannot be resolved".to_string())?;
+                if addrs.map(|a| a.ip()).any(|ip| !is_public_ip(ip)) {
+                    return Err("the name resolves to a non-public address".into());
                 }
             }
         }
@@ -255,6 +272,45 @@ mod tests {
         assert!(g.check_request("http://127.0.0.1:8081/").is_err());
         assert!(g.check_request("http://[::1]:5/").is_ok());
         assert!(NetGuard::default().with_services(["engine-a".to_string()]).check_request("http://engine-a/").is_err());
+    }
+
+    #[test]
+    fn loopback_names_and_every_literal_notation_are_refused_for_each_request() {
+        let g = NetGuard::default().with_services(["periscope-engine".to_string()]);
+        for u in [
+            "http://localhost/", "ws://localhost:9224/session", "http://LocalHost./", "http://localhost.:9224/", "http://a.localhost/", "wss://x.y.localhost:9224/",
+            "http://localhost.localdomain/", "http://ip6-localhost/", "http://ip6-loopback/", "http://\u{ff4c}ocalhost/", "http://%6c%6f%63%61%6c%68%6f%73%74/",
+            "ws://127.0.0.1:9224/session", "ws://127.1/", "ws://2130706433/", "ws://0x7f000001/", "ws://0x7f.0.0.1/", "ws://017700000001/", "ws://0177.0.0.1/",
+            "ws://[::1]:9224/", "ws://[0:0:0:0:0:0:0:1]/", "ws://[::ffff:127.0.0.1]/", "ws://[::ffff:7f00:1]/", "ws://[::127.0.0.1]/", "ws://0.0.0.0:9224/", "ws://[::]/",
+            "ws://chromium:9224/", "ws://FIREFOX/", "ws://moli:9224/", "ws://lightpanda./", "ws://periscope-engine:9224/",
+            "not a url",
+        ] {
+            assert!(g.check_request(u).is_err(), "{u}");
+        }
+        for u in ["https://example.com/", "wss://example.com/socket", "https://notlocalhost.example/", "https://localhost.example/", "http://1.1.1.1/"] {
+            assert!(g.check_request(u).is_ok(), "{u}");
+        }
+    }
+
+    #[test]
+    fn the_filter_a_page_request_meets_refuses_loopback_before_the_lists_are_read() {
+        let p = pol(&[], &[]);
+        assert!(p.check("ws://localhost:9224/session").is_err());
+        assert!(p.check("http://a.localhost/").is_err());
+        assert!(p.check("ws://[::ffff:7f00:1]:9224/").is_err());
+    }
+
+    #[test]
+    fn a_refusal_names_no_address_and_no_host() {
+        let g = NetGuard::default();
+        for u in ["http://10.1.2.3:8080/x", "http://[fd12::7]/", "http://2130706433/", "http://chromium:9222/", "http://secret-box.localhost/"] {
+            let why = g.check_request(u).unwrap_err();
+            for leak in ["10.1.2.3", "fd12", "127.0.0.1", "2130706433", "chromium", "secret-box", "8080"] {
+                assert!(!why.contains(leak), "{u}: {why}");
+            }
+            assert!(g.is_internal(u));
+        }
+        assert!(!g.is_internal("https://example.com/"));
     }
 
     #[tokio::test]

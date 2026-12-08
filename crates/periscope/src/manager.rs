@@ -567,7 +567,11 @@ impl Manager {
 
     pub async fn actions(&self, who: &Who, id: &str) -> Result<Vec<Entry>, ManagerError> {
         let sessions = self.sessions.lock().await;
-        Ok(visible(&sessions, id, who)?.audit.entries().to_vec())
+        let s = visible(&sessions, id, who)?;
+        if who.tier == Caller::Agent && !s.handoff.agent_may_act() {
+            return Err(ManagerError::Conflict(format!("the session is {:?}; the agent may read its log only while it drives", s.handoff.state())));
+        }
+        Ok(s.audit.entries().to_vec())
     }
 
     pub async fn record(&self, id: &str, actor: &str, tool: &str, summary: &str, outcome: &str) -> Result<(), ManagerError> {
@@ -726,7 +730,8 @@ impl Manager {
         }
         let mut shown = Vec::new();
         for u in &urls {
-            let o = handoff::origin_path(u);
+            // A page chose these targets: an internal one must not tell the agent or the log what exists there.
+            let o = if self.guard.is_internal(u) { "an internal address".to_string() } else { handoff::origin_path(u) };
             s.audit.record("policy", "blocked_request", &o, "blocked");
             if !shown.contains(&o) {
                 shown.push(o);

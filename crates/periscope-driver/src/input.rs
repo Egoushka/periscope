@@ -54,12 +54,12 @@ pub(crate) fn parse_key(spec: &str) -> Result<(Mods, String)> {
             "shift" => mods.shift = true,
             "alt" | "option" => mods.alt = true,
             "meta" | "cmd" | "command" | "super" => mods.meta = true,
-            _ => return Err(Error::Unsupported(format!("unknown modifier {head} in key {spec}"))),
+            _ => return Err(Error::Unsupported("unknown modifier in key".to_string())),
         }
         rest = tail;
     }
     if rest.is_empty() {
-        return Err(Error::Unsupported(format!("empty key in {spec:?}")));
+        return Err(Error::Unsupported("empty key".to_string()));
     }
     Ok((mods, canonical(rest)))
 }

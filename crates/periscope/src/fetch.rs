@@ -443,8 +443,8 @@ impl reqwest::dns::Resolve for GuardedResolver {
             let host = name.as_str().to_string();
             let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
             if !guard.exempt_name(&host) {
-                if let Some(a) = addrs.iter().find(|a| !is_public_ip(a.ip())) {
-                    return Err(format!("{host} resolves to non-public address {}", a.ip()).into());
+                if addrs.iter().any(|a| !is_public_ip(a.ip())) {
+                    return Err("the name resolves to a non-public address".into());
                 }
             }
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
@@ -506,7 +506,7 @@ impl FetchPage {
             return Err(FetchError::Scheme);
         }
         self.guard.check_request(u.as_str()).map_err(FetchError::Refused)?;
-        let mut resp = self.client.get(u).send().await.map_err(|e| FetchError::Http(error_chain(&e)))?;
+        let mut resp = self.client.get(u).send().await.map_err(|e| FetchError::Http(error_chain(&e.without_url())))?;
         if resp.status().is_redirection() && resp.headers().contains_key("location") {
             return Err(FetchError::Refused("redirect to an unsupported target".into()));
         }
@@ -517,7 +517,7 @@ impl FetchPage {
         let final_url = resp.url().clone();
         let is_html = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).map(|c| c.contains("html")).unwrap_or(true);
         let mut bytes = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|e| FetchError::Http(error_chain(&e)))? {
+        while let Some(chunk) = resp.chunk().await.map_err(|e| FetchError::Http(error_chain(&e.without_url())))? {
             if bytes.len() + chunk.len() > max {
                 return Err(FetchError::TooLarge(max));
             }

@@ -19,6 +19,7 @@ Three ways in, tried in this order:
 3. Cookie: `POST /api/login` `{"token": "<owner token>"}` sets `periscope_session` (HttpOnly, SameSite=Strict, Path=/, Secure behind `X-Forwarded-Proto: https`); the agent token cannot log in. Lifetime `PERISCOPE_LOGIN_SECS` (default 28800). `POST /api/logout` ends it; `GET /api/me` returns `{"tier":"owner"|"agent"}` or 401.
 
 Proxy and cookie callers are always Owner, and every non-GET request and WebSocket upgrade from them must carry an `Origin` whose host equals `Host` (or the host of `PERISCOPE_PUBLIC_URL` when set), else 403.
+- A live socket opened with a cookie sign-in closes when that sign-in ends (logout or expiry); input after that is dropped.
 
 ## REST + WS (UI and tests)
 - `GET /healthz` -> 200 `ok` ; `GET /api/stats` -> `{rssMb}` (control-plane process RSS) ; `GET /api/engines` `[{name, tier:"fetch"|"light"|"full", protocol, available, footprintMb|null}]`
@@ -47,6 +48,8 @@ Proxy and cookie callers are always Owner, and every non-GET request and WebSock
 - Saved profiles and action logs live under the person's data root (`/data/people/<person>/`); profile names are per person, and list, save, load and delete see only the caller's.
 - Making room for a new session may close only the caller's own idle sessions; when that is not enough the open is refused with the capacity error.
 - `GET /api/admin/people` (Admin, browser sign-in) returns per person the number of sessions and tokens and nothing else; anyone else gets 404.
+- A hand-off notification goes to the operator's notify URL only for sessions of the built-in person; other people's hand-offs send nothing there.
+- A saved profile records its person inside the encryption and loads for no one else; files from before this rule load only for the built-in person.
 
 ## Session ownership
 
@@ -72,6 +75,7 @@ No agent-supplied or page-initiated request may reach a non-public address or a 
 - Real engines: `navigate` refuses other schemes (file, chrome, about except about:blank, data, javascript, view-source), non-public IP literals, and names that resolve to non-public addresses, before the driver is called. Where the CDP Fetch filter is installed (Chromium family), it now always runs, so page-initiated requests to non-public IP literals and engine service names are denied by default.
 - Gap: Firefox (BiDi) has no request filter, so only the navigate-time check applies; redirects and subrequests of a Firefox page are not checked. Engines also resolve names themselves, so a hostname that resolves to a private address only on a later lookup, or in a subrequest, is not caught (the filter sees names, not addresses).
 - Local development and tests only: `PERISCOPE_ALLOW_PRIVATE_HOSTS` is a comma list of `host[:port]` exempt from these rules. Default empty.
+- The page filter refuses `localhost`, `*.localhost`, loopback literals in every notation, and the engine service names; on Chromium-family engines it does not see WebSocket upgrades, and Firefox has no page filter (the egress proxy closes both).
 
 ## Engine boundary
 
@@ -98,3 +102,5 @@ Closing or evicting a session also drops its stored snapshot and token state.
 - After a hand-off for a card or password, the page content is withheld from the agent and a screenshot returns no image.
 - The action log directory is mode 0700 and its files 0600; profile files and their directory likewise, and profile contents are age-encrypted.
 - New browser contexts deny geolocation, camera, microphone, notifications, clipboard access and downloads.
+- While the person drives or a hand-off is pending, an Agent-tier caller gets no snapshot, screenshot or action log, on REST as on MCP; the session view it sees carries origin and path only, never a query string.
+- Error text returned to a caller or written to the action log carries no typed or chosen value and no internal address or resolved IP.
