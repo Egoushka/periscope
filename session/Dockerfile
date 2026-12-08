@@ -102,10 +102,11 @@ ENV CHROMIUM_BIN=/opt/chromium/chrome-headless-shell \
     HOME=/home/engine
 
 # Fail the build when an engine cannot start: a missing shared library, or a binary that does not run.
+# Firefox loads its bundled libraries from its own directory, so the check must look there too.
 RUN set -eu; \
     for f in /opt/chromium/chrome-headless-shell /opt/firefox/firefox /opt/firefox/libxul.so \
              /usr/local/bin/moli /usr/local/bin/lightpanda /usr/local/bin/periscope-engined; do \
-      if ldd "$f" | grep 'not found'; then echo "missing shared library for $f" >&2; exit 1; fi; \
+      if LD_LIBRARY_PATH="$(dirname "$f")" ldd "$f" 2>&1 | grep 'not found'; then echo "missing shared library for $f" >&2; exit 1; fi; \
     done
 USER engine
 RUN set -eu; \
