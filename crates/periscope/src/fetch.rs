@@ -34,7 +34,8 @@ fn decode_entities(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let Some(end) = rest[..rest.len().min(12)].find(';') else {
+        // Bytes, not str: a 12-byte cut can land inside a multi-byte character.
+        let Some(end) = rest.as_bytes()[..rest.len().min(12)].iter().position(|b| *b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -458,6 +459,12 @@ impl FetchPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entity_scan_survives_multibyte_text() {
+        assert_eq!(decode_entities("&ééééééé"), "&ééééééé");
+        assert_eq!(decode_entities("a &amp; їїїїїї"), "a & їїїїїї");
+    }
 
     const PAGE: &str = r#"<!doctype html><html><head><title>Hi &amp; bye</title><style>p{}</style><script>var x="<a href=/no>";</script></head>
 <body><!-- c --><h1>Welcome</h1><p>Some <b>bold</b> text &lt;here&gt; &#65;</p>

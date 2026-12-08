@@ -369,6 +369,12 @@ impl Mcp {
         let limit = Duration::from_millis(p.timeout_ms.unwrap_or(10_000));
         let found = tokio::time::timeout(limit, async {
             loop {
+                // A withheld page must not answer "found" or "timed out": that leaks its text.
+                if let Ok(u) = page.url().await {
+                    if self.m.is_blocked(&p.session, &u).await.unwrap_or(true) {
+                        break;
+                    }
+                }
                 if let Ok(s) = page.snapshot().await {
                     let t = p.text.as_ref().is_none_or(|t| s.text().contains(t.as_str()));
                     let r = p.reference.as_ref().is_none_or(|r| s.find(r).is_some());

@@ -1,4 +1,4 @@
-//! Saved browser state, encrypted at rest with age. Our own envelope, not Playwright storageState.
+//! Saved browser state, encrypted at rest with age. Our own envelope, not a third-party storage-state format.
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
