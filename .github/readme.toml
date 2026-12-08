@@ -1,0 +1,13 @@
+# README system (Egoushka/ci readme-kit): the banner, the promise line and the demo are drawn from this file.
+name = "periscope"
+promise = "A browser that an AI agent drives over MCP while you watch the same session live, take over for a login or a captcha, and hand back."
+kind = "tool"
+tags = ["Rust", "MCP server", "CDP / WebDriver BiDi", "Angular UI"]
+
+[demo]
+title = "an agent reads a page over MCP; a private address is refused (real run, docs/demo.txt)"
+transcript = "docs/demo.txt"
+cols = 84
+
+[quickstart]
+image = "rust:1"

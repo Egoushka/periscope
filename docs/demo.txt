@@ -1,0 +1,16 @@
+$ tool session_open '{"purpose":"read a page","engine":"fetch"}' | tee session.txt
+session: c868da91fcdbcb2610ef0342f9e44224
+engine: fetch
+policy: Read
+state: Agent
+$ SESSION=$(sed -n 's/^session: //p' session.txt)
+$ tool navigate "{\"session\":\"$SESSION\",\"url\":\"https://example.com\"}"
+url: https://example.com/
+<untrusted-page-content>
+page https://example.com/
+title Example Domain
+This domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.
+
+</untrusted-page-content>
+$ tool navigate "{\"session\":\"$SESSION\",\"url\":\"http://127.0.0.1:8080/healthz\"}"
+navigation refused: a non-public address is not reachable
