@@ -50,3 +50,10 @@ With layout (nonzero `getBoundingClientRect`): CDP `Input.dispatch*`, BiDi `inpu
 - moli without `--layout` may report mock geometry; force `LayoutMode::Dom` if clicks miss.
 - Firefox needs `--remote-allow-hosts`/`--remote-allow-origins` for non-local connections.
 - Frames: same-origin iframes and open shadow roots are walked (`in_frame`); cross-origin iframes appear as an `iframe` node only. `pages()` for isolated contexts lists pages made through the handle.
+
+## Current limits
+
+- BiDi (Firefox) is a stub: `connect` returns `Error::Unsupported` until the BiDi client lands. CDP engines are complete.
+- The default context's `id()` is `"default"`; contexts from `new_context()` carry the browser's context id.
+- Raw input (`mouse_*`, `scroll`, `key_down`, `key_up`) needs real layout and returns `Error::Unsupported` on pages without geometry; use ref actions there.
+- Tests run against an in-process fake CDP server (`src/testutil.rs`); no real browser is exercised yet.

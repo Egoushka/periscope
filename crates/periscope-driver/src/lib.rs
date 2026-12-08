@@ -12,6 +12,11 @@ mod page;
 mod snapshot;
 mod types;
 
+#[cfg(test)]
+mod testutil;
+#[cfg(test)]
+mod tests;
+
 pub use browser::{connect, connect_with, Browser, Context};
 pub use engine::{Engine, Protocol};
 pub use error::{Error, Result};

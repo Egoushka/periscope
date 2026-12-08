@@ -1,0 +1,140 @@
+//! In-process fake browser endpoint for tests: a TCP listener that answers `/json/version` over HTTP
+//! and speaks the CDP/BiDi envelope over WebSocket. No real browser involved.
+
+#![allow(dead_code)]
+
+use std::sync::{Arc, Mutex};
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+
+#[derive(Debug, Clone)]
+pub struct Call {
+    pub method: String,
+    pub params: Value,
+    pub session: Option<String>,
+}
+
+pub enum Reply {
+    Ok(Value),
+    Err(i64, &'static str),
+    /// Never answer (timeout tests).
+    Silent,
+    /// Close the socket without answering.
+    Hangup,
+}
+
+impl Reply {
+    pub fn ok(v: Value) -> Reply {
+        Reply::Ok(v)
+    }
+}
+
+type Handler = dyn Fn(&Call) -> (Reply, Vec<Value>) + Send + Sync;
+
+pub struct Fake {
+    pub http: String,
+    pub ws: String,
+    pub calls: Arc<Mutex<Vec<Call>>>,
+    push: mpsc::UnboundedSender<String>,
+}
+
+impl Fake {
+    /// Sends a raw message to the connected client.
+    pub fn push(&self, v: Value) {
+        let _ = self.push.send(v.to_string());
+    }
+    /// A CDP event on a flat session.
+    pub fn event(&self, session: &str, method: &str, params: Value) {
+        self.push(json!({"method": method, "params": params, "sessionId": session}));
+    }
+    pub fn methods(&self) -> Vec<String> {
+        self.calls.lock().unwrap().iter().map(|c| c.method.clone()).collect()
+    }
+    pub fn calls_of(&self, method: &str) -> Vec<Call> {
+        self.calls.lock().unwrap().iter().filter(|c| c.method == method).cloned().collect()
+    }
+}
+
+pub async fn start(handler: impl Fn(&Call) -> (Reply, Vec<Value>) + Send + Sync + 'static) -> Fake {
+    let handler: Arc<Handler> = Arc::new(handler);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (ptx, prx) = mpsc::unbounded_channel::<String>();
+    let prx = Arc::new(tokio::sync::Mutex::new(prx));
+    let c2 = calls.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else { return };
+            let (h, c, p) = (handler.clone(), c2.clone(), prx.clone());
+            tokio::spawn(serve(sock, port, h, c, p));
+        }
+    });
+    Fake { http: format!("http://127.0.0.1:{port}"), ws: format!("ws://127.0.0.1:{port}/devtools/browser/fake"), calls, push: ptx }
+}
+
+async fn serve(mut sock: TcpStream, port: u16, handler: Arc<Handler>, calls: Arc<Mutex<Vec<Call>>>, push: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>) {
+    let mut peek = [0u8; 256];
+    let n = sock.peek(&mut peek).await.unwrap_or(0);
+    if String::from_utf8_lossy(&peek[..n]).starts_with("GET /json/version") {
+        let body = json!({"Browser": "HeadlessChrome/131.0.1", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/fake")}).to_string();
+        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let mut req = vec![0u8; 4096];
+        let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req).await;
+        let _ = sock.write_all(resp.as_bytes()).await;
+        let _ = sock.shutdown().await;
+        return;
+    }
+    let Ok(ws) = tokio_tungstenite::accept_async(sock).await else { return };
+    let (mut sink, mut stream) = ws.split();
+    let mut push = push.lock().await;
+    loop {
+        tokio::select! {
+            m = stream.next() => {
+                let Some(Ok(Message::Text(t))) = m else { return };
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                let call = Call { method: v["method"].as_str().unwrap_or("").into(), params: v["params"].clone(), session: v["sessionId"].as_str().map(str::to_string) };
+                calls.lock().unwrap().push(call.clone());
+                let (reply, events) = handler(&call);
+                let mut out = json!({"id": v["id"]});
+                if let Some(s) = &call.session { out["sessionId"] = json!(s); }
+                match reply {
+                    Reply::Ok(r) => out["result"] = r,
+                    Reply::Err(code, msg) => out["error"] = json!({"code": code, "message": msg}),
+                    Reply::Silent => continue,
+                    Reply::Hangup => return,
+                }
+                let _ = sink.send(Message::text(out.to_string())).await;
+                for e in events { let _ = sink.send(Message::text(e.to_string())).await; }
+            }
+            Some(p) = push.recv() => { let _ = sink.send(Message::text(p)).await; }
+        }
+    }
+}
+
+/// Handler for the browser-level calls every page test needs; `eval` answers `Runtime.evaluate`.
+pub fn cdp_handler(eval: impl Fn(&str) -> Result<Value, String> + Send + Sync + 'static) -> impl Fn(&Call) -> (Reply, Vec<Value>) + Send + Sync + 'static {
+    move |c| match c.method.as_str() {
+        "Browser.getVersion" => (Reply::ok(json!({"product": "HeadlessChrome/131.0.1"})), vec![]),
+        "Target.createBrowserContext" => (Reply::ok(json!({"browserContextId": "CTX1"})), vec![]),
+        "Target.createTarget" => (Reply::ok(json!({"targetId": "T1"})), vec![]),
+        "Target.attachToTarget" => (Reply::ok(json!({"sessionId": "S1"})), vec![]),
+        "Page.navigate" => (
+            Reply::ok(json!({"frameId": "F", "loaderId": "L"})),
+            vec![json!({"method": "Page.loadEventFired", "params": {"timestamp": 1}, "sessionId": "S1"})],
+        ),
+        "Runtime.evaluate" => {
+            let expr = c.params["expression"].as_str().unwrap_or("");
+            match eval(expr) {
+                Ok(v) => (Reply::ok(json!({"result": {"type": "object", "value": v}})), vec![]),
+                Err(d) => (Reply::ok(json!({"result": {"type": "object"}, "exceptionDetails": {"text": "Uncaught", "exception": {"description": d}}})), vec![]),
+            }
+        }
+        _ => (Reply::ok(json!({})), vec![]),
+    }
+}
