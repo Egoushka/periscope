@@ -81,6 +81,7 @@ export interface PersonCounts {
   person: string;
   sessions: number;
   tokens: number;
+  disabled: boolean;
 }
 
 export interface PageSnapshot {
@@ -167,6 +168,15 @@ export class ApiService {
   }
   people() {
     return this.http.get<PersonCounts[]>('/api/admin/people');
+  }
+  disablePerson(person: string) {
+    return this.http.post<void>(`/api/admin/people/${encodeURIComponent(person)}/disable`, null);
+  }
+  enablePerson(person: string) {
+    return this.http.post<void>(`/api/admin/people/${encodeURIComponent(person)}/enable`, null);
+  }
+  revokePersonTokens(person: string) {
+    return this.http.delete<void>(`/api/admin/people/${encodeURIComponent(person)}/tokens`);
   }
   snapshot(id: string) {
     return this.http.get<PageSnapshot>(`/api/sessions/${encodeURIComponent(id)}/snapshot`);

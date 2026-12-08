@@ -71,9 +71,19 @@ import { ApiService, NewToken } from './api';
       }
     </section>
     </div>
+
+    <section class="block" aria-labelledby="connect-h">
+      <h2 id="connect-h">Connect an agent</h2>
+      <p class="muted">Point the agent's MCP client at this address and send the token as a bearer header. The token is shown once, when you create it.</p>
+      <dl class="facts connect">
+        <dt>Endpoint</dt><dd class="mono">{{ endpoint }}</dd>
+        <dt>Header</dt><dd class="mono">Authorization: Bearer &lt;token&gt;</dd>
+      </dl>
+    </section>
   `,
 })
 export class TokensPage implements OnDestroy {
+  protected readonly endpoint = `${location.origin}/mcp`;
   private readonly api = inject(ApiService);
   private readonly injector = inject(Injector);
   private readonly reload = new BehaviorSubject<void>(undefined);

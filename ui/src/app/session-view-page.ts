@@ -57,12 +57,14 @@ import { Screencast } from './screencast';
         </div>
         <aside class="side">
           <section class="block" aria-labelledby="status-h">
-            <h2 id="status-h">{{ s.engine }} <span class="state" [attr.data-state]="s.state">{{ stateLabel(s.state) }}</span></h2>
+            <h2 id="status-h">Session <span class="state" [attr.data-state]="s.state">{{ stateLabel(s.state) }}</span></h2>
             @if (s.handoffReason) { <p class="callout" role="status"><strong>Why the agent stopped</strong>{{ s.handoffReason }}</p> }
             <dl class="facts">
+              <dt>Browser</dt><dd>{{ s.engine }}</dd>
               <dt>Tier</dt><dd>{{ s.tier }}{{ s.escalatedFrom ? ' (from ' + s.escalatedFrom + ')' : '' }}</dd>
               <dt>Context</dt><dd>{{ s.contextCostMb }} MB</dd>
             </dl>
+            <div class="end"><button type="button" class="danger" (click)="close(s.id)">Close session</button></div>
           </section>
           @if (s.driver === 'human' || s.state === 'human') {
             <section class="block">
@@ -84,7 +86,6 @@ import { Screencast } from './screencast';
               <p class="muted">Nothing yet.</p>
             }
           </section>
-          <div class="end"><button type="button" class="danger quiet" (click)="close(s.id)">Close session</button></div>
         </aside>
       </div>
     } @else {
