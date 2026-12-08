@@ -62,7 +62,10 @@ where
 #[tokio::main]
 async fn main() {
     let engine_name = std::env::var("ENGINE").unwrap_or_default();
-    let bin = std::env::var("ENGINE_BIN").ok();
+    // The image sets one <ENGINE>_BIN per engine; ENGINE_BIN overrides for ad-hoc runs.
+    let bin = std::env::var("ENGINE_BIN")
+        .ok()
+        .or_else(|| std::env::var(format!("{}_BIN", engine_name.to_uppercase())).ok());
     let scratch = std::env::temp_dir().join("periscope-engined");
     let launch = match engine::launch(&engine_name, bin.as_deref(), &scratch) {
         Ok(l) => l,
