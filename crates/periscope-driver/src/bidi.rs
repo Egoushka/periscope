@@ -37,8 +37,8 @@ const SUBSCRIBE: &[&str] = &[
 ];
 
 pub(crate) async fn connect(endpoint: &str, engine: Engine, opts: ConnectOptions) -> Result<Browser> {
-    let (ws, _) = crate::http::discover(endpoint, Protocol::Bidi, opts.timeout).await?;
-    let conn = Conn::connect_with(&ws, opts.timeout, true).await?;
+    let (ws, _) = crate::http::discover(endpoint, Protocol::Bidi, opts.timeout, opts.token.as_deref()).await?;
+    let conn = Conn::connect_with(&ws, opts.timeout, true, opts.token.as_deref()).await?;
     let r = conn.raw_call("session.new", json!({"capabilities": {"alwaysMatch": {}}}), None, opts.timeout).await?;
     let caps = &r["capabilities"];
     let version = format!("{} {}", caps["browserName"].as_str().unwrap_or("firefox"), caps["browserVersion"].as_str().unwrap_or("")).trim().to_string();

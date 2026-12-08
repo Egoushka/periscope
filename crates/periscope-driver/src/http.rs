@@ -72,11 +72,12 @@ impl Endpoint {
     }
 }
 
-pub(crate) async fn http_get(ep: &Endpoint, ip: IpAddr, path: &str, timeout: Duration) -> Result<(u16, String)> {
+pub(crate) async fn http_get(ep: &Endpoint, ip: IpAddr, path: &str, timeout: Duration, token: Option<&str>) -> Result<(u16, String)> {
     let fut = async {
         let mut s = TcpStream::connect(SocketAddr::new(ip, ep.port)).await?;
         let host = if ip.is_ipv6() { format!("[{ip}]:{}", ep.port) } else { format!("{ip}:{}", ep.port) };
-        let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
+        let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\n{auth}Connection: close\r\n\r\n");
         s.write_all(req.as_bytes()).await?;
         let mut buf = Vec::new();
         s.read_to_end(&mut buf).await?;
@@ -118,7 +119,7 @@ fn dechunk(mut b: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Final WebSocket URL for the endpoint, with the host pinned to an IP.
-pub(crate) async fn discover(endpoint: &str, protocol: Protocol, timeout: Duration) -> Result<(String, String)> {
+pub(crate) async fn discover(endpoint: &str, protocol: Protocol, timeout: Duration, token: Option<&str>) -> Result<(String, String)> {
     let ep = parse_endpoint(endpoint)?;
     let ip = ep.resolve().await?;
     let is_ws = ep.scheme == "ws" || ep.scheme == "wss";
@@ -131,7 +132,7 @@ pub(crate) async fn discover(endpoint: &str, protocol: Protocol, timeout: Durati
             if is_ws {
                 return Ok((ep.ws_url(ip, &ep.path), String::new()));
             }
-            match http_get(&ep, ip, "/json/version", timeout).await {
+            match http_get(&ep, ip, "/json/version", timeout, token).await {
                 Ok((200, body)) => {
                     let v: Value = serde_json::from_str(&body).map_err(|e| Error::Connect(format!("/json/version: {e}")))?;
                     let ws = v.get("webSocketDebuggerUrl").and_then(Value::as_str).ok_or_else(|| Error::Connect("/json/version has no webSocketDebuggerUrl".into()))?;

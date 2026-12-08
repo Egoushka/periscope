@@ -6,6 +6,11 @@
 #
 # Secrets (PERISCOPE_PROFILE_KEY, PERISCOPE_OWNER_TOKEN, PERISCOPE_AGENT_TOKEN) are passed through from the
 # environment of `docker compose`; an unset token means that tier is refused.
+# PERISCOPE_ENGINE_TOKEN is the shared secret for every engine's debugging port: set it, or the engines refuse to start.
+#
+# Engine boundary: each engine sits alone on its own network, so a compromised engine cannot reach another engine's
+# debugging port; only `periscope` joins all of them. Every container has a read-only root; writable scratch is tmpfs.
+# pids_limit and mem_limit are left out on purpose: compose rejects an empty value for them and no number is baked in.
 
 x-engine: &engine
   image: ${PERISCOPE_SESSION_IMAGE:-ghcr.io/egoushka/periscope-session:latest}
@@ -17,6 +22,11 @@ x-engine: &engine
   shm_size: ${PERISCOPE_SHM_SIZE:-512m} # /dev/shm size for browser IPC, not a memory cap
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
+  read_only: true
+  tmpfs:
+    - /tmp:mode=1777
+    # Browser profile and HOME (session/Dockerfile: HOME=/home/engine, uid 10001).
+    - /home/engine:mode=0700,uid=10001,gid=10001
   expose: ["9222", "9223"]
   healthcheck:
     # No curl in the image: bash opens the socket itself.
@@ -39,6 +49,17 @@ services:
     restart: unless-stopped
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+    networks: [front, eng-chromium, eng-firefox, eng-moli, eng-lightpanda]
+    healthcheck:
+      # Distroless image: the binary probes its own /healthz.
+      test: ["CMD", "/usr/local/bin/periscope", "--healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
     expose: ["8080"]
     environment:
       PERISCOPE_ENGINE_CHROMIUM: http://chromium:9222
@@ -48,6 +69,7 @@ services:
       PERISCOPE_DATA_DIR: /data
       PERISCOPE_LISTEN: 0.0.0.0:8080
       # Passed through from the host environment; unset stays unset.
+      PERISCOPE_ENGINE_TOKEN:
       PERISCOPE_PROFILE_KEY:
       PERISCOPE_OWNER_TOKEN:
       PERISCOPE_AGENT_TOKEN:
@@ -67,23 +89,38 @@ services:
 
   chromium:
     <<: *engine
+    networks: [eng-chromium]
     environment:
       ENGINE: chromium
+      PERISCOPE_ENGINE_TOKEN:
 
   firefox:
     <<: *engine
+    networks: [eng-firefox]
     environment:
       ENGINE: firefox
+      PERISCOPE_ENGINE_TOKEN:
 
   moli:
     <<: *engine
+    networks: [eng-moli]
     environment:
       ENGINE: moli
+      PERISCOPE_ENGINE_TOKEN:
 
   lightpanda:
     <<: *engine
+    networks: [eng-lightpanda]
     environment:
       ENGINE: lightpanda
+      PERISCOPE_ENGINE_TOKEN:
+
+networks:
+  front: {}
+  eng-chromium: {}
+  eng-firefox: {}
+  eng-moli: {}
+  eng-lightpanda: {}
 
 volumes:
   periscope-data:

@@ -115,3 +115,37 @@ async fn cookies_roundtrip_calls() {
     let _ = c.cookies().await;
     assert!(fake.methods().iter().any(|m| m.contains("ookies")));
 }
+
+fn with_token(t: Option<&str>) -> crate::ConnectOptions {
+    crate::ConnectOptions { token: t.map(str::to_string), ..Default::default() }
+}
+
+#[tokio::test]
+async fn cdp_sends_bearer_on_discovery_and_handshake() {
+    let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
+    let b = crate::connect_with(&fake.http, Engine::Chromium, with_token(Some("s3cret"))).await.unwrap();
+    b.disconnect().await;
+    let seen = fake.auth.lock().unwrap().clone();
+    assert_eq!(seen, vec![Some("Bearer s3cret".to_string()); 2]);
+}
+
+#[tokio::test]
+async fn bidi_sends_bearer_on_handshake() {
+    let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
+    let _ = crate::connect_with(&fake.http, Engine::Firefox, with_token(Some("s3cret"))).await;
+    assert_eq!(fake.auth.lock().unwrap().first().cloned(), Some(Some("Bearer s3cret".to_string())));
+}
+
+#[tokio::test]
+async fn no_token_sends_no_authorization() {
+    let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
+    let b = crate::connect_with(&fake.http, Engine::Chromium, with_token(None)).await.unwrap();
+    b.disconnect().await;
+    let seen = fake.auth.lock().unwrap().clone();
+    assert_eq!(seen, vec![None, None]);
+}
+
+#[test]
+fn token_is_not_in_debug_output() {
+    assert!(!format!("{:?}", with_token(Some("s3cret"))).contains("s3cret"));
+}

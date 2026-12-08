@@ -40,6 +40,8 @@ pub struct Fake {
     pub http: String,
     pub ws: String,
     pub calls: Arc<Mutex<Vec<Call>>>,
+    /// The `Authorization` header of every HTTP and WebSocket request, in arrival order.
+    pub auth: Arc<Mutex<Vec<Option<String>>>>,
     push: mpsc::UnboundedSender<String>,
 }
 
@@ -68,29 +70,38 @@ pub async fn start(handler: impl Fn(&Call) -> (Reply, Vec<Value>) + Send + Sync 
     let (ptx, prx) = mpsc::unbounded_channel::<String>();
     let prx = Arc::new(tokio::sync::Mutex::new(prx));
     let c2 = calls.clone();
+    let auth = Arc::new(Mutex::new(Vec::new()));
+    let a2 = auth.clone();
     tokio::spawn(async move {
         loop {
             let Ok((sock, _)) = listener.accept().await else { return };
-            let (h, c, p) = (handler.clone(), c2.clone(), prx.clone());
-            tokio::spawn(serve(sock, port, h, c, p));
+            let (h, c, p, a) = (handler.clone(), c2.clone(), prx.clone(), a2.clone());
+            tokio::spawn(serve(sock, port, h, c, p, a));
         }
     });
-    Fake { http: format!("http://127.0.0.1:{port}"), ws: format!("ws://127.0.0.1:{port}/devtools/browser/fake"), calls, push: ptx }
+    Fake { http: format!("http://127.0.0.1:{port}"), ws: format!("ws://127.0.0.1:{port}/devtools/browser/fake"), calls, auth, push: ptx }
 }
 
-async fn serve(mut sock: TcpStream, port: u16, handler: Arc<Handler>, calls: Arc<Mutex<Vec<Call>>>, push: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>) {
+async fn serve(mut sock: TcpStream, port: u16, handler: Arc<Handler>, calls: Arc<Mutex<Vec<Call>>>, push: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>, auth: Arc<Mutex<Vec<Option<String>>>>) {
     let mut peek = [0u8; 256];
     let n = sock.peek(&mut peek).await.unwrap_or(0);
     if String::from_utf8_lossy(&peek[..n]).starts_with("GET /json/version") {
         let body = json!({"Browser": "HeadlessChrome/131.0.1", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/fake")}).to_string();
         let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         let mut req = vec![0u8; 4096];
-        let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req).await;
+        let n = tokio::io::AsyncReadExt::read(&mut sock, &mut req).await.unwrap_or(0);
+        let head = String::from_utf8_lossy(&req[..n]).to_string();
+        auth.lock().unwrap().push(head.lines().find_map(|l| l.strip_prefix("Authorization: ")).map(str::to_string));
         let _ = sock.write_all(resp.as_bytes()).await;
         let _ = sock.shutdown().await;
         return;
     }
-    let Ok(ws) = tokio_tungstenite::accept_async(sock).await else { return };
+    let seen = auth.clone();
+    let cb = move |r: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
+        seen.lock().unwrap().push(r.headers().get("authorization").and_then(|v| v.to_str().ok()).map(str::to_string));
+        Ok(resp)
+    };
+    let Ok(ws) = tokio_tungstenite::accept_hdr_async(sock, cb).await else { return };
     let (mut sink, mut stream) = ws.split();
     let mut push = push.lock().await;
     loop {

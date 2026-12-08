@@ -57,6 +57,12 @@ No agent-supplied or page-initiated request may reach a non-public address or a 
 - Gap: Firefox (BiDi) has no request filter, so only the navigate-time check applies; redirects and subrequests of a Firefox page are not checked. Engines also resolve names themselves, so a hostname that resolves to a private address only on a later lookup, or in a subrequest, is not caught (the filter sees names, not addresses).
 - Local development and tests only: `PERISCOPE_ALLOW_PRIVATE_HOSTS` is a comma list of `host[:port]` exempt from these rules. Default empty.
 
+## Engine boundary
+
+- Token: `PERISCOPE_ENGINE_TOKEN` is set on the control plane and every engine. `periscope-engined` requires `Authorization: Bearer <token>` on :9222 (discovery and WebSocket upgrade, after the Origin/Host checks) and on `/stats`; the header is not forwarded to the browser. `/healthz` on :9223 stays open. Without a token the engine refuses to start unless `PERISCOPE_ENGINE_INSECURE=1` (local and e2e only).
+- Networks: each engine has its own network (`eng-<engine>`); `periscope` joins all of them plus `front`, so engines cannot reach each other.
+- Read-only: every container has a read-only root filesystem; writable paths are tmpfs (`/tmp`, and `/home/engine` for engines) plus the `/data` volume on `periscope`. All capabilities dropped, `no-new-privileges`.
+
 ## Limits
 
 Nothing lives or waits without a bound. Read once at start from the environment (positive integers; anything else falls back to the default):

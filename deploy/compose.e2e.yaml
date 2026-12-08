@@ -13,10 +13,18 @@ services:
   periscope:
     ports: ["127.0.0.1:18080:8080"]
   chromium:
+    environment:
+      PERISCOPE_ENGINE_INSECURE: "1" # the e2e client sends no token
     ports: ["127.0.0.1:19222:9222", "127.0.0.1:19232:9223"]
   firefox:
+    environment:
+      PERISCOPE_ENGINE_INSECURE: "1" # the e2e client sends no token
     ports: ["127.0.0.1:19223:9222", "127.0.0.1:19233:9223"]
   moli:
+    environment:
+      PERISCOPE_ENGINE_INSECURE: "1" # the e2e client sends no token
     ports: ["127.0.0.1:19224:9222", "127.0.0.1:19234:9223"]
   lightpanda:
+    environment:
+      PERISCOPE_ENGINE_INSECURE: "1" # the e2e client sends no token
     ports: ["127.0.0.1:19225:9222", "127.0.0.1:19235:9223"]

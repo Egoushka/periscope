@@ -72,11 +72,29 @@ pub enum Driver {
     Human,
 }
 
+/// A shared secret that never prints.
+#[derive(Clone, PartialEq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub engine: Engine,
     pub base_url: Option<String>,
     pub stats_url: Option<String>,
+    /// `PERISCOPE_ENGINE_TOKEN`: sent as `Authorization: Bearer` to the engine's debugging port and /stats.
+    pub token: Option<Secret>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -113,11 +131,11 @@ impl Registry {
             .into_iter()
             .map(|e| {
                 if e == Engine::Fetch {
-                    return EngineConfig { engine: e, base_url: None, stats_url: None };
+                    return EngineConfig { engine: e, base_url: None, stats_url: None, token: None };
                 }
                 let base_url = get(format!("PERISCOPE_ENGINE_{}", e.env_suffix()));
                 let stats_url = get(format!("PERISCOPE_ENGINE_STATS_{}", e.env_suffix())).or_else(|| base_url.as_deref().and_then(default_stats));
-                EngineConfig { engine: e, base_url, stats_url }
+                EngineConfig { engine: e, base_url, stats_url, token: get("PERISCOPE_ENGINE_TOKEN".into()).map(Secret) }
             })
             .collect();
         Registry { engines }
@@ -233,6 +251,15 @@ mod tests {
         assert!(!r.available(Engine::Moli));
         assert!(!r.available(Engine::Firefox));
         assert_eq!(r.config(Engine::Chromium).unwrap().stats_url.as_deref(), Some("http://chromium:9223"));
+    }
+
+    #[test]
+    fn token_comes_from_env_and_stays_out_of_debug() {
+        let r = Registry::from_vars(&vars(&[("PERISCOPE_ENGINE_CHROMIUM", "http://c:9222"), ("PERISCOPE_ENGINE_TOKEN", " s3cret ")]));
+        let c = r.config(Engine::Chromium).unwrap();
+        assert_eq!(c.token.as_ref().map(Secret::expose), Some("s3cret"));
+        assert!(!format!("{c:?}").contains("s3cret"));
+        assert!(Registry::from_vars(&vars(&[])).config(Engine::Chromium).unwrap().token.is_none());
     }
 
     #[test]

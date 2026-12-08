@@ -41,8 +41,9 @@ impl Connector for DriverConnector {
         let cfg = self.registry.config(engine).ok_or_else(|| Error::Connect(format!("{} is not configured", engine.name())))?;
         let base = cfg.base_url.clone().ok_or_else(|| Error::Connect(format!("{} is not configured", engine.name())))?;
         let de: periscope_driver::Engine = engine.name().parse().map_err(|_| Error::Connect(format!("no driver for {}", engine.name())))?;
-        let browser = periscope_driver::connect(&base, de).await?;
-        let host: Arc<dyn ContextHost> = Arc::new(DriverHost { browser, stats_url: cfg.stats_url.clone(), http: reqwest::Client::new() });
+        let token = cfg.token.as_ref().map(|t| t.expose().to_string());
+        let browser = periscope_driver::connect_with(&base, de, periscope_driver::ConnectOptions { token: token.clone(), ..Default::default() }).await?;
+        let host: Arc<dyn ContextHost> = Arc::new(DriverHost { browser, stats_url: cfg.stats_url.clone(), token, http: reqwest::Client::new() });
         hosts.insert(engine, host.clone());
         Ok(host)
     }
@@ -51,6 +52,7 @@ impl Connector for DriverConnector {
 struct DriverHost {
     browser: Browser,
     stats_url: Option<String>,
+    token: Option<String>,
     http: reqwest::Client,
 }
 
@@ -67,9 +69,11 @@ impl ContextHost for DriverHost {
 
     async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)> {
         let Some(base) = &self.stats_url else { return Ok((None, None)) };
-        let v: serde_json::Value = self
-            .http
-            .get(format!("{}/stats", base.trim_end_matches('/')))
+        let mut req = self.http.get(format!("{}/stats", base.trim_end_matches('/')));
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        let v: serde_json::Value = req
             .send()
             .await
             .map_err(|e| Error::Connect(e.to_string()))?

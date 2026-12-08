@@ -21,8 +21,8 @@ pub async fn connect_with(endpoint: &str, engine: Engine, opts: ConnectOptions) 
     if engine.protocol() == Protocol::Bidi {
         return crate::bidi::connect(endpoint, engine, opts).await;
     }
-    let (ws, product) = crate::http::discover(endpoint, Protocol::Cdp, opts.timeout).await?;
-    let conn = Conn::connect(&ws, opts.timeout).await?;
+    let (ws, product) = crate::http::discover(endpoint, Protocol::Cdp, opts.timeout, opts.token.as_deref()).await?;
+    let conn = Conn::connect(&ws, opts.timeout, opts.token.as_deref()).await?;
     let mut version = product;
     if version.is_empty() {
         if let Ok(v) = conn.call("Browser.getVersion", json!({}), None).await {

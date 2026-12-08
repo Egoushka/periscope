@@ -63,16 +63,28 @@ pub enum LayoutMode {
     Dom,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConnectOptions {
     /// Default timeout for protocol calls and navigation.
     pub timeout: Duration,
     pub layout: LayoutMode,
+    /// Shared secret sent as `Authorization: Bearer` on every connection to the engine.
+    pub token: Option<String>,
+}
+
+impl std::fmt::Debug for ConnectOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectOptions")
+            .field("timeout", &self.timeout)
+            .field("layout", &self.layout)
+            .field("token", &self.token.as_ref().map(|_| "<set>"))
+            .finish()
+    }
 }
 
 impl Default for ConnectOptions {
     fn default() -> Self {
-        ConnectOptions { timeout: Duration::from_secs(30), layout: LayoutMode::Auto }
+        ConnectOptions { timeout: Duration::from_secs(30), layout: LayoutMode::Auto, token: None }
     }
 }
 

@@ -38,12 +38,20 @@ pub(crate) struct Conn {
 }
 
 impl Conn {
-    pub async fn connect(url: &str, timeout: Duration) -> Result<Arc<Conn>> {
-        Self::connect_with(url, timeout, false).await
+    pub async fn connect(url: &str, timeout: Duration, token: Option<&str>) -> Result<Arc<Conn>> {
+        Self::connect_with(url, timeout, false, token).await
     }
 
-    pub async fn connect_with(url: &str, timeout: Duration, bidi: bool) -> Result<Arc<Conn>> {
-        let fut = tokio_tungstenite::connect_async(url);
+    pub async fn connect_with(url: &str, timeout: Duration, bidi: bool, token: Option<&str>) -> Result<Arc<Conn>> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut req = url.into_client_request().map_err(|e| Error::Connect(format!("websocket {url}: {e}")))?;
+        if let Some(t) = token {
+            let mut v = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!("Bearer {t}"))
+                .map_err(|_| Error::Connect("engine token is not a valid header value".into()))?;
+            v.set_sensitive(true);
+            req.headers_mut().insert(tokio_tungstenite::tungstenite::http::header::AUTHORIZATION, v);
+        }
+        let fut = tokio_tungstenite::connect_async(req);
         let (ws, _) = tokio::time::timeout(timeout, fut)
             .await
             .map_err(|_| Error::Connect(format!("websocket handshake with {url} timed out")))?

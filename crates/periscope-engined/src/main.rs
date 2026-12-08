@@ -22,8 +22,15 @@ fn json(code: StatusCode, body: String) -> Response<Full<Bytes>> {
     r
 }
 
-async fn control(req: Request<hyper::body::Incoming>, pid: watch::Receiver<Option<u32>>) -> Result<Response<Full<Bytes>>, hyper::Error> {
+async fn control(
+    req: Request<hyper::body::Incoming>,
+    pid: watch::Receiver<Option<u32>>,
+    token: std::sync::Arc<Option<String>>,
+) -> Result<Response<Full<Bytes>>, hyper::Error> {
     Ok(match (req.method(), req.uri().path()) {
+        (&Method::GET, "/stats") if !proxy::authorized(req.headers(), token.as_deref()) => {
+            json(StatusCode::UNAUTHORIZED, r#"{"error":"missing or wrong token"}"#.into())
+        }
         (&Method::GET, "/stats") => {
             let rss = pid.borrow().map(|p| stats::tree_rss(Path::new("/proc"), p)).unwrap_or(0);
             let limit = stats::cgroup_limit().map(|l| l.to_string()).unwrap_or("null".into());
@@ -61,6 +68,16 @@ where
 
 #[tokio::main]
 async fn main() {
+    let token = match proxy::token_config(
+        std::env::var("PERISCOPE_ENGINE_TOKEN").ok().as_deref(),
+        std::env::var("PERISCOPE_ENGINE_INSECURE").ok().as_deref(),
+    ) {
+        Ok(t) => std::sync::Arc::new(t),
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
     let engine_name = std::env::var("ENGINE").unwrap_or_default();
     // The image sets one <ENGINE>_BIN per engine; ENGINE_BIN overrides for ad-hoc runs.
     let bin = std::env::var("ENGINE_BIN")
@@ -79,14 +96,15 @@ async fn main() {
     let (sd_tx, sd_rx) = watch::channel(false);
 
     let p = pid_rx;
+    let ctl_token = token.clone();
     tokio::spawn(async move {
-        let r = serve("0.0.0.0:9223", move |req| control(req, p.clone())).await;
+        let r = serve("0.0.0.0:9223", move |req| control(req, p.clone(), ctl_token.clone())).await;
         eprintln!("control server stopped: {r:?}");
         std::process::exit(1);
     });
     tokio::spawn(async move {
         let allowed = std::sync::Arc::new(proxy::allowed_hosts());
-        let r = serve("0.0.0.0:9222", move |req| proxy::handle(req, engine::ENGINE_PORT, allowed.clone())).await;
+        let r = serve("0.0.0.0:9222", move |req| proxy::handle(req, engine::ENGINE_PORT, allowed.clone(), token.clone())).await;
         eprintln!("proxy stopped: {r:?}");
         std::process::exit(1);
     });

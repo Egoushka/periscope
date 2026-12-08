@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::header::{HeaderValue, CONTENT_LENGTH, HOST, UPGRADE};
+use hyper::header::{HeaderValue, AUTHORIZATION, CONTENT_LENGTH, HOST, UPGRADE};
 use hyper::{HeaderMap, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
@@ -61,9 +61,45 @@ pub fn refusal(headers: &HeaderMap, allowed: &[String]) -> Option<&'static str> 
     None
 }
 
-pub async fn handle(mut req: Request<Incoming>, upstream_port: u16, allowed: std::sync::Arc<Vec<String>>) -> Result<Response<Body>, hyper::Error> {
+/// Constant-time equality: the comparison time does not depend on where the inputs first differ.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut d = (a.len() ^ b.len()) as u64;
+    for i in 0..a.len().max(b.len()) {
+        d |= (a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0)) as u64;
+    }
+    d == 0
+}
+
+/// True when no token is required or the request carries `Authorization: Bearer <token>`.
+pub fn authorized(headers: &HeaderMap, token: Option<&str>) -> bool {
+    let Some(t) = token else { return true };
+    let got = headers.get(AUTHORIZATION).map(|v| v.as_bytes()).unwrap_or(b"");
+    match got.strip_prefix(b"Bearer ") {
+        Some(g) => ct_eq(g, t.as_bytes()),
+        None => false,
+    }
+}
+
+/// Startup decision: the token to enforce, or why the proxy must not start. Fails closed.
+pub fn token_config(token: Option<&str>, insecure: Option<&str>) -> Result<Option<String>, &'static str> {
+    match token.filter(|t| !t.is_empty()) {
+        Some(t) => Ok(Some(t.to_string())),
+        None if insecure == Some("1") => Ok(None),
+        None => Err("PERISCOPE_ENGINE_TOKEN is not set: refusing to expose the debugging port without authentication (set it, or PERISCOPE_ENGINE_INSECURE=1 for local use)"),
+    }
+}
+
+pub async fn handle(
+    mut req: Request<Incoming>,
+    upstream_port: u16,
+    allowed: std::sync::Arc<Vec<String>>,
+    token: std::sync::Arc<Option<String>>,
+) -> Result<Response<Body>, hyper::Error> {
     if let Some(why) = refusal(req.headers(), &allowed) {
         return Ok(status(StatusCode::FORBIDDEN, why));
+    }
+    if !authorized(req.headers(), token.as_deref()) {
+        return Ok(status(StatusCode::UNAUTHORIZED, "missing or wrong token"));
     }
     let client_host = req
         .headers()
@@ -90,6 +126,7 @@ pub async fn handle(mut req: Request<Incoming>, upstream_port: u16, allowed: std
 
     let (mut parts, body) = req.into_parts();
     parts.headers.insert(HOST, HeaderValue::from_str(&upstream_host).unwrap());
+    parts.headers.remove(AUTHORIZATION);
     if discovery {
         parts.headers.remove(hyper::header::ACCEPT_ENCODING);
     }
@@ -143,6 +180,25 @@ mod tests {
         assert!(refusal(&h(&[("host", "chromium:9222"), ("origin", "https://evil.test")]), &allowed).is_some());
         assert!(refusal(&h(&[("host", "evil.test:9222")]), &allowed).is_some());
         assert!(refusal(&h(&[]), &allowed).is_some());
+    }
+
+    #[test]
+    fn token_checks() {
+        assert!(authorized(&h(&[]), None));
+        assert!(!authorized(&h(&[]), Some("s3")));
+        assert!(!authorized(&h(&[("authorization", "Bearer wrong")]), Some("s3")));
+        assert!(!authorized(&h(&[("authorization", "s3")]), Some("s3")));
+        assert!(!authorized(&h(&[("authorization", "Bearer s3x")]), Some("s3")));
+        assert!(authorized(&h(&[("authorization", "Bearer s3")]), Some("s3")));
+        assert!(ct_eq(b"", b"") && !ct_eq(b"a", b"") && !ct_eq(b"ab", b"ac"));
+    }
+
+    #[test]
+    fn unset_token_fails_closed() {
+        assert!(token_config(None, None).is_err());
+        assert!(token_config(Some(""), Some("0")).is_err());
+        assert_eq!(token_config(None, Some("1")), Ok(None));
+        assert_eq!(token_config(Some("t"), None), Ok(Some("t".into())));
     }
 
     #[test]
