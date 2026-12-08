@@ -16,6 +16,10 @@ mod types;
 mod testutil;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_bidi;
+#[cfg(test)]
+mod tests_cdp_gaps;
 
 pub use browser::{connect, connect_with, Browser, Context};
 pub use engine::{Engine, Protocol};

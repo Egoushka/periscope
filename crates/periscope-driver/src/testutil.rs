@@ -138,3 +138,35 @@ pub fn cdp_handler(eval: impl Fn(&str) -> Result<Value, String> + Send + Sync + 
         _ => (Reply::ok(json!({})), vec![]),
     }
 }
+
+/// JSON -> BiDi RemoteValue, for fake `script.evaluate` answers.
+pub fn to_remote(v: &Value) -> Value {
+    match v {
+        Value::Null => json!({"type": "null"}),
+        Value::Bool(b) => json!({"type": "boolean", "value": b}),
+        Value::Number(n) => json!({"type": "number", "value": n}),
+        Value::String(s) => json!({"type": "string", "value": s}),
+        Value::Array(a) => json!({"type": "array", "value": a.iter().map(to_remote).collect::<Vec<_>>()}),
+        Value::Object(o) => json!({"type": "object", "value": o.iter().map(|(k, v)| json!([k, to_remote(v)])).collect::<Vec<_>>()}),
+    }
+}
+
+/// Handler for the BiDi calls every page test needs; `eval` answers `script.evaluate`.
+pub fn bidi_handler(eval: impl Fn(&str) -> Result<Value, String> + Send + Sync + 'static) -> impl Fn(&Call) -> (Reply, Vec<Value>) + Send + Sync + 'static {
+    move |c| match c.method.as_str() {
+        "session.new" => (Reply::ok(json!({"sessionId": "SES", "capabilities": {"browserName": "firefox", "browserVersion": "130.0"}})), vec![]),
+        "browser.createUserContext" => (Reply::ok(json!({"userContext": "UC1"})), vec![]),
+        "browsingContext.create" => (Reply::ok(json!({"context": "BC1"})), vec![]),
+        "browsingContext.navigate" => (Reply::ok(json!({"navigation": "N1", "url": c.params["url"]})), vec![]),
+        "browsingContext.getTree" => (Reply::ok(json!({"contexts": [{"context": "BC0", "url": "about:blank", "children": [], "parent": null, "userContext": "default"}]})), vec![]),
+        "browsingContext.captureScreenshot" => (Reply::ok(json!({"data": "AAEC"})), vec![]),
+        "script.evaluate" => {
+            let expr = c.params["expression"].as_str().unwrap_or("");
+            match eval(expr) {
+                Ok(v) => (Reply::ok(json!({"type": "success", "realm": "R", "result": to_remote(&v)})), vec![]),
+                Err(d) => (Reply::ok(json!({"type": "exception", "realm": "R", "exceptionDetails": {"text": d, "lineNumber": 0, "columnNumber": 0}})), vec![]),
+            }
+        }
+        _ => (Reply::ok(json!({})), vec![]),
+    }
+}

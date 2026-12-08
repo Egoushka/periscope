@@ -90,13 +90,6 @@ async fn hangup_yields_closed() {
 }
 
 #[tokio::test]
-async fn bidi_is_unsupported() {
-    let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
-    let r = connect(&fake.http, Engine::Firefox).await;
-    assert!(matches!(r, Err(Error::Unsupported(_))));
-}
-
-#[tokio::test]
 async fn mouse_without_layout_is_unsupported() {
     let fake = start(cdp_handler(|_| Ok(json!(false)))).await;
     let b = connect(&fake.http, Engine::Chromium).await.unwrap();

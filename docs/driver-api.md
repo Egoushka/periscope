@@ -53,7 +53,7 @@ With layout (nonzero `getBoundingClientRect`): CDP `Input.dispatch*`, BiDi `inpu
 
 ## Current limits
 
-- BiDi (Firefox) is a stub: `connect` returns `Error::Unsupported` until the BiDi client lands. CDP engines are complete.
+- BiDi (Firefox) is a CDP-to-BiDi translation layer (`bidi.rs`). `back()` is emulated via `browsingContext.traverseHistory(-1)`; `insert_text` uses `document.execCommand`; screencast is JPEG polling with unchanged frames skipped. No real Firefox is exercised yet. CDP engines are complete.
 - The default context's `id()` is `"default"`; contexts from `new_context()` carry the browser's context id.
 - Raw input (`mouse_*`, `scroll`, `key_down`, `key_up`) needs real layout and returns `Error::Unsupported` on pages without geometry; use ref actions there.
 - Tests run against an in-process fake CDP server (`src/testutil.rs`); no real browser is exercised yet.

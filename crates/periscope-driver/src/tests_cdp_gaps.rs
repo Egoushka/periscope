@@ -1,0 +1,154 @@
+//! CDP behaviour not covered elsewhere: screencast ack, storage round trip, snapshot diff, network idle.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::testutil::{cdp_handler, start, Reply};
+use crate::{connect, snapshot_diff, Cookie, Engine, Error, OriginStorage, Snapshot, StorageState};
+
+#[tokio::test]
+async fn screencast_frames_are_acked_and_dropped_when_slow() {
+    let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let p = b.default_context().new_page().await.unwrap();
+    let mut cast = p.screencast().await.unwrap();
+    assert_eq!(fake.calls_of("Page.startScreencast").len(), 1);
+    for n in 1..=6u64 {
+        fake.event("S1", "Page.screencastFrame", json!({"data": "AAEC", "sessionId": n, "metadata": {"deviceWidth": 800.0, "deviceHeight": 600.0}}));
+    }
+    // Events for another session are ignored.
+    fake.event("OTHER", "Page.screencastFrame", json!({"data": "AAEC", "sessionId": 99}));
+    let f = tokio::time::timeout(Duration::from_secs(5), cast.next()).await.unwrap().unwrap();
+    assert_eq!((f.jpeg.clone(), f.width, f.height), (vec![0, 1, 2], Some(800), Some(600)));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let acks: Vec<u64> = fake.calls_of("Page.screencastFrameAck").iter().map(|c| c.params["sessionId"].as_u64().unwrap()).collect();
+    assert_eq!(acks, vec![1, 2, 3, 4, 5, 6], "every frame is acked even when the reader lags");
+    cast.stop().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!fake.calls_of("Page.stopScreencast").is_empty());
+}
+
+#[tokio::test]
+async fn storage_export_import_round_trip() {
+    let dump = json!({"origin": "http://x.test", "localStorage": [["k", "v"], ["a", "b"]], "indexedDb": null});
+    let cookie = json!({"name": "sid", "value": "1", "domain": "x.test", "path": "/", "httpOnly": true, "secure": false, "expires": 123.0, "sameSite": "Lax"});
+    let restored: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (d2, r2, c2) = (dump.clone(), restored.clone(), cookie.clone());
+    let base = cdp_handler(move |e| {
+        if e == "location.href" {
+            Ok(json!("http://x.test/page"))
+        } else if e.contains(".dump()") {
+            Ok(d2.clone())
+        } else if e.contains(".restore(") {
+            r2.lock().unwrap().push(e.to_string());
+            Ok(Value::Null)
+        } else {
+            Ok(Value::Null)
+        }
+    });
+    let fake = start(move |c| match c.method.as_str() {
+        "Storage.getCookies" => (Reply::ok(json!({"cookies": [c2.clone()]})), vec![]),
+        _ => base(c),
+    })
+    .await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let ctx = b.new_context().await.unwrap();
+    let page = ctx.new_page().await.unwrap();
+    page.goto("http://x.test/page").await.unwrap();
+    let state = ctx.storage_export().await.unwrap();
+    assert_eq!(state.cookies.len(), 1);
+    assert_eq!(state.cookies[0], Cookie { name: "sid".into(), value: "1".into(), domain: "x.test".into(), path: "/".into(), expires: Some(123.0), http_only: true, secure: false, same_site: Some("Lax".into()) });
+    assert_eq!(state.origins.len(), 1);
+    assert_eq!(state.origins[0].origin, "http://x.test");
+    assert_eq!(state.origins[0].local_storage, vec![("k".to_string(), "v".to_string()), ("a".to_string(), "b".to_string())]);
+
+    // JSON survives a round trip, then import replays it into a fresh context.
+    let text = serde_json::to_string(&state).unwrap();
+    let state2: StorageState = serde_json::from_str(&text).unwrap();
+    let ctx2 = b.new_context().await.unwrap();
+    ctx2.storage_import(&state2).await.unwrap();
+    let set = &fake.calls_of("Storage.setCookies")[0].params;
+    assert_eq!(set["cookies"][0]["name"], "sid");
+    assert_eq!(set["cookies"][0]["sameSite"], "Lax");
+    assert!(fake.calls_of("Page.navigate").iter().any(|c| c.params["url"] == "http://x.test/robots.txt"));
+    let r = restored.lock().unwrap();
+    assert_eq!(r.len(), 1);
+    assert!(r[0].contains("\"k\"") && r[0].contains("\"v\""), "{}", r[0]);
+}
+
+#[tokio::test]
+async fn import_skips_non_http_origins() {
+    let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let ctx = b.new_context().await.unwrap();
+    let st = StorageState { cookies: vec![], origins: vec![OriginStorage { origin: "file://".into(), ..Default::default() }] };
+    ctx.storage_import(&st).await.unwrap();
+    assert!(fake.calls_of("Page.navigate").is_empty());
+}
+
+fn snap(nodes: Value) -> Snapshot {
+    serde_json::from_value(json!({"url": "http://x.test/", "title": "T", "nodes": nodes})).unwrap()
+}
+
+#[test]
+fn snapshot_diff_reports_added_removed_changed() {
+    let a = snap(json!([{"ref": "e1", "role": "button", "name": "Go", "tag": "button"}, {"ref": "e2", "role": "link", "name": "Old", "tag": "a"}]));
+    let b = snap(json!([{"ref": "e1", "role": "button", "name": "Stop", "tag": "button"}, {"ref": "e3", "role": "link", "name": "New", "tag": "a"}]));
+    let d = snapshot_diff(&a, &b);
+    assert!(d.contains("~") && d.contains("Go") && d.contains("Stop"), "{d}");
+    assert!(d.contains("- ") && d.contains("Old"), "{d}");
+    assert!(d.contains("+ ") && d.contains("New"), "{d}");
+    assert_eq!(snapshot_diff(&a, &a).trim(), "no changes");
+    assert_eq!(b.diff_from(&a), d);
+}
+
+#[tokio::test]
+async fn snapshot_diff_between_two_page_snapshots() {
+    let n = Arc::new(Mutex::new(0));
+    let n2 = n.clone();
+    let fake = start(cdp_handler(move |_| {
+        let mut k = n2.lock().unwrap();
+        *k += 1;
+        let name = if *k == 1 { "Go" } else { "Stop" };
+        Ok(json!({"url": "http://x.test/", "title": "T", "nodes": [{"ref": "e1", "role": "button", "name": name, "tag": "button"}]}))
+    }))
+    .await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let p = b.default_context().new_page().await.unwrap();
+    let s1 = p.snapshot().await.unwrap();
+    let s2 = p.snapshot().await.unwrap();
+    let d = snapshot_diff(&s1, &s2);
+    assert!(d.contains("Go") && d.contains("Stop"), "{d}");
+}
+
+#[tokio::test]
+async fn network_idle_waits_for_inflight_requests_then_a_quiet_period() {
+    let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let p = b.default_context().new_page().await.unwrap();
+    p.wait_network_idle(Duration::from_secs(2)).await.unwrap();
+    fake.event("S1", "Network.requestWillBeSent", json!({"requestId": "r1", "type": "XHR"}));
+    fake.event("S1", "Network.requestWillBeSent", json!({"requestId": "ws", "type": "WebSocket"}));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(matches!(p.wait_network_idle(Duration::from_millis(200)).await, Err(Error::Timeout(_))));
+    // Another page's traffic does not count.
+    fake.event("OTHER", "Network.loadingFinished", json!({"requestId": "r1"}));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(p.wait_network_idle(Duration::from_millis(100)).await.is_err());
+    fake.event("S1", "Network.loadingFinished", json!({"requestId": "r1"}));
+    let t = std::time::Instant::now();
+    p.wait_network_idle(Duration::from_secs(5)).await.unwrap();
+    assert!(t.elapsed() >= Duration::from_millis(50), "a quiet period follows the last request");
+}
+
+#[tokio::test]
+async fn network_idle_on_closed_page_errors() {
+    let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let p = b.default_context().new_page().await.unwrap();
+    fake.event("S1", "Target.detachedFromTarget", json!({"sessionId": "S1"}));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(matches!(p.wait_network_idle(Duration::from_secs(1)).await, Err(Error::Closed)));
+}
