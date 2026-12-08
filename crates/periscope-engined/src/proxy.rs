@@ -2,7 +2,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::header::{HeaderValue, CONTENT_LENGTH, HOST, UPGRADE};
-use hyper::{Request, Response, StatusCode};
+use hyper::{HeaderMap, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 
@@ -29,7 +29,42 @@ fn status(code: StatusCode, msg: &str) -> Response<Body> {
     r
 }
 
-pub async fn handle(mut req: Request<Incoming>, upstream_port: u16) -> Result<Response<Body>, hyper::Error> {
+/// Host names this proxy answers to: the engine's service name, loopback, the container's own name, plus `ENGINE_ALLOWED_HOSTS`.
+pub fn allowed_hosts() -> Vec<String> {
+    let mut v = vec!["localhost".to_string(), "127.0.0.1".to_string(), "[::1]".to_string()];
+    for k in ["ENGINE", "HOSTNAME"] {
+        if let Ok(x) = std::env::var(k) {
+            v.push(x.to_ascii_lowercase());
+        }
+    }
+    if let Ok(x) = std::env::var("ENGINE_ALLOWED_HOSTS") {
+        v.extend(x.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()));
+    }
+    v
+}
+
+/// Why a request must not reach the debugging port, if it must not.
+/// A page inside the engine is the attacker here: a browser always sends `Origin` on a WebSocket, and a
+/// DNS-rebinding page arrives with its own host name in `Host`. The control plane sends neither.
+pub fn refusal(headers: &HeaderMap, allowed: &[String]) -> Option<&'static str> {
+    if headers.contains_key(hyper::header::ORIGIN) {
+        return Some("requests from a web page are refused");
+    }
+    let host = headers.get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+    let name = match host.rfind(':') {
+        Some(i) if !host.ends_with(']') => &host[..i],
+        _ => host.as_str(),
+    };
+    if !allowed.iter().any(|a| a == name) {
+        return Some("unknown host name");
+    }
+    None
+}
+
+pub async fn handle(mut req: Request<Incoming>, upstream_port: u16, allowed: std::sync::Arc<Vec<String>>) -> Result<Response<Body>, hyper::Error> {
+    if let Some(why) = refusal(req.headers(), &allowed) {
+        return Ok(status(StatusCode::FORBIDDEN, why));
+    }
     let client_host = req
         .headers()
         .get(HOST)
@@ -90,6 +125,25 @@ pub async fn handle(mut req: Request<Incoming>, upstream_port: u16) -> Result<Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn h(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut m = HeaderMap::new();
+        for (k, v) in pairs {
+            m.insert(hyper::header::HeaderName::from_bytes(k.as_bytes()).unwrap(), HeaderValue::from_str(v).unwrap());
+        }
+        m
+    }
+
+    #[test]
+    fn pages_and_rebound_names_are_refused() {
+        let allowed = vec!["chromium".to_string(), "127.0.0.1".to_string(), "[::1]".to_string()];
+        assert!(refusal(&h(&[("host", "chromium:9222")]), &allowed).is_none());
+        assert!(refusal(&h(&[("host", "127.0.0.1:9222")]), &allowed).is_none());
+        assert!(refusal(&h(&[("host", "[::1]:9222")]), &allowed).is_none());
+        assert!(refusal(&h(&[("host", "chromium:9222"), ("origin", "https://evil.test")]), &allowed).is_some());
+        assert!(refusal(&h(&[("host", "evil.test:9222")]), &allowed).is_some());
+        assert!(refusal(&h(&[]), &allowed).is_some());
+    }
 
     #[test]
     fn rewrites_both_spellings() {

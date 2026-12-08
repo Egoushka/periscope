@@ -85,7 +85,8 @@ async fn main() {
         std::process::exit(1);
     });
     tokio::spawn(async move {
-        let r = serve("0.0.0.0:9222", |req| proxy::handle(req, engine::ENGINE_PORT)).await;
+        let allowed = std::sync::Arc::new(proxy::allowed_hosts());
+        let r = serve("0.0.0.0:9222", move |req| proxy::handle(req, engine::ENGINE_PORT, allowed.clone())).await;
         eprintln!("proxy stopped: {r:?}");
         std::process::exit(1);
     });
