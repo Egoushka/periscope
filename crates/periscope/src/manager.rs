@@ -15,6 +15,7 @@ use crate::escalation::{self, Plan, Signals, Trigger};
 use crate::handoff::{self, Blocklist, DoneWhen, Handoff, Readback, State};
 use crate::netpolicy::NetPolicy;
 use crate::profiles::{ProfileError, ProfileInfo, ProfileStore};
+use crate::auth::Tier as Caller;
 use crate::registry::{CostBook, Driver, Engine, EngineInfo, Registry, Tier};
 use crate::safety::Policy;
 use crate::util;
@@ -64,6 +65,8 @@ pub struct OpenRequest {
     pub actor: String,
     /// Sites the session may reach; empty means no restriction.
     pub net: NetPolicy,
+    /// Who opened it; later access is checked against this.
+    pub owner_tier: Caller,
 }
 
 /// Contract `Session` JSON.
@@ -88,8 +91,18 @@ pub struct SessionView {
     pub context_cost_mb: Option<u64>,
 }
 
+/// The one lookup for caller-facing access: an Agent sees only Agent-opened sessions, and gets NotFound otherwise.
+fn visible<'a>(sessions: &'a HashMap<String, Session>, id: &str, who: Caller) -> Result<&'a Session, ManagerError> {
+    sessions.get(id).filter(|s| who == Caller::Owner || s.owner_tier == Caller::Agent).ok_or(ManagerError::NotFound)
+}
+
+fn visible_mut<'a>(sessions: &'a mut HashMap<String, Session>, id: &str, who: Caller) -> Result<&'a mut Session, ManagerError> {
+    sessions.get_mut(id).filter(|s| who == Caller::Owner || s.owner_tier == Caller::Agent).ok_or(ManagerError::NotFound)
+}
+
 struct Session {
     id: String,
+    owner_tier: Caller,
     engine: Engine,
     pinned: bool,
     profile: Option<String>,
@@ -304,6 +317,7 @@ impl Manager {
             id.clone(),
             Session {
                 id: id.clone(),
+                owner_tier: req.owner_tier,
                 engine,
                 pinned: pinned_engine.is_some(),
                 profile: req.profile,
@@ -328,9 +342,9 @@ impl Manager {
         Ok(self.view(sessions.get(&id).unwrap()).await)
     }
 
-    pub async fn close(&self, id: &str, save_profile: Option<&str>, actor: &str) -> Result<(), ManagerError> {
+    pub async fn close(&self, who: Caller, id: &str, save_profile: Option<&str>, actor: &str) -> Result<(), ManagerError> {
         let mut sessions = self.sessions.lock().await;
-        let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
+        let s = visible_mut(&mut sessions, id, who)?;
         if let Some(name) = save_profile {
             let st = s.page.export_state().await.map_err(drv)?;
             self.profiles.save(name, &st)?;
@@ -382,24 +396,24 @@ impl Manager {
         }
     }
 
-    pub async fn get(&self, id: &str) -> Result<SessionView, ManagerError> {
+    pub async fn get(&self, who: Caller, id: &str) -> Result<SessionView, ManagerError> {
         let sessions = self.sessions.lock().await;
-        Ok(self.view(sessions.get(id).ok_or(ManagerError::NotFound)?).await)
+        Ok(self.view(visible(&sessions, id, who)?).await)
     }
 
-    pub async fn list(&self) -> Vec<SessionView> {
+    pub async fn list(&self, who: Caller) -> Vec<SessionView> {
         let sessions = self.sessions.lock().await;
         let mut v = Vec::new();
-        for s in sessions.values() {
+        for s in sessions.values().filter(|s| who == Caller::Owner || s.owner_tier == Caller::Agent) {
             v.push(self.view(s).await);
         }
         v.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
         v
     }
 
-    pub async fn actions(&self, id: &str) -> Result<Vec<Entry>, ManagerError> {
+    pub async fn actions(&self, who: Caller, id: &str) -> Result<Vec<Entry>, ManagerError> {
         let sessions = self.sessions.lock().await;
-        Ok(sessions.get(id).ok_or(ManagerError::NotFound)?.audit.entries().to_vec())
+        Ok(visible(&sessions, id, who)?.audit.entries().to_vec())
     }
 
     pub async fn record(&self, id: &str, actor: &str, tool: &str, summary: &str, outcome: &str) -> Result<(), ManagerError> {
@@ -410,21 +424,21 @@ impl Manager {
         Ok(())
     }
 
-    pub async fn screenshot(&self, id: &str) -> Result<Vec<u8>, ManagerError> {
-        let page = self.page(id).await?;
+    pub async fn screenshot(&self, who: Caller, id: &str) -> Result<Vec<u8>, ManagerError> {
+        let page = self.page(who, id).await?;
         page.screenshot_png().await.map_err(drv)
     }
 
     /// The page handle for tools; callers check `agent_may_act` through `session_gate`.
-    pub async fn page(&self, id: &str) -> Result<Arc<dyn PageDriver>, ManagerError> {
+    pub async fn page(&self, who: Caller, id: &str) -> Result<Arc<dyn PageDriver>, ManagerError> {
         let sessions = self.sessions.lock().await;
-        Ok(sessions.get(id).ok_or(ManagerError::NotFound)?.page.clone())
+        Ok(visible(&sessions, id, who)?.page.clone())
     }
 
     /// For agent tools: the page, the policy, and the blocklist verdict for its current URL.
-    pub async fn agent_page(&self, id: &str) -> Result<(Arc<dyn PageDriver>, Policy), ManagerError> {
+    pub async fn agent_page(&self, who: Caller, id: &str) -> Result<(Arc<dyn PageDriver>, Policy), ManagerError> {
         let mut sessions = self.sessions.lock().await;
-        let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
+        let s = visible_mut(&mut sessions, id, who)?;
         if !s.handoff.agent_may_act() {
             return Err(ManagerError::Conflict(format!("the session is {:?}; the agent may act only while it drives", s.handoff.state())));
         }
@@ -459,9 +473,9 @@ impl Manager {
     }
 
     /// Agent asks the person to step in.
-    pub async fn request_handoff(&self, id: &str, reason: &str, done_when: Option<DoneWhen>, actor: &str) -> Result<SessionView, ManagerError> {
+    pub async fn request_handoff(&self, who: Caller, id: &str, reason: &str, done_when: Option<DoneWhen>, actor: &str) -> Result<SessionView, ManagerError> {
         let mut sessions = self.sessions.lock().await;
-        let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
+        let s = visible_mut(&mut sessions, id, who)?;
         s.handoff.request(reason).map_err(|e| ManagerError::Conflict(e.to_string()))?;
         s.done_when = done_when;
         s.url_at_handoff = s.page.url().await.unwrap_or_default();
@@ -562,9 +576,9 @@ impl Manager {
 
     // ---- live ----
 
-    pub async fn subscribe(&self, id: &str) -> Result<(broadcast::Receiver<Value>, ViewerGuard, Arc<dyn PageDriver>, Value), ManagerError> {
+    pub async fn subscribe(&self, who: Caller, id: &str) -> Result<(broadcast::Receiver<Value>, ViewerGuard, Arc<dyn PageDriver>, Value), ManagerError> {
         let sessions = self.sessions.lock().await;
-        let s = sessions.get(id).ok_or(ManagerError::NotFound)?;
+        let s = visible(&sessions, id, who)?;
         s.viewers.fetch_add(1, Ordering::SeqCst);
         let hello = json!({"type": "state", "state": s.handoff.state()});
         Ok((s.events.subscribe(), ViewerGuard(s.viewers.clone()), s.page.clone(), hello))

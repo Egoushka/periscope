@@ -2,6 +2,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -115,12 +116,12 @@ async fn engines(State(st): State<AppState>) -> Json<serde_json::Value> {
     Json(json!(st.manager.engines().await))
 }
 
-async fn list_sessions(State(st): State<AppState>) -> Json<serde_json::Value> {
-    Json(json!(st.manager.list().await))
+async fn list_sessions(State(st): State<AppState>, Extension(c): Extension<Caller>) -> Json<serde_json::Value> {
+    Json(json!(st.manager.list(c.tier).await))
 }
 
-async fn get_session(State(st): State<AppState>, Path(id): Path<String>) -> Res<Json<serde_json::Value>> {
-    Ok(Json(json!(st.manager.get(&id).await?)))
+async fn get_session(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Res<Json<serde_json::Value>> {
+    Ok(Json(json!(st.manager.get(c.tier, &id).await?)))
 }
 
 #[derive(Deserialize)]
@@ -152,7 +153,7 @@ async fn open_session(State(st): State<AppState>, Extension(c): Extension<Caller
     if b.engine != "auto" && Engine::parse(&b.engine).is_none() {
         return Err(ApiError(StatusCode::BAD_REQUEST, format!("unknown engine {}", b.engine)));
     }
-    let v = st.manager.open(OpenRequest { engine: b.engine, profile: b.profile, purpose: b.purpose, policy: b.policy, driver, actor: c.actor, net: Default::default() }).await?;
+    let v = st.manager.open(OpenRequest { engine: b.engine, profile: b.profile, purpose: b.purpose, policy: b.policy, driver, actor: c.actor, net: Default::default(), owner_tier: c.tier }).await?;
     Ok((StatusCode::CREATED, Json(json!(v))))
 }
 
@@ -166,7 +167,7 @@ async fn close_session(State(st): State<AppState>, Extension(c): Extension<Calle
     if q.save_profile.is_some() {
         c.owner()?;
     }
-    st.manager.close(&id, q.save_profile.as_deref(), &c.actor).await?;
+    st.manager.close(c.tier, &id, q.save_profile.as_deref(), &c.actor).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -180,8 +181,8 @@ async fn handback(State(st): State<AppState>, Extension(c): Extension<Caller>, P
     Ok(Json(json!(st.manager.handback(&id, &c.actor).await?.0)))
 }
 
-async fn actions(State(st): State<AppState>, Path(id): Path<String>) -> Res<Json<serde_json::Value>> {
-    Ok(Json(json!(st.manager.actions(&id).await?)))
+async fn actions(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Res<Json<serde_json::Value>> {
+    Ok(Json(json!(st.manager.actions(c.tier, &id).await?)))
 }
 
 #[derive(Deserialize)]
@@ -192,8 +193,8 @@ struct SnapshotQuery {
 }
 
 /// The page tree, whole or only the subtree under `ref` (to `depth` levels). Never a diff.
-async fn snapshot(State(st): State<AppState>, Path(id): Path<String>, Query(q): Query<SnapshotQuery>) -> Res<Json<serde_json::Value>> {
-    let page = st.manager.page(&id).await?;
+async fn snapshot(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>, Query(q): Query<SnapshotQuery>) -> Res<Json<serde_json::Value>> {
+    let page = st.manager.page(c.tier, &id).await?;
     let url = page.url().await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
     if st.manager.is_blocked(&id, &url).await? {
         return Err(ApiError(StatusCode::FORBIDDEN, "the page is withheld from the agent".into()));
@@ -214,8 +215,14 @@ async fn snapshot(State(st): State<AppState>, Path(id): Path<String>, Query(q): 
     Ok(Json(json!({"url": url, "title": snap.title, "nodes": snap.node_count(), "text": text, "tokens": tokens, "pageTokens": page_tokens})))
 }
 
-async fn screenshot(State(st): State<AppState>, Path(id): Path<String>) -> Res<impl IntoResponse> {
-    let png = st.manager.screenshot(&id).await?;
+async fn screenshot(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Res<impl IntoResponse> {
+    c.owner()?;
+    let page = st.manager.page(c.tier, &id).await?;
+    let url = page.url().await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    if st.manager.is_blocked(&id, &url).await? {
+        return Err(ApiError(StatusCode::FORBIDDEN, "the page is withheld from the agent".into()));
+    }
+    let png = st.manager.screenshot(c.tier, &id).await?;
     Ok(([(header::CONTENT_TYPE, "image/png")], png))
 }
 
@@ -236,14 +243,17 @@ async fn save_profile(State(st): State<AppState>, Extension(c): Extension<Caller
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn live(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>, ws: WebSocketUpgrade, _h: HeaderMap) -> Res<Response> {
-    st.manager.get(&id).await?;
+async fn live(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>, ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>, _h: HeaderMap) -> Res<Response> {
+    // Owner check first: a malformed upgrade must not let an Agent tell "not an upgrade" from "not allowed".
+    c.owner()?;
+    st.manager.get(c.tier, &id).await?;
+    let ws = ws.map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(ws.on_upgrade(move |sock| live_socket(st, c, id, sock)))
 }
 
 /// Frames and events out; input in, honoured only while the person drives.
-async fn live_socket(st: AppState, _c: Caller, id: String, mut sock: WebSocket) {
-    let Ok((mut events, _guard, page, hello)) = st.manager.subscribe(&id).await else { return };
+async fn live_socket(st: AppState, c: Caller, id: String, mut sock: WebSocket) {
+    let Ok((mut events, _guard, page, hello)) = st.manager.subscribe(c.tier, &id).await else { return };
     if sock.send(Message::Text(hello.to_string().into())).await.is_err() {
         return;
     }

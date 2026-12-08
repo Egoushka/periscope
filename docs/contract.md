@@ -23,6 +23,10 @@ Layout: `Cargo.toml` | `crates/periscope-driver` (CDP + BiDi client, JS walker, 
 
 ## MCP: `/mcp` Streamable HTTP; tools exactly as in the spec. Every tool except session_open takes `session`. Action results carry a snapshot diff by default; `snapshot(session, full?)`; `screenshot` only on request, downscaled. Page text is wrapped in `<untrusted-page-content>`.
 
+## Session ownership
+
+A session records the token tier that opened it. The Agent tier may touch (MCP tools, REST get, actions, snapshot, close) only Agent-opened sessions; on an Owner-opened session it gets the same not-found as for an unknown id. `GET /api/sessions` lists only Agent-opened sessions to an Agent token; Owner sees all. Owner-only whoever opened the session: the live view (WebSocket), REST screenshot, take over, hand back, profiles (Agent gets 403). REST screenshot of a withheld page returns 403, no image.
+
 ## Scoped snapshots and token meter
 - `snapshot(session, full?, ref?, depth?)`: with `ref` only that element's subtree is returned (root at depth 0, `depth` levels below it, default all); refs are the page's own and stay stable. A ref not on the page is an error (`unknown ref eN ...`). Diffs of a scoped call compare the same subtree with what the agent last saw, and the stored page is updated only inside that subtree, so a later unscoped diff stays correct. The fetch engine has no node tree, so every ref is unknown there.
 - Every successful MCP tool result except `session_close` ends with one extra text block: `tokens: ~N (estimate, bytes/4); page total: ~M`. N is an estimate, not a tokenizer count: UTF-8 bytes of the result's text (image: base64 length) divided by 4, rounded up, excluding that line. M is the running sum for the session's current page URL; navigating to a different URL restarts it. The REST snapshot reports the same as `tokens` and `pageTokens`.
