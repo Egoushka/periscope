@@ -47,7 +47,10 @@ Proxy and cookie callers are always Owner, and every non-GET request and WebSock
 - Session lists show only the caller's sessions.
 - Saved profiles and action logs live under the person's data root (`/data/people/<person>/`); profile names are per person, and list, save, load and delete see only the caller's.
 - Making room for a new session may close only the caller's own idle sessions; when that is not enough the open is refused with the capacity error.
-- `GET /api/admin/people` (Admin, browser sign-in) returns per person the number of sessions and tokens and nothing else; anyone else gets 404.
+- `GET /api/admin/people` (Admin, browser sign-in) returns per person the number of sessions and tokens, and `disabled`, and nothing else; anyone else gets 404.
+- `POST /api/admin/people/{person}/disable` and `/enable` (Admin, browser sign-in) answer 204; 409 for the built-in `owner` and for the caller; 404 for a name that is not a valid person or has never been seen. While disabled a person cannot sign in through the proxy (401), their agent tokens are refused on `/api` and `/mcp`, their open live sockets close, and their open sessions are closed (the one admin action that ends another person's sessions; nothing about them is returned). The state is `/data/people/<person>/state.json`, mode 0600, written atomically; it survives a restart, and a file that cannot be read means disabled.
+- `DELETE /api/admin/people/{person}/tokens` (Admin, browser sign-in) revokes all of that person's agent tokens and answers 204; same 404 rules; allowed on the caller.
+- Each of these actions is appended to `<data>/audit/admin-actions.jsonl` with the admin, the action and the target person, and nothing else.
 - A hand-off notification goes to the operator's notify URL only for sessions of the built-in person; other people's hand-offs send nothing there.
 - A saved profile records its person inside the encryption and loads for no one else; files from before this rule load only for the built-in person.
 
@@ -84,12 +87,14 @@ No agent-supplied or page-initiated request may reach a non-public address or a 
 - Per request the proxy resolves the host itself, refuses if any resolved address is non-public (same classes as Network boundary, IP literals in decimal, hex and octal notation included), and connects to an address it checked: one lookup, so DNS rebinding cannot swap the target. Names without a dot and `localhost`, `*.localhost`, `*.internal`, `*.local` are refused before resolution.
 - A refusal is `403` with a body that names no address. Only host and port are logged, never a URL. `GET /stats` on :9223 adds `egress` (bool) and `egressRefused` (count since start).
 - `PERISCOPE_EGRESS_ALLOW`: comma list of `host` or `host:port`, exact match, exempt from the address and name checks (tests reach the fixture as `host.docker.internal`; self-hosters list their own services). Default empty.
-- `PERISCOPE_EGRESS=off` disables the proxy and starts engines unproxied, with a warning in the log.
-- Scope: TCP only. UDP (WebRTC, QUIC) does not pass through an HTTP proxy, so the container's network policy must still block it. moli and lightpanda take `--http-proxy` (checked on the pinned binaries); whether each sends every connection through it is proven only by the real-engine tests.
+- `PERISCOPE_EGRESS=off` disables the proxy and starts engines unproxied, with a warning in the log; it is refused (exit 2) unless `PERISCOPE_ENGINE_INSECURE=1` is also set. Allow-list entries take `host`, `host:port`, `[v6]`, `[v6]:port` or a bare IPv6 address.
+- Scope: TCP only; UDP does not pass an HTTP proxy, so each engine is told not to send any: Chromium `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` and `--disable-quic`, Firefox prefs `media.peerconnection.enabled=false`, `network.http.http3.enable=false`, `network.dns.disablePrefetch=true`, `network.trr.mode=5`; moli and lightpanda have no WebRTC or QUIC and no such switch. `NO_PROXY`/`no_proxy` are set empty in every engine's environment. Compose cannot filter UDP by destination: blocking private ranges for the engine networks needs host firewall rules.
+- Load: the proxy keeps accepting after an accept error (backs off, retries), closes new connections past a cap of a quarter of the process's file-descriptor limit (two descriptors per tunnel), and drops a dial or a request head that takes longer than its timeout (defaults 10 s and 15 s). moli and lightpanda take `--http-proxy` (checked on the pinned binaries); whether each sends every connection through it is proven only by the real-engine tests.
 
 ## Engine boundary
 
 - Token: `PERISCOPE_ENGINE_TOKEN` is set on the control plane and every engine. `periscope-engined` requires `Authorization: Bearer <token>` on :9222 (discovery and WebSocket upgrade, after the Origin/Host checks) and on `/stats`; the header is not forwarded to the browser. `/healthz` on :9223 stays open. Without a token the engine refuses to start unless `PERISCOPE_ENGINE_INSECURE=1` (local and e2e only).
+- Origins: no engine is started with `--remote-allow-origins`; the control proxy refuses any request that carries an `Origin`, so the engine never sees one (unproven until the CI real-engine run).
 - Networks: each engine has its own network (`eng-<engine>`); `periscope` joins all of them plus `front`, so engines cannot reach each other.
 - Read-only: every container has a read-only root filesystem; writable paths are tmpfs (`/tmp`, and `/home/engine` for engines) plus the `/data` volume on `periscope`. All capabilities dropped, `no-new-privileges`.
 
@@ -114,3 +119,8 @@ Closing or evicting a session also drops its stored snapshot and token state.
 - New browser contexts deny geolocation, camera, microphone, notifications, clipboard access and downloads.
 - While the person drives or a hand-off is pending, an Agent-tier caller gets no snapshot, screenshot or action log, on REST as on MCP; the session view it sees carries origin and path only, never a query string.
 - Error text returned to a caller or written to the action log carries no typed or chosen value and no internal address or resolved IP.
+- A session never runs in a context shared with another session: when the engine refuses a new context, opening the session fails instead of falling back to the default context.
+- Typing into a label is refused: the safety check and the write act on the one element named by the ref, never on the field the label points to.
+- `tabs` follows the snapshot rule: nothing while the page is withheld, otherwise origin and path only.
+- Nothing the page supplies is trusted by the driver: its script is injected fresh on every call and never read back from the page, and a script error reaches the caller only as one of our own codes (`ELEMENT_NOT_FOUND`, `VALUE_NOT_SET`, `NOT_EDITABLE`, `NO_FOCUSED_FIELD`, each with a ref of the form `e<digits>`) or as "the page script failed".
+- The fetch tier ignores proxy settings in the environment and connects only through its own filtered resolver.

@@ -208,6 +208,8 @@ pub struct Manager {
     /// Last snapshot handed to the agent per session, the base for the next diff. Dropped when the session ends.
     pub(crate) snapshots: Mutex<HashMap<String, periscope_driver::Snapshot>>,
     limits: Limits,
+    /// People an admin has switched off: no new session for them, checked under the same lock that closes theirs.
+    barred: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// Rough token estimate: bytes / 4, rounded up. An estimate, not the model's tokenizer.
@@ -218,7 +220,7 @@ pub fn estimate_tokens(bytes: usize) -> u64 {
 impl Manager {
     pub fn new(registry: Arc<Registry>, connector: Arc<dyn Connector>, profiles: ProfileStore, costs: CostBook, data_dir: std::path::PathBuf) -> Self {
         let guard = NetGuard::from_env().with_services(registry.service_hosts());
-        Self { registry, connector, profiles, costs: Mutex::new(costs), data_dir, guard, notify_url: None, public_url: None, sessions: Mutex::new(HashMap::new()), tokens: Default::default(), snapshots: Default::default(), limits: Limits::default() }
+        Self { registry, connector, profiles, costs: Mutex::new(costs), data_dir, guard, notify_url: None, public_url: None, sessions: Mutex::new(HashMap::new()), tokens: Default::default(), snapshots: Default::default(), limits: Limits::default(), barred: Default::default() }
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -310,6 +312,25 @@ impl Manager {
         self.tokens.lock().unwrap().remove(id);
     }
 
+    /// The one place an admin action ends another person's sessions. Returns nothing about them.
+    pub async fn close_person(&self, person: &str) {
+        let mut sessions = self.sessions.lock().await;
+        self.barred.lock().unwrap_or_else(|e| e.into_inner()).insert(person.to_string());
+        let ids: Vec<String> = sessions.values().filter(|s| s.person == person).map(|s| s.id.clone()).collect();
+        for id in &ids {
+            self.close_inner(&mut sessions, id, "person disabled").await;
+        }
+    }
+
+    pub fn allow_person(&self, person: &str) {
+        self.barred.lock().unwrap_or_else(|e| e.into_inner()).remove(person);
+    }
+
+    /// Account-level trail, one line per admin action: who, what, on whom. Nothing else.
+    pub fn record_admin(&self, admin: &str, action: &str, target: &str) {
+        AuditLog::persisted(&self.data_dir, "admin-actions").record(admin, action, target, "ok");
+    }
+
     /// Closes every session that has been silent past its limit as of `now` (unix seconds).
     /// A session in a hand-off waits for the person, so it gets the hand-off limit instead.
     pub async fn sweep_at(&self, now: u64) -> Vec<String> {
@@ -386,6 +407,9 @@ impl Manager {
             None => None,
         };
         let mut sessions = self.sessions.lock().await;
+        if self.barred.lock().unwrap_or_else(|e| e.into_inner()).contains(&req.person) {
+            return Err(ManagerError::Conflict("this person is disabled".into()));
+        }
         let order = match pinned_engine {
             Some(e) => {
                 if !self.registry.available(e) {

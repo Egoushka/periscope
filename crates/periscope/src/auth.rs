@@ -137,6 +137,8 @@ pub struct Auth {
     sessions: Mutex<HashMap<String, Instant>>,
     /// Ids of cookie sign-ins that were ended by logout, so open sockets of that sign-in can close.
     ended: tokio::sync::broadcast::Sender<String>,
+    /// Names of people an admin has just switched off, so their open live sockets can close.
+    switched_off: tokio::sync::broadcast::Sender<String>,
     failed_logins: AtomicU64,
 }
 
@@ -165,6 +167,7 @@ impl Auth {
             public_host: None,
             sessions: Mutex::new(HashMap::new()),
             ended: tokio::sync::broadcast::channel(64).0,
+            switched_off: tokio::sync::broadcast::channel(64).0,
             failed_logins: AtomicU64::new(0),
         }
     }
@@ -213,6 +216,9 @@ impl Auth {
             return Ok(p);
         }
         if let Some(user) = self.proxy.as_ref().and_then(|p| p.matches(headers).map(|u| (u, p.admins.iter().any(|a| a == u)))) {
+            if self.tokens.is_disabled(user.0) {
+                return Err(AuthError::Unauthorized);
+            }
             let role = if user.1 { Role::Admin } else { Role::Member };
             return Ok(Principal { person: user.0.to_string(), role, tier: Tier::Owner, via: Via::Ambient });
         }
@@ -283,6 +289,26 @@ impl Auth {
     /// Fires with the id of each cookie sign-in that logout ends.
     pub fn signins_ended(&self) -> tokio::sync::broadcast::Receiver<String> {
         self.ended.subscribe()
+    }
+
+    pub fn is_disabled(&self, person: &str) -> bool {
+        self.tokens.is_disabled(person)
+    }
+
+    /// Refuses the person from now on and tells open sockets. The broadcast goes out even when the write failed, because the refusal already holds.
+    pub fn disable_person(&self, person: &str) -> Result<(), crate::people::TokenError> {
+        let r = self.tokens.set_disabled(person, true);
+        let _ = self.switched_off.send(person.to_string());
+        r
+    }
+
+    pub fn enable_person(&self, person: &str) -> Result<(), crate::people::TokenError> {
+        self.tokens.set_disabled(person, false)
+    }
+
+    /// Fires with the name of each person an admin disables.
+    pub fn people_disabled(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.switched_off.subscribe()
     }
 
     /// Cross-site guard for ambient credentials: Origin must name this server.

@@ -818,7 +818,7 @@ async fn admin_people_route_returns_counts_only() {
     for r in v.as_array().unwrap() {
         let mut keys: Vec<&str> = r.as_object().unwrap().keys().map(|k| k.as_str()).collect();
         keys.sort();
-        assert_eq!(keys, ["person", "sessions", "tokens"]);
+        assert_eq!(keys, ["disabled", "person", "sessions", "tokens"]);
     }
     assert!(!v.to_string().contains(&id));
 }
@@ -978,4 +978,110 @@ async fn live_socket_closes_and_drops_input_when_the_cookie_sign_in_ends() {
         tokio::time::timeout(std::time::Duration::from_secs(5), end).await.expect("socket stayed open after the sign-in ended");
         assert!(!r.shared[&Engine::Chromium].log.lock().unwrap().iter().any(|l| l == "input click"), "input reached the page after sign-out");
     }
+}
+
+async fn token_for(st: &AppState, user: &str, name: &str) -> String {
+    let (s, v) = as_user(st, user, "POST", "/api/tokens", Some(serde_json::json!({"name": name}))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    v["token"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn admin_person_actions_are_admin_only_and_refuse_owner_and_self() {
+    let r = chromium();
+    let st = three_people(&r);
+    token_for(&st, "anna", "t").await;
+    for (m, tail) in [("POST", "disable"), ("POST", "enable"), ("DELETE", "tokens")] {
+        let uri = format!("/api/admin/people/anna/{tail}");
+        assert_eq!(as_user(&st, "bob", m, &uri, None).await.0, StatusCode::NOT_FOUND, "{tail} as member");
+        assert_eq!(json(&st, m, &uri, Some(OWNER), None).await.0, StatusCode::NOT_FOUND, "{tail} as owner bearer");
+        assert_eq!(as_user(&st, "yehor", m, &format!("/api/admin/people/ghost/{tail}"), None).await.0, StatusCode::NOT_FOUND, "{tail} unknown");
+        assert_eq!(as_user(&st, "yehor", m, &format!("/api/admin/people/..%2Fx/{tail}"), None).await.0, StatusCode::NOT_FOUND, "{tail} invalid");
+    }
+    for tail in ["disable", "enable"] {
+        assert_eq!(as_user(&st, "yehor", "POST", &format!("/api/admin/people/owner/{tail}"), None).await.0, StatusCode::CONFLICT);
+        assert_eq!(as_user(&st, "yehor", "POST", &format!("/api/admin/people/yehor/{tail}"), None).await.0, StatusCode::CONFLICT);
+    }
+    // nothing of anna's changed
+    let (_, v) = as_user(&st, "yehor", "GET", "/api/admin/people", None).await;
+    assert_eq!(v.as_array().unwrap().iter().find(|p| p["person"] == "anna").unwrap()["disabled"], false);
+    assert_eq!(as_user(&st, "anna", "GET", "/api/tokens", None).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn disabled_person_can_do_nothing_and_enabling_restores_it() {
+    let r = chromium();
+    let st = three_people(&r);
+    let tok = token_for(&st, "anna", "laptop").await;
+    let (_, v) = as_user(&st, "anna", "POST", "/api/sessions", Some(open_body("act"))).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    let (_, bob) = as_user(&st, "bob", "POST", "/api/sessions", Some(open_body("act"))).await;
+    assert_eq!(json(&st, "GET", "/api/sessions", Some(&tok), None).await.0, StatusCode::OK);
+
+    assert_eq!(as_user(&st, "yehor", "POST", "/api/admin/people/anna/disable", None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(as_user(&st, "anna", "GET", "/api/me", None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(json(&st, "GET", "/api/sessions", Some(&tok), None).await.0, StatusCode::UNAUTHORIZED);
+    // the sessions are gone, and only anna's
+    let (_, v) = as_user(&st, "yehor", "GET", "/api/admin/people", None).await;
+    let row = |p: &str| v.as_array().unwrap().iter().find(|r| r["person"] == p).cloned().unwrap();
+    assert_eq!((row("anna")["sessions"].as_u64(), row("anna")["disabled"].as_bool()), (Some(0), Some(true)));
+    assert_eq!((row("bob")["sessions"].as_u64(), row("bob")["disabled"].as_bool()), (Some(1), Some(false)));
+    assert_eq!(as_user(&st, "bob", "GET", &format!("/api/sessions/{}", bob["id"].as_str().unwrap()), None).await.0, StatusCode::OK);
+    // the open session is not reachable by id any more, and a new one cannot start
+    assert!(st.manager.get(&periscope::manager::Who::new("anna", periscope::auth::Tier::Owner), &id).await.is_err());
+    let req = periscope::manager::OpenRequest { engine: "auto".into(), profile: None, purpose: "x".into(), policy: periscope::safety::Policy::Act, driver: periscope::registry::Driver::Agent, actor: "t".into(), net: Default::default(), person: "anna".into(), owner_tier: periscope::auth::Tier::Owner };
+    assert!(st.manager.open(req).await.is_err());
+
+    // admin trail: who, action, target
+    let log = std::fs::read_to_string(r._dir.path().join("audit").join("admin-actions.jsonl")).unwrap();
+    let line: serde_json::Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert_eq!((line["actor"].as_str(), line["tool"].as_str(), line["summary"].as_str()), (Some("yehor"), Some("disable"), Some("anna")));
+
+    assert_eq!(as_user(&st, "yehor", "POST", "/api/admin/people/anna/enable", None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(as_user(&st, "anna", "GET", "/api/me", None).await.0, StatusCode::OK);
+    assert_eq!(json(&st, "GET", "/api/sessions", Some(&tok), None).await.0, StatusCode::OK);
+    assert_eq!(as_user(&st, "anna", "POST", "/api/sessions", Some(open_body("act"))).await.0, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn disabled_state_survives_reload_and_an_unreadable_file_means_disabled() {
+    let r = chromium();
+    let st = three_people(&r);
+    let tok = token_for(&st, "anna", "t").await;
+    token_for(&st, "bob", "t").await;
+    as_user(&st, "yehor", "POST", "/api/admin/people/anna/disable", None).await;
+    let file = r._dir.path().join("people").join("anna").join("state.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    let again = three_people(&r);
+    assert_eq!(as_user(&again, "anna", "GET", "/api/me", None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(json(&again, "GET", "/api/sessions", Some(&tok), None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(as_user(&again, "bob", "GET", "/api/me", None).await.0, StatusCode::OK);
+
+    std::fs::write(r._dir.path().join("people").join("bob").join("state.json"), b"garbage").unwrap();
+    let broken = three_people(&r);
+    assert_eq!(as_user(&broken, "bob", "GET", "/api/me", None).await.0, StatusCode::UNAUTHORIZED);
+    let (_, v) = as_user(&broken, "yehor", "GET", "/api/admin/people", None).await;
+    assert!(v.as_array().unwrap().iter().any(|p| p["person"] == "bob" && p["disabled"] == true));
+}
+
+#[tokio::test]
+async fn revoking_all_tokens_empties_one_persons_list_only() {
+    let r = chromium();
+    let st = three_people(&r);
+    let a1 = token_for(&st, "anna", "one").await;
+    token_for(&st, "anna", "two").await;
+    token_for(&st, "bob", "one").await;
+    assert_eq!(as_user(&st, "yehor", "DELETE", "/api/admin/people/anna/tokens", None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(as_user(&st, "anna", "GET", "/api/tokens", None).await.1, serde_json::json!([]));
+    assert_eq!(as_user(&st, "bob", "GET", "/api/tokens", None).await.1.as_array().unwrap().len(), 1);
+    assert_eq!(json(&st, "GET", "/api/sessions", Some(&a1), None).await.0, StatusCode::UNAUTHORIZED);
+    // an admin may revoke their own
+    token_for(&st, "yehor", "mine").await;
+    assert_eq!(as_user(&st, "yehor", "DELETE", "/api/admin/people/yehor/tokens", None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(as_user(&st, "yehor", "GET", "/api/tokens", None).await.1, serde_json::json!([]));
 }

@@ -176,17 +176,74 @@ async fn delete_token(State(st): State<AppState>, Extension(c): Extension<Caller
     }
 }
 
+fn admin_only(c: &Caller) -> Res<()> {
+    if c.ambient && c.role == Role::Admin && c.tier == Tier::Owner {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::NOT_FOUND, "not found".into()))
+    }
+}
+
 /// Counts per person, never ids, URLs or content. Anyone but an admin signed in from a browser gets NotFound.
 async fn admin_people(State(st): State<AppState>, Extension(c): Extension<Caller>) -> Res<Json<serde_json::Value>> {
-    if !(c.ambient && c.role == Role::Admin && c.tier == Tier::Owner) {
-        return Err(ApiError(StatusCode::NOT_FOUND, "not found".into()));
-    }
+    admin_only(&c)?;
     let sessions = st.manager.session_counts().await;
     let tokens = st.auth.tokens().counts();
-    let mut people: Vec<&String> = sessions.keys().chain(tokens.keys()).collect();
+    let off = st.auth.tokens().disabled_people();
+    let mut people: Vec<&String> = sessions.keys().chain(tokens.keys()).chain(off.iter()).collect();
     people.sort();
     people.dedup();
-    Ok(Json(json!(people.into_iter().map(|p| json!({"person": p, "sessions": sessions.get(p).copied().unwrap_or(0), "tokens": tokens.get(p).copied().unwrap_or(0)})).collect::<Vec<_>>())))
+    Ok(Json(json!(people.into_iter().map(|p| json!({"person": p, "sessions": sessions.get(p).copied().unwrap_or(0), "tokens": tokens.get(p).copied().unwrap_or(0), "disabled": off.contains(p)})).collect::<Vec<_>>())))
+}
+
+/// A person an admin may act on: valid, and already known here by a session, a token or a switch.
+async fn known_person(st: &AppState, person: &str) -> Res<()> {
+    let known = crate::people::valid_person(person)
+        && (st.auth.tokens().counts().contains_key(person) || st.auth.tokens().is_disabled(person) || st.manager.session_counts().await.contains_key(person));
+    if known {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::NOT_FOUND, "no such person".into()))
+    }
+}
+
+/// The built-in owner and the caller cannot be switched off or on from here.
+fn not_self_or_owner(c: &Caller, person: &str) -> Res<()> {
+    if person == crate::people::BUILT_IN || person == c.person {
+        Err(ApiError(StatusCode::CONFLICT, "this person cannot be changed from here".into()))
+    } else {
+        Ok(())
+    }
+}
+
+async fn disable_person(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(person): Path<String>) -> Res<StatusCode> {
+    admin_only(&c)?;
+    not_self_or_owner(&c, &person)?;
+    known_person(&st, &person).await?;
+    // Refuse first, then end what is open: nothing new can start in between.
+    let stored = st.auth.disable_person(&person);
+    st.manager.close_person(&person).await;
+    st.manager.record_admin(&c.person, "disable", &person);
+    stored.map_err(token_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn enable_person(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(person): Path<String>) -> Res<StatusCode> {
+    admin_only(&c)?;
+    not_self_or_owner(&c, &person)?;
+    known_person(&st, &person).await?;
+    st.auth.enable_person(&person).map_err(token_error)?;
+    st.manager.allow_person(&person);
+    st.manager.record_admin(&c.person, "enable", &person);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn revoke_person_tokens(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(person): Path<String>) -> Res<StatusCode> {
+    admin_only(&c)?;
+    known_person(&st, &person).await?;
+    st.auth.tokens().revoke_all(&person).map_err(token_error)?;
+    st.manager.record_admin(&c.person, "revoke_tokens", &person);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub fn router(st: AppState) -> Router {
@@ -195,6 +252,9 @@ pub fn router(st: AppState) -> Router {
         .route("/tokens", get(list_tokens).post(create_token))
         .route("/tokens/{name}", delete(delete_token))
         .route("/admin/people", get(admin_people))
+        .route("/admin/people/{person}/disable", post(disable_person))
+        .route("/admin/people/{person}/enable", post(enable_person))
+        .route("/admin/people/{person}/tokens", delete(revoke_person_tokens))
         .route("/stats", get(stats))
         .route("/engines", get(engines))
         .route("/sessions", get(list_sessions).post(open_session))
@@ -377,18 +437,19 @@ async fn live(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(
     let ws = ws.map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
     // Subscribe before reading the sign-in, so a logout in between is not missed.
     let ended = st.auth.signins_ended();
+    let off = st.auth.people_disabled();
     let signin = st.auth.cookie_signin(&h);
-    Ok(ws.on_upgrade(move |sock| live_socket(st, c, id, sock, signin, ended)))
+    Ok(ws.on_upgrade(move |sock| live_socket(st, c, id, sock, signin, ended, off)))
 }
 
 /// Frames and events out; input in, honoured only while the person drives.
 /// A cookie sign-in that ends (logout or expiry) closes its socket, and no input is delivered after.
-async fn live_socket(st: AppState, c: Caller, id: String, mut sock: WebSocket, signin: Option<(String, std::time::Instant)>, mut ended: tokio::sync::broadcast::Receiver<String>) {
+async fn live_socket(st: AppState, c: Caller, id: String, mut sock: WebSocket, signin: Option<(String, std::time::Instant)>, mut ended: tokio::sync::broadcast::Receiver<String>, mut off: tokio::sync::broadcast::Receiver<String>) {
     let (cookie, expiry) = match signin {
         Some((id, exp)) => (Some(id), Some(tokio::time::Instant::from_std(exp))),
         None => (None, None),
     };
-    let signed_out = |cookie: &Option<String>| cookie.as_deref().is_some_and(|id| !st.auth.signin_holds(id));
+    let signed_out = |cookie: &Option<String>| cookie.as_deref().is_some_and(|id| !st.auth.signin_holds(id)) || st.auth.is_disabled(&c.person);
     let expired = async move {
         match expiry {
             Some(t) => tokio::time::sleep_until(t).await,
@@ -396,6 +457,10 @@ async fn live_socket(st: AppState, c: Caller, id: String, mut sock: WebSocket, s
         }
     };
     tokio::pin!(expired);
+    // The switch may have flipped between the sign-in check and the subscription above.
+    if st.auth.is_disabled(&c.person) {
+        return;
+    }
     let Ok((mut events, _guard, page, hello)) = st.manager.subscribe(&c.who(), &id).await else { return };
     if sock.send(Message::Text(hello.to_string().into())).await.is_err() {
         return;
@@ -409,6 +474,11 @@ async fn live_socket(st: AppState, c: Caller, id: String, mut sock: WebSocket, s
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => if signed_out(&cookie) { return; },
                 Err(_) => return,
+            },
+            gone = off.recv() => match gone {
+                Ok(p) if p != c.person => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) if !st.auth.is_disabled(&c.person) => {}
+                _ => return,
             },
             frame = page.next_frame(), if frames => match frame {
                 Ok(Some(jpeg)) => {

@@ -1,5 +1,5 @@
 //! People: where one person's files live, and their agent tokens (stored as SHA-256 only).
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -30,6 +30,15 @@ pub fn data_root(data_dir: &Path, person: &str) -> PathBuf {
 
 fn tokens_file(data_dir: &Path, person: &str) -> PathBuf {
     data_dir.join("people").join(person).join("tokens.json")
+}
+
+fn state_file(data_dir: &Path, person: &str) -> PathBuf {
+    data_dir.join("people").join(person).join("state.json")
+}
+
+#[derive(Serialize, Deserialize)]
+struct State {
+    disabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,17 +76,25 @@ fn digest(token: &str) -> String {
 pub struct TokenStore {
     data_dir: Option<PathBuf>,
     by_person: Mutex<HashMap<String, Vec<Record>>>,
+    /// People an admin has switched off. Kept beside the tokens, in `<data_dir>/people/<person>/state.json`.
+    disabled: Mutex<HashSet<String>>,
 }
 
 impl TokenStore {
     /// Reads `<data_dir>/people/*/tokens.json`. A file that cannot be read stays unread (no token from it works), never open.
     pub fn load(data_dir: &Path) -> Self {
         let mut map = HashMap::new();
+        let mut off = HashSet::new();
         if let Ok(rd) = std::fs::read_dir(data_dir.join("people")) {
             for e in rd.flatten() {
                 let person = e.file_name().to_string_lossy().to_string();
                 if !valid_person(&person) {
                     continue;
+                }
+                // A state file that is there but cannot be read counts as disabled: a damaged file never switches a person on.
+                let state = state_file(data_dir, &person);
+                if state.exists() && !std::fs::read(&state).ok().and_then(|b| serde_json::from_slice::<State>(&b).ok()).is_some_and(|s| !s.disabled) {
+                    off.insert(person.clone());
                 }
                 match std::fs::read(tokens_file(data_dir, &person)).ok().and_then(|b| serde_json::from_slice::<Vec<Record>>(&b).ok()) {
                     Some(v) if !v.is_empty() => {
@@ -89,17 +106,56 @@ impl TokenStore {
                 }
             }
         }
-        TokenStore { data_dir: Some(data_dir.to_path_buf()), by_person: Mutex::new(map) }
+        TokenStore { data_dir: Some(data_dir.to_path_buf()), by_person: Mutex::new(map), disabled: Mutex::new(off) }
     }
 
     fn save(&self, person: &str, recs: &[Record]) -> Result<(), TokenError> {
+        self.write(person, tokens_file, &serde_json::to_vec_pretty(recs).map_err(|e| TokenError::Storage(e.to_string()))?)
+    }
+
+    /// Temp file, then rename, so a crash leaves the old file or the new one, never half of one.
+    fn write(&self, person: &str, path: fn(&Path, &str) -> PathBuf, bytes: &[u8]) -> Result<(), TokenError> {
         let Some(dir) = &self.data_dir else { return Err(TokenError::Storage("no data directory".into())) };
-        let file = tokens_file(dir, person);
+        let file = path(dir, person);
         let io = |e: std::io::Error| TokenError::Storage(e.to_string());
         create_private_dir(file.parent().unwrap_or(dir)).map_err(io)?;
         let tmp = file.with_extension("json.tmp");
-        write_private(&tmp, &serde_json::to_vec_pretty(recs).map_err(|e| TokenError::Storage(e.to_string()))?).map_err(io)?;
+        write_private(&tmp, bytes).map_err(io)?;
         std::fs::rename(&tmp, &file).map_err(io)
+    }
+
+    pub fn is_disabled(&self, person: &str) -> bool {
+        self.disabled.lock().unwrap_or_else(|e| e.into_inner()).contains(person)
+    }
+
+    pub fn disabled_people(&self) -> HashSet<String> {
+        self.disabled.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Switching off takes effect in memory first, so a failed write still refuses the person now; the error says it will not survive a restart.
+    pub fn set_disabled(&self, person: &str, off: bool) -> Result<(), TokenError> {
+        if !valid_person(person) || person == BUILT_IN {
+            return Err(TokenError::Invalid("bad person".into()));
+        }
+        let bytes = serde_json::to_vec_pretty(&State { disabled: off }).map_err(|e| TokenError::Storage(e.to_string()))?;
+        if off {
+            self.disabled.lock().unwrap_or_else(|e| e.into_inner()).insert(person.to_string());
+            return self.write(person, state_file, &bytes);
+        }
+        self.write(person, state_file, &bytes)?;
+        self.disabled.lock().unwrap_or_else(|e| e.into_inner()).remove(person);
+        Ok(())
+    }
+
+    /// Drops every token of one person. A person with none is not an error.
+    pub fn revoke_all(&self, person: &str) -> Result<(), TokenError> {
+        let mut map = self.by_person.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(person) {
+            return Ok(());
+        }
+        self.save(person, &[])?;
+        map.remove(person);
+        Ok(())
     }
 
     /// The token is returned here and nowhere else.
@@ -144,11 +200,12 @@ impl TokenStore {
     /// Owner of a presented token. Every stored hash is compared, with no early exit.
     pub fn find(&self, token: &str) -> Option<String> {
         let want = digest(token);
+        let off = self.disabled_people();
         let mut map = self.by_person.lock().unwrap_or_else(|e| e.into_inner());
         let mut hit: Option<(String, usize)> = None;
         for (person, recs) in map.iter() {
             for (i, r) in recs.iter().enumerate() {
-                if ct_eq(r.hash.as_bytes(), want.as_bytes()) {
+                if ct_eq(r.hash.as_bytes(), want.as_bytes()) && !off.contains(person) {
                     hit = Some((person.clone(), i));
                 }
             }
@@ -242,6 +299,47 @@ mod tests {
         let t = TokenStore::load(dir.path()).create("ann", "a").unwrap();
         std::fs::write(tokens_file(dir.path(), "ann"), b"not json").unwrap();
         assert_eq!(TokenStore::load(dir.path()).find(&t), None);
+    }
+
+    #[test]
+    fn disabled_person_has_no_working_token_and_it_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = TokenStore::load(dir.path());
+        let t = s.create("ann", "a").unwrap();
+        s.set_disabled("ann", true).unwrap();
+        assert!(s.is_disabled("ann"));
+        assert_eq!(s.find(&t), None);
+        let s = TokenStore::load(dir.path());
+        assert!(s.is_disabled("ann"));
+        assert_eq!(s.find(&t), None);
+        s.set_disabled("ann", false).unwrap();
+        assert_eq!(TokenStore::load(dir.path()).find(&t).as_deref(), Some("ann"));
+        assert!(matches!(s.set_disabled("owner", true), Err(TokenError::Invalid(_))));
+        assert!(matches!(s.set_disabled("../x", true), Err(TokenError::Invalid(_))));
+    }
+
+    #[test]
+    fn unreadable_state_file_means_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = TokenStore::load(dir.path());
+        s.set_disabled("ann", false).unwrap();
+        assert!(!TokenStore::load(dir.path()).is_disabled("ann"));
+        std::fs::write(state_file(dir.path(), "ann"), b"not json").unwrap();
+        assert!(TokenStore::load(dir.path()).is_disabled("ann"));
+    }
+
+    #[test]
+    fn revoke_all_empties_one_person_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = TokenStore::load(dir.path());
+        let a = s.create("ann", "a").unwrap();
+        let b = s.create("bob", "b").unwrap();
+        s.create("ann", "c").unwrap();
+        s.revoke_all("ann").unwrap();
+        s.revoke_all("nobody").unwrap();
+        assert_eq!(s.find(&a), None);
+        assert_eq!(s.find(&b).as_deref(), Some("bob"));
+        assert_eq!(TokenStore::load(dir.path()).find(&a), None);
     }
 
     #[test]
