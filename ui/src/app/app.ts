@@ -1,7 +1,8 @@
-import { Component, ElementRef, effect, inject, viewChild } from '@angular/core';
+import { Component, ElementRef, computed, effect, inject, viewChild } from '@angular/core';
 import { Title } from '@angular/platform-browser';
 import { NavigationEnd, Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
-import { filter, skip } from 'rxjs';
+import { toSignal } from '@angular/core/rxjs-interop';
+import { filter, map, skip } from 'rxjs';
 import { Auth } from './auth';
 import { SignInPage } from './sign-in-page';
 
@@ -17,7 +18,7 @@ import { SignInPage } from './sign-in-page';
       </a>
       @if (auth.me(); as me) {
         <nav aria-label="Main">
-          <a class="tab" routerLink="/" routerLinkActive="on" ariaCurrentWhenActive="page" [routerLinkActiveOptions]="{ exact: true }">
+          <a class="tab" routerLink="/" [class.on]="sessionsOn()" [attr.aria-current]="sessionsOn() ? 'page' : null">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
             Sessions
           </a>
@@ -60,11 +61,15 @@ import { SignInPage } from './sign-in-page';
 export class App {
   protected readonly auth = inject(Auth);
   private readonly title = inject(Title);
+  private readonly router = inject(Router);
+  private readonly url = toSignal(this.router.events.pipe(filter((e): e is NavigationEnd => e instanceof NavigationEnd), map((e) => e.urlAfterRedirects)), { initialValue: this.router.url });
+  /** The list and a single session's screen are both "Sessions"; only the new-session form has its own tab. */
+  protected readonly sessionsOn = computed(() => { const u = this.url().split(/[?#]/)[0]; return u === '/' || (u.startsWith('/sessions/') && u !== '/sessions/new'); });
   private readonly main = viewChild.required<ElementRef<HTMLElement>>('main');
 
   constructor() {
     // A route change has no page load, so move focus to the new view for keyboard and screen-reader users.
-    inject(Router)
+    this.router
       .events.pipe(filter((e): e is NavigationEnd => e instanceof NavigationEnd), skip(1))
       .subscribe(() => this.main().nativeElement.focus({ preventScroll: true }));
     effect(() => {

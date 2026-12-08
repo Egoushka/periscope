@@ -18,12 +18,28 @@ import { Screencast } from './screencast';
           <header class="title-row">
             <h1 [attr.title]="s.purpose">{{ s.purpose }}</h1>
             <span class="state" [attr.data-state]="s.state">{{ stateLabel(s.state) }}</span>
+            <div class="close-wrap">
+              <button type="button" class="quiet close" (click)="confirmClose.set(!confirmClose())" [attr.aria-expanded]="confirmClose()">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>
+                Close session
+              </button>
+              @if (confirmClose()) {
+                <div class="close-pop" role="group" aria-label="Confirm closing" (keydown.escape)="confirmClose.set(false)">
+                  <p>Close this session? The browser is discarded.</p>
+                  <div class="row">
+                    <button type="button" class="quiet" autofocus (click)="confirmClose.set(false)">Keep it</button>
+                    <button type="button" class="danger" (click)="close(s.id)">Close session</button>
+                  </div>
+                </div>
+              }
+            </div>
           </header>
           <div class="addr">
             <div class="plate">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></svg>
               <span class="url" [attr.title]="s.url">{{ s.url || 'No page open' }}</span>
             </div>
+            <span class="drive" role="status">{{ driverLabel(s.state, s.driver) }}</span>
             <button type="button" class="icon-btn" (click)="toggleSide()" [attr.aria-expanded]="!collapsed()" aria-controls="side" [attr.aria-label]="collapsed() ? 'Show side panel' : 'Hide side panel'">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>@if (collapsed()) { <path d="m10 9-3 3 3 3"/> } @else { <path d="m7 9 3 3-3 3"/> }</svg>
             </button>
@@ -44,7 +60,7 @@ import { Screencast } from './screencast';
             <p class="error" role="alert">{{ error() }}</p>
           </div>
           <div class="deck">
-            <span class="drive" role="status">{{ driverLabel(s.state, s.driver) }}</span><span class="deck-hint">{{ todo(s.state) }}</span>
+            <span class="deck-hint">{{ todo(s.state) }}</span>
             @if (collapsed() && s.handoffReason) { <span class="deck-reason">{{ s.handoffReason }}</span> }
             @if (mine) {
               <button type="button" class="primary" (click)="handback(s.id)">Hand back to the agent</button>
@@ -56,7 +72,6 @@ import { Screencast } from './screencast';
         <aside class="side" id="side" aria-label="Session details" [hidden]="collapsed()">
           <div class="side-body">
           <section class="brief" [class.alert]="!!s.handoffReason" aria-labelledby="brief-h">
-            <span class="tile" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 12V6.5a1.5 1.5 0 0 1 3 0V11M11 11V4.5a1.5 1.5 0 0 1 3 0V11M14 11V6.5a1.5 1.5 0 0 1 3 0V14c0 4-2.5 7-6 7-2.5 0-4-1.5-5-3l-2.5-4a1.5 1.5 0 0 1 2.4-1.7L8 14"/></svg></span>
             <p class="eyebrow" id="brief-h">{{ s.handoffReason ? 'Why the agent stopped' : stateLabel(s.state) }}</p>
             @if (s.handoffReason) { <p class="reason" role="status">{{ noBreak(s.handoffReason) }}</p> }
             
@@ -78,12 +93,12 @@ import { Screencast } from './screencast';
                   <span class="mark">
                     <span class="sr-only">{{ a.actor === 'human' ? 'You' : 'Agent' }}</span>
                     @switch (a.tool) {
-                        @case ('navigate') { <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/></svg> }
-                        @case ('click') { <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3l14 7-6 2-2 6z"/></svg> }
-                        @case ('type') { <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="7" width="18" height="10" rx="2"/><path d="M8 14h8M7 11h.01M11 11h.01M15 11h.01"/></svg> }
-                        @case ('handoff') { <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h11l-3-3M17 17H6l3 3"/></svg> }
-                        @case ('takeover') { <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 12V6.5a1.5 1.5 0 0 1 3 0V11M11 11V4.5a1.5 1.5 0 0 1 3 0V11M14 11V6.5a1.5 1.5 0 0 1 3 0V14c0 4-2.5 7-6 7-2.5 0-4-1.5-5-3l-2.5-4a1.5 1.5 0 0 1 2.4-1.7L8 14"/></svg> }
-                        @default { <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/></svg> }
+                        @case ('navigate') { <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/></svg> }
+                        @case ('click') { <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3l14 7-6 2-2 6z"/></svg> }
+                        @case ('type') { <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="7" width="18" height="10" rx="2"/><path d="M8 14h8M7 11h.01M11 11h.01M15 11h.01"/></svg> }
+                        @case ('handoff') { <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h11l-3-3M17 17H6l3 3"/></svg> }
+                        @case ('takeover') { <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 12V6.5a1.5 1.5 0 0 1 3 0V11M11 11V4.5a1.5 1.5 0 0 1 3 0V11M14 11V6.5a1.5 1.5 0 0 1 3 0V14c0 4-2.5 7-6 7-2.5 0-4-1.5-5-3l-2.5-4a1.5 1.5 0 0 1 2.4-1.7L8 14"/></svg> }
+                        @default { <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/></svg> }
                       }
                   </span>
                   <span class="what">
@@ -113,19 +128,11 @@ import { Screencast } from './screencast';
           </details>
           </div>
           <footer class="foot">
-            <p class="tech"><span class="sr-only">Browser </span>{{ s.engine }} <span aria-hidden="true">·</span><span class="sr-only">, tier </span> {{ s.tier }} <span aria-hidden="true">·</span><span class="sr-only">, context </span> {{ s.contextCostMb }} MB</p>
-            @if (confirmClose()) {
-              <div class="confirm" role="group" aria-label="Confirm closing">
-                <span>Close this session? The browser is discarded.</span>
-                <button type="button" class="danger" (click)="close(s.id)">Close session</button>
-                <button type="button" class="quiet" (click)="confirmClose.set(false)">Keep it</button>
-              </div>
-            } @else {
-              <button type="button" class="danger" (click)="confirmClose.set(true)">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>
-                Close session
-              </button>
-            }
+            <dl class="tech">
+              <div><dt>Browser</dt><dd>{{ s.engine }}</dd></div>
+              <div><dt>Tier</dt><dd>{{ s.tier }}</dd></div>
+              <div><dt>Memory</dt><dd>{{ s.contextCostMb }} MB</dd></div>
+            </dl>
           </footer>
         </aside>
       </div>
@@ -175,12 +182,12 @@ export class SessionViewPage {
     this.tick();
     const min = Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 60000));
     if (min < 1) return 'now';
-    if (min < 60) return `${min}m`;
-    return min < 1440 ? `${Math.floor(min / 60)}h` : `${Math.floor(min / 1440)}d`;
+    if (min < 60) return `${min} min`;
+    return min < 1440 ? `${Math.floor(min / 60)} h` : `${Math.floor(min / 1440)} d`;
   }
-  /** Non-breaking hyphens keep a compound such as one-time on one line. */
+  /** Non-breaking hyphens and short words keep a compound such as "a one-time code" from splitting at its edge. */
   protected noBreak(t: string) {
-    return t.replace(/(\p{L})-(?=\p{L})/gu, '$1\u2011');
+    return t.replace(/(\p{L})-(?=\p{L})/gu, '$1\u2011').replace(/(^|\s)(\p{L}{1,2}) (?=\p{L})/gu, '$1$2\u00a0');
   }
   protected stateLabel(state: string) {
     return state === 'needs-you' ? 'Needs you' : state.charAt(0).toUpperCase() + state.slice(1);
