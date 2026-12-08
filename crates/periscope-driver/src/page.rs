@@ -344,6 +344,9 @@ impl Page {
     /// A key name (`Enter`, `Tab`, `Escape`, `ArrowDown`, `a`) with optional modifiers: `Control+a`.
     pub async fn key(&self, key: &str) -> Result<()> {
         let (mods, name) = input::parse_key(key)?;
+        if input::uses_clipboard(mods, &name) {
+            return Ok(());
+        }
         if !self.use_layout().await? {
             let m = json!({"ctrl": mods.ctrl, "shift": mods.shift, "alt": mods.alt, "meta": mods.meta});
             return self.walker("domKey", &[json!(name), m]).await.map(|_| ());
@@ -378,12 +381,18 @@ impl Page {
     pub async fn key_down(&self, key: &str) -> Result<()> {
         self.require_layout().await?;
         let (mods, name) = input::parse_key(key)?;
+        if input::uses_clipboard(mods, &name) {
+            return Ok(());
+        }
         self.cdp("Input.dispatchKeyEvent", input::cdp_key_event("down", mods, &name)).await.map(|_| ())
     }
 
     pub async fn key_up(&self, key: &str) -> Result<()> {
         self.require_layout().await?;
         let (mods, name) = input::parse_key(key)?;
+        if input::uses_clipboard(mods, &name) {
+            return Ok(());
+        }
         self.cdp("Input.dispatchKeyEvent", input::cdp_key_event("up", mods, &name)).await.map(|_| ())
     }
 

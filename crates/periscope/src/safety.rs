@@ -64,7 +64,7 @@ fn name_is_sensitive(s: &str) -> bool {
 // Names that carry a credential in a URL query. These are not applied to form fields: a field named
 // `code` or `key` is ordinary, a query parameter of that name is usually not.
 const URL_EXACT_TOKENS: &[&str] = &["token", "code", "key", "secret", "sig", "signature", "session", "sid", "auth", "oauth", "jwt", "bearer", "apikey"];
-const URL_CONTAINS: &[&str] = &["token", "secret", "apikey", "signature", "authorization"];
+const URL_CONTAINS: &[&str] = &["token", "secret", "apikey", "signature", "authorization", "session", "sessid", "auth", "passw", "credential"];
 pub const URL_MARK: &str = "REDACTED";
 
 fn query_name_is_sensitive(name: &str) -> bool {
@@ -77,7 +77,8 @@ fn query_name_is_sensitive(name: &str) -> bool {
 
 /// A URL that is safe to show an agent: no fragment, no user info, and the value of every query
 /// parameter whose name looks like a credential replaced by a fixed mark. `state` counts as one
-/// when a `code` parameter comes with it. A path that embeds a token is not recognised.
+/// when a `code` parameter comes with it, and so does a query segment that has no name. A path that
+/// embeds a token is not recognised.
 pub fn redact_url(url: &str) -> String {
     let Ok(mut u) = url::Url::parse(url) else {
         return url.split(['#', '?']).next().unwrap_or("").to_string();
@@ -87,22 +88,29 @@ pub fn redact_url(url: &str) -> String {
     let _ = u.set_password(None);
     let Some(q) = u.query().map(str::to_string) else { return u.to_string() };
     let name_of = |seg: &str| url::form_urlencoded::parse(seg.split('=').next().unwrap_or("").as_bytes()).next().map(|(k, _)| k.into_owned()).unwrap_or_default();
-    let has_code = q.split('&').any(|seg| tokens(&name_of(seg)).iter().any(|t| t == "code"));
-    let out: Vec<String> = q
-        .split('&')
-        .map(|seg| match seg.split_once('=') {
-            Some((raw, _)) => {
-                let name = name_of(seg);
-                if query_name_is_sensitive(&name) || (has_code && name.eq_ignore_ascii_case("state")) {
-                    format!("{raw}={URL_MARK}")
-                } else {
-                    seg.to_string()
+    // `;` separates pairs on some servers; a segment with no `=` has no name to judge, so it is treated as a value.
+    let segs = || q.split_inclusive(['&', ';']);
+    let has_code = segs().any(|seg| tokens(&name_of(seg.trim_end_matches(['&', ';']))).iter().any(|t| t == "code"));
+    let out: String = segs()
+        .map(|part| {
+            let seg = part.trim_end_matches(['&', ';']);
+            let sep = &part[seg.len()..];
+            let kept = match seg.split_once('=') {
+                Some((raw, _)) => {
+                    let name = name_of(seg);
+                    if query_name_is_sensitive(&name) || (has_code && name.eq_ignore_ascii_case("state")) {
+                        format!("{raw}={URL_MARK}")
+                    } else {
+                        seg.to_string()
+                    }
                 }
-            }
-            None => seg.to_string(),
+                None if seg.is_empty() => String::new(),
+                None => URL_MARK.to_string(),
+            };
+            format!("{kept}{sep}")
         })
         .collect();
-    u.set_query(Some(&out.join("&")));
+    u.set_query(Some(&out));
     u.to_string()
 }
 
@@ -220,8 +228,12 @@ mod tests {
             ("https://a.example/?access_token=a&id_token=b&refresh_token=c", "https://a.example/?access_token=REDACTED&id_token=REDACTED&refresh_token=REDACTED"),
             ("https://a.example/?api_key=a&apiKey=b&apikey=c&key=d&secret=e&sig=f&signature=g", "https://a.example/?api_key=REDACTED&apiKey=REDACTED&apikey=REDACTED&key=REDACTED&secret=REDACTED&sig=REDACTED&signature=REDACTED"),
             ("https://a.example/?session=a&sid=b&auth=c&password=d&user_password=e&cvv=f&otp_code=g&pwd=h&token=i", "https://a.example/?session=REDACTED&sid=REDACTED&auth=REDACTED&password=REDACTED&user_password=REDACTED&cvv=REDACTED&otp_code=REDACTED&pwd=REDACTED&token=REDACTED"),
-            ("https://a.example/?q=monkey&keyword=x&author=y&copy=z", "https://a.example/?q=monkey&keyword=x&author=y&copy=z"),
-            ("https://a.example/?tok%65n=a&flag&q=b%20c", "https://a.example/?tok%65n=REDACTED&flag&q=b%20c"),
+            ("https://a.example/?q=monkey&keyword=x&copy=z", "https://a.example/?q=monkey&keyword=x&copy=z"),
+            // The stricter reading wins where a name only resembles a credential: `author` is hidden with `authcode`.
+            ("https://a.example/?sessionid=a&authcode=b&PHPSESSID=c&author=d&passwd=e", "https://a.example/?sessionid=REDACTED&authcode=REDACTED&PHPSESSID=REDACTED&author=REDACTED&passwd=REDACTED"),
+            ("https://a.example/?a=1;token=b;c=2&sid=d", "https://a.example/?a=1;token=REDACTED;c=2&sid=REDACTED"),
+            ("https://a.example/cb?eyJhbGciOi", "https://a.example/cb?REDACTED"),
+            ("https://a.example/?tok%65n=a&flag&q=b%20c", "https://a.example/?tok%65n=REDACTED&REDACTED&q=b%20c"),
             ("https://user:pw@a.example/x?y=1#frag", "https://a.example/x?y=1"),
             ("about:blank", "about:blank"),
             ("", ""),

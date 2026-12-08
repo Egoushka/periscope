@@ -138,6 +138,17 @@ pub(crate) fn cdp_key(name: &str) -> CdpKey {
     }
 }
 
+/// A chord the engine itself maps to copy, cut or paste. The engine has one clipboard for every session on it, so these keys are never sent.
+pub(crate) fn uses_clipboard(mods: Mods, key: &str) -> bool {
+    match key.to_ascii_lowercase().as_str() {
+        "c" | "x" | "v" => mods.ctrl || mods.meta,
+        "insert" => mods.ctrl || mods.shift,
+        "delete" => mods.shift,
+        "copy" | "cut" | "paste" => true,
+        _ => false,
+    }
+}
+
 /// Editing command Chromium needs for a shortcut in headless mode (no OS keymap).
 pub(crate) fn shortcut_command(mods: Mods, key: &str) -> Option<&'static str> {
     if !(mods.ctrl || mods.meta) || mods.alt {
@@ -246,6 +257,18 @@ mod tests {
         assert_eq!(parse_key("Control++").unwrap().1, "+");
         assert!(parse_key("Hyper+a").is_err());
         assert!(parse_key("").is_err());
+    }
+
+    #[test]
+    fn clipboard_chords_are_recognised() {
+        for spec in ["Control+c", "Control+x", "Control+v", "Meta+V", "Control+Shift+v", "Shift+Insert", "Control+Insert", "Shift+Delete", "Paste"] {
+            let (m, k) = parse_key(spec).unwrap();
+            assert!(uses_clipboard(m, &k), "{spec}");
+        }
+        for spec in ["c", "v", "Control+a", "Delete", "Insert", "Shift+v", "Alt+c"] {
+            let (m, k) = parse_key(spec).unwrap();
+            assert!(!uses_clipboard(m, &k), "{spec}");
+        }
     }
 
     #[test]
