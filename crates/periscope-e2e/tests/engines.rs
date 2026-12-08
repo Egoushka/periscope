@@ -42,11 +42,12 @@ async fn form_submit(engine: &str) {
     )
     .await;
     rig.call_ok("select", json!({"session": id, "ref": topic, "value": "beta"})).await;
+    let filled = rig.snapshot_full(&id).await;
     rig.call_ok("click", json!({"session": id, "ref": send})).await;
     rig.call_ok("wait_for", json!({"session": id, "text": "Received", "timeout_ms": 15000})).await;
 
     let got = rig.fixture.first_submission(Duration::from_secs(10)).await.unwrap_or_else(|| panic!("[{engine}] the fixture server never saw the form"));
-    assert_eq!(got.get("name").map(String::as_str), Some("Ada Lovelace"), "[{engine}] submitted: {got:?}");
+    assert_eq!(got.get("name").map(String::as_str), Some("Ada Lovelace"), "[{engine}] submitted: {got:?}\nbefore the click the page read:\n{filled}");
     assert_eq!(got.get("email").map(String::as_str), Some("ada@example.test"), "[{engine}] submitted: {got:?}");
     assert_eq!(got.get("topic").map(String::as_str), Some("beta"), "[{engine}] submitted: {got:?}");
     assert_eq!(got.get("message").map(String::as_str), Some("hello from the e2e suite"), "[{engine}] submitted: {got:?}");

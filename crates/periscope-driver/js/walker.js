@@ -289,6 +289,12 @@
     if (sticks(el, v)) return;
     throw new Error('VALUE_NOT_SET ' + (ref || el.tagName.toLowerCase()));
   }
+  // Lets the driver confirm that real key input reached the field; an engine may accept the input command and do nothing.
+  S.holds = function (ref, text) {
+    const el = need(ref);
+    if (el.isContentEditable) return el.textContent === text;
+    return sticks(el, text);
+  };
   S.domType = function (ref, text) {
     const el = need(ref);
     el.focus();

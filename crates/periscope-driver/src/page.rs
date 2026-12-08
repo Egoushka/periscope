@@ -309,7 +309,13 @@ impl Page {
             let real = if text.is_empty() { self.key("Delete").await } else { self.insert_text(text).await };
             match real {
                 Err(Error::Protocol { .. }) | Err(Error::Unsupported(_)) => {}
-                other => return other,
+                Err(e) => return Err(e),
+                // An engine may acknowledge key input it never applied, so the field is read back before trusting it.
+                Ok(()) => {
+                    if self.walker("holds", &[json!(reference), json!(text)]).await.map(|v| v.as_bool().unwrap_or(true)).unwrap_or(true) {
+                        return Ok(());
+                    }
+                }
             }
         }
         self.walker("domType", &[json!(reference), json!(text)]).await.map(|_| ())

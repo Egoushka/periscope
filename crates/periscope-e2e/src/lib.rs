@@ -268,6 +268,63 @@ impl Rig {
         assert!(resp.status().is_success(), "GET {path} answered {}", resp.status());
         resp.json().await.expect("REST body is JSON")
     }
+
+    /// POST on the REST surface with the owner token; the status and the JSON body (null when there is none).
+    pub async fn rest_post(&self, path: &str) -> (u16, Value) {
+        let resp = self.http.post(format!("{}{path}", self.control)).bearer_auth(OWNER_TOKEN).send().await.expect("REST POST");
+        let status = resp.status().as_u16();
+        (status, resp.json().await.unwrap_or(Value::Null))
+    }
+
+    /// Status of a GET made with the agent token.
+    pub async fn agent_rest_status(&self, path: &str) -> u16 {
+        self.http.get(format!("{}{path}", self.control)).bearer_auth(AGENT_TOKEN).send().await.expect("REST GET as agent").status().as_u16()
+    }
+
+    /// A second MCP client that signs in with the agent token, so it sees agent-opened sessions only.
+    pub async fn agent_client(&self) -> Arc<RunningService<RoleClient, ()>> {
+        let cfg = StreamableHttpClientTransportConfig::with_uri(format!("{}/mcp", self.control)).auth_header(AGENT_TOKEN);
+        Arc::new(().serve(StreamableHttpClientTransport::from_config(cfg)).await.expect("connect the agent MCP client to /mcp"))
+    }
+
+    /// The person's input path: sends events over the live socket as the owner, then returns the text events
+    /// (state changes, `rejected`) seen while it settled.
+    pub async fn live_input(&self, session: &str, events: &[Value]) -> Vec<Value> {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+        let url = format!("{}/api/sessions/{session}/live", self.control.replacen("http", "ws", 1));
+        let mut req = url.into_client_request().expect("live socket request");
+        req.headers_mut().insert("authorization", format!("Bearer {OWNER_TOKEN}").parse().expect("authorization header"));
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.expect("open the live socket");
+        for e in events {
+            ws.send(Message::Text(e.to_string().into())).await.expect("send input");
+        }
+        let mut seen = Vec::new();
+        let end = Instant::now() + Duration::from_millis(800);
+        while let Ok(Some(Ok(m))) = tokio::time::timeout(end.saturating_duration_since(Instant::now()), ws.next()).await {
+            if let Message::Text(t) = m {
+                if let Ok(v) = serde_json::from_str::<Value>(t.as_ref()) {
+                    seen.push(v);
+                }
+            }
+        }
+        let _ = ws.close(None).await;
+        seen
+    }
+
+    /// Waits until the session reports `state` (`agent`, `human`, `needs-you`, ...) and returns whether it did.
+    pub async fn wait_state(&self, session: &str, state: &str) -> bool {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            if self.rest_get(&format!("/api/sessions/{session}")).await["state"] == state {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
 }
 
 pub async fn call_on(client: &RunningService<RoleClient, ()>, tool: &str, args: Value) -> ToolOut {
