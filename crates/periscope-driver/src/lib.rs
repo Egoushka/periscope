@@ -1,9 +1,13 @@
 //! Thin browser driver: CDP (Chromium, moli, Lightpanda) and WebDriver BiDi (Firefox) behind one API.
 //! No Playwright, no Node, no browser download. See `docs/driver-api.md` in the repository.
 
+mod bidi;
 mod browser;
+mod conn;
 mod engine;
 mod error;
+mod http;
+mod input;
 mod page;
 mod snapshot;
 mod types;

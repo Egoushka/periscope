@@ -47,6 +47,7 @@ pub(crate) fn parse_endpoint(s: &str) -> Result<Endpoint> {
 }
 
 impl Endpoint {
+    #[allow(dead_code)]
     pub fn host_port(&self) -> String {
         if self.host.contains(':') { format!("[{}]:{}", self.host, self.port) } else { format!("{}:{}", self.host, self.port) }
     }
