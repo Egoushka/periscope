@@ -186,6 +186,8 @@ pub struct Egress {
     allow: Vec<AllowEntry>,
     resolve: ResolveFn,
     refused: AtomicU64,
+    /// Plain `http://` through the proxy is refused for hosts not on the allow list (HTTPS-only, shield A4).
+    allow_http: bool,
     dial_timeout: Duration,
     header_timeout: Duration,
 }
@@ -202,6 +204,7 @@ impl Egress {
             allow,
             resolve,
             refused: AtomicU64::new(0),
+            allow_http: false,
             dial_timeout: Duration::from_secs(10),
             header_timeout: Duration::from_secs(15),
         }
@@ -215,6 +218,12 @@ impl Egress {
         self
     }
 
+    /// Lifts HTTPS-only (`PERISCOPE_ALLOW_HTTP=1`).
+    pub fn with_allow_http(mut self, on: bool) -> Self {
+        self.allow_http = on;
+        self
+    }
+
     pub fn from_env(allow: Option<&str>) -> Self {
         Self::new(
             allow.unwrap_or(""),
@@ -224,6 +233,7 @@ impl Egress {
                 })
             }),
         )
+        .with_allow_http(std::env::var("PERISCOPE_ALLOW_HTTP").is_ok_and(|v| v == "1"))
     }
 
     pub fn refused(&self) -> u64 {
@@ -344,6 +354,9 @@ impl Egress {
             return Ok(reply(StatusCode::BAD_REQUEST, "this is a proxy: send absolute http:// URIs or CONNECT"));
         }
         let Some((host, port)) = authority(req.uri(), 80) else { return Ok(reply(StatusCode::BAD_REQUEST, "bad target")) };
+        if !self.allow_http && !self.allowed(&host, port) {
+            return Ok(refusal(self.refuse(&host, port)));
+        }
         let upstream = match self.dial(&host, port).await {
             Ok(s) => s,
             Err(r) => return Ok(refusal(r)),
@@ -684,6 +697,18 @@ mod tests {
         assert_eq!(e.refused(), 4);
         let dialled = tokio::time::timeout(std::time::Duration::from_millis(200), target.accept()).await;
         assert!(dialled.is_err(), "the proxy opened a connection to a refused target");
+    }
+
+    #[tokio::test]
+    async fn plain_http_is_refused_before_any_lookup_unless_allowed() {
+        let (resolve, calls) = table(&[("site.test", "93.184.216.34")]);
+        let (e, addr) = proxy("", resolve).await;
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"GET http://site.test/x?token=s3cret HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n").await.unwrap();
+        let h = head(&mut c).await;
+        assert!(h.starts_with("HTTP/1.1 403"), "{h}");
+        assert_eq!(e.refused(), 1);
+        assert_eq!(*calls.lock().unwrap(), 0, "a refused plain-http request must not be resolved");
     }
 
     #[tokio::test]

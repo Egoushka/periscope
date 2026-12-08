@@ -65,6 +65,7 @@ pub const ENGINE_SERVICE_NAMES: [&str; 4] = ["chromium", "firefox", "moli", "lig
 const REFUSED_ADDRESS: &str = "a non-public address is not reachable";
 const REFUSED_NAME: &str = "an internal name is not reachable";
 const REFUSED_UNREADABLE: &str = "the address cannot be read";
+const REFUSED_PLAIN_HTTP: &str = "a page without HTTPS is not opened; use the https address";
 
 /// Names that mean this machine on any resolver: the browser resolves them to loopback itself.
 fn is_loopback_name(d: &str) -> bool {
@@ -119,12 +120,28 @@ pub struct NetGuard {
     exempt: Vec<(String, Option<u16>)>,
     /// Extra host names to refuse, e.g. the hosts of the configured engine URLs.
     services: Vec<String>,
+    /// Plain `http:` and `ws:` are refused for every host that is not exempt (HTTPS-only, shield A4). Off only
+    /// through `PERISCOPE_ALLOW_HTTP=1`, for an install that must reach an http-only public site.
+    allow_http: bool,
 }
 
 impl NetGuard {
-    /// Env `PERISCOPE_ALLOW_PRIVATE_HOSTS`: comma list of host[:port].
+    /// Env `PERISCOPE_ALLOW_PRIVATE_HOSTS`: comma list of host[:port]. `PERISCOPE_ALLOW_HTTP=1` lifts HTTPS-only.
     pub fn from_env() -> Self {
-        Self::default().with_exempt(&std::env::var("PERISCOPE_ALLOW_PRIVATE_HOSTS").unwrap_or_default())
+        let mut g = Self::default().with_exempt(&std::env::var("PERISCOPE_ALLOW_PRIVATE_HOSTS").unwrap_or_default());
+        g.allow_http = std::env::var("PERISCOPE_ALLOW_HTTP").is_ok_and(|v| v == "1");
+        g
+    }
+
+    /// True when the URL is a plain-text transport (`http`, `ws`) to a host that is not exempt.
+    fn plain_text_refused(&self, u: &Url) -> bool {
+        if self.allow_http || !matches!(u.scheme(), "http" | "ws") {
+            return false;
+        }
+        match u.host() {
+            Some(h) => !self.exempt_for(h.to_string().trim_matches(['[', ']']), u.port_or_known_default()),
+            None => false,
+        }
     }
 
     pub fn with_exempt(mut self, list: &str) -> Self {
@@ -162,6 +179,9 @@ impl NetGuard {
     pub fn check_request(&self, url: &str) -> Result<(), String> {
         let Ok(u) = Url::parse(url) else { return Err(REFUSED_UNREADABLE.into()) };
         let port = u.port_or_known_default();
+        if self.plain_text_refused(&u) {
+            return Err(REFUSED_PLAIN_HTTP.into());
+        }
         match u.host() {
             Some(Host::Ipv4(ip)) if !is_public_ip(IpAddr::V4(ip)) && !self.exempt_for(&ip.to_string(), port) => Err(REFUSED_ADDRESS.into()),
             Some(Host::Ipv6(ip)) if !is_public_ip(IpAddr::V6(ip)) && !self.exempt_for(&ip.to_string(), port) => Err(REFUSED_ADDRESS.into()),
@@ -287,9 +307,27 @@ mod tests {
         ] {
             assert!(g.check_request(u).is_err(), "{u}");
         }
-        for u in ["https://example.com/", "wss://example.com/socket", "https://notlocalhost.example/", "https://localhost.example/", "http://1.1.1.1/"] {
+        for u in ["https://example.com/", "wss://example.com/socket", "https://notlocalhost.example/", "https://localhost.example/", "https://1.1.1.1/"] {
             assert!(g.check_request(u).is_ok(), "{u}");
         }
+    }
+
+    #[test]
+    fn plain_http_is_refused_unless_exempt_or_switched_off() {
+        let g = NetGuard::default();
+        for u in ["http://example.com/", "ws://example.com/s", "http://1.1.1.1/", "http://EXAMPLE.com:8080/x"] {
+            assert_eq!(g.check_request(u).unwrap_err(), REFUSED_PLAIN_HTTP, "{u}");
+        }
+        for u in ["https://example.com/", "wss://example.com/s", "data:text/plain,x", "blob:https://example.com/id"] {
+            assert!(g.check_request(u).is_ok(), "{u}");
+        }
+        let exempt = NetGuard::default().with_exempt("127.0.0.1:8123,[::1]");
+        assert!(exempt.check_request("http://127.0.0.1:8123/").is_ok());
+        assert!(exempt.check_request("http://[::1]/").is_ok());
+        assert!(exempt.check_request("http://127.0.0.1:9/").is_err(), "another port is not exempt");
+        let mut off = NetGuard::default();
+        off.allow_http = true;
+        assert!(off.check_request("http://example.com/").is_ok());
     }
 
     #[test]
