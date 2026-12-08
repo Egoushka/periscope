@@ -17,6 +17,8 @@ This starts the control plane (`periscope`, port 8080 inside the compose network
 
 Engines are described in `session/README.md`.
 
+First run: once the stack is up, open the control plane's `/healthz` through your reverse proxy; it answers when the control plane is ready. There is no `doctor` command (this repo is a Docker stack). When you report a problem, give the image tag, your Docker version, your OS and the engine that failed.
+
 ## Configuration
 
 Control plane environment variables:
@@ -27,7 +29,7 @@ Control plane environment variables:
 | `PERISCOPE_ENGINE_STATS_<NAME>` | URL of the engine's port 9223 (stats). Default derived from the engine URL. |
 | `PERISCOPE_DATA_DIR` | Data directory (`/data` in the image). |
 | `PERISCOPE_PROFILE_KEY` | age identity for profiles. Secret. |
-| `PERISCOPE_OWNER_TOKEN` | Bearer token for Yehor's sessions (act, and profiles). Secret. |
+| `PERISCOPE_OWNER_TOKEN` | Bearer token for the owner's sessions (act, and profiles). Secret. |
 | `PERISCOPE_AGENT_TOKEN` | Bearer token for the reader tier (read sessions, no profile). Secret. |
 | `PERISCOPE_NOTIFY_URL` | URL that receives a JSON POST on hand-off. |
 | `PERISCOPE_PUBLIC_URL` | Public URL of the control plane. |
