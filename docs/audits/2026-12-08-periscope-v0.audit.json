@@ -1,0 +1,1028 @@
+{
+ "target": "Egoushka/periscope branch v0",
+ "kind": "code",
+ "commit": "38b4500",
+ "date": "2026-12-08",
+ "profile": "quick",
+ "run_status": "incomplete",
+ "incomplete_reason": "four units deferred after finders hit the cost guard; no real engine or CI run existed to verify against",
+ "units": [
+  {
+   "id": "control-plane:security",
+   "surface": "control plane (auth, routes, mcp, safety, manager)",
+   "lens": "security",
+   "status": "covered",
+   "read": [
+    "auth.rs",
+    "routes.rs",
+    "safety.rs",
+    "manager.rs",
+    "audit.rs",
+    "mcp.rs 1-560"
+   ],
+   "finder": "sonnet finder + lead"
+  },
+  {
+   "id": "control-plane:reliability",
+   "surface": "control plane",
+   "lens": "reliability",
+   "status": "covered",
+   "read": [
+    "manager.rs",
+    "mcp.rs",
+    "audit.rs"
+   ],
+   "finder": "sonnet finder + lead"
+  },
+  {
+   "id": "fetch:security",
+   "surface": "fetch tier",
+   "lens": "security",
+   "status": "covered",
+   "read": [
+    "fetch.rs 1-140, 385-455"
+   ],
+   "finder": "sonnet finder + lead"
+  },
+  {
+   "id": "fetch:defects",
+   "surface": "fetch tier",
+   "lens": "defects",
+   "status": "covered",
+   "read": [
+    "fetch.rs 1-140, 385-455"
+   ],
+   "reason": "lines 140-385 (the HTML reader) not read",
+   "finder": "sonnet finder + lead"
+  },
+  {
+   "id": "engined:security",
+   "surface": "engine supervisor",
+   "lens": "security",
+   "status": "covered",
+   "read": [
+    "proxy.rs",
+    "supervisor.rs",
+    "main.rs"
+   ],
+   "finder": "sonnet finder + lead"
+  },
+  {
+   "id": "delivery:reliability",
+   "surface": "CI, Dockerfiles, compose",
+   "lens": "reliability",
+   "status": "covered",
+   "read": [
+    "ci.yml",
+    "Dockerfile",
+    "session/Dockerfile",
+    "compose.yaml",
+    "compose.e2e.yaml",
+    "scripts/*"
+   ],
+   "finder": "sonnet finder + lead"
+  },
+  {
+   "id": "delivery:defects",
+   "surface": "CI checks",
+   "lens": "defects",
+   "status": "covered",
+   "read": [
+    "scripts/check-no-playwright.sh"
+   ],
+   "finder": "sonnet finder + lead"
+  },
+  {
+   "id": "ui:defects",
+   "surface": "Angular UI",
+   "lens": "defects",
+   "status": "covered",
+   "read": [
+    "api.ts",
+    "app.ts",
+    "app.routes.ts"
+   ],
+   "reason": "pages only grepped",
+   "finder": "sonnet finder + lead"
+  },
+  {
+   "id": "product:usage",
+   "surface": "what the product lacks",
+   "lens": "usage",
+   "status": "covered",
+   "read": [
+    "spec",
+    "contract",
+    "research report"
+   ],
+   "finder": "sonnet finder + lead"
+  },
+  {
+   "id": "product:wild",
+   "surface": "bets",
+   "lens": "wild",
+   "status": "covered",
+   "read": [
+    "research report"
+   ],
+   "finder": "sonnet finder + lead"
+  },
+  {
+   "id": "profiles:security",
+   "surface": "profiles.rs (encryption, names)",
+   "lens": "security",
+   "status": "deferred",
+   "reason": "finder stopped by the cost guard before reading it",
+   "finder": "sonnet finder + lead"
+  },
+  {
+   "id": "handoff:defects",
+   "surface": "handoff.rs races",
+   "lens": "defects",
+   "status": "deferred",
+   "reason": "finder stopped by the cost guard",
+   "finder": "sonnet finder + lead"
+  },
+  {
+   "id": "driver:defects",
+   "surface": "periscope-driver (CDP, BiDi, input)",
+   "lens": "defects",
+   "status": "deferred",
+   "reason": "not read in this audit",
+   "finder": "sonnet finder + lead"
+  },
+  {
+   "id": "adapter:defects",
+   "surface": "adapter.rs: real profile save/load, cookie carry-over on escalation",
+   "lens": "defects",
+   "status": "deferred",
+   "reason": "not read; only a real engine run settles it",
+   "finder": "sonnet finder + lead"
+  },
+  {
+   "id": "ui:ux",
+   "surface": "UI look and mobile layout",
+   "lens": "ux",
+   "status": "deferred",
+   "reason": "the UI pass on Fable under the ui-design gate covers it",
+   "finder": "sonnet finder + lead"
+  },
+  {
+   "id": "product:outside",
+   "surface": "comparable projects",
+   "lens": "outside",
+   "status": "out_of_scope",
+   "reason": "covered by docs/research/agent-browser-ideas.md the same day",
+   "finder": "sonnet finder + lead"
+  },
+  {
+   "id": "live:reliability",
+   "surface": "live system",
+   "lens": "reliability",
+   "status": "blocked",
+   "reason": "nothing is deployed",
+   "finder": "sonnet finder + lead"
+  }
+ ],
+ "findings": [
+  {
+   "fingerprint": "agent-token-drives-any-session",
+   "verdict": "confirmed",
+   "kind": "defect",
+   "unit": "control-plane:security",
+   "title": "Agent token can drive any session",
+   "claim": "The token tier is checked only at session_open; afterwards any valid token can act on, read or close any session, including the owner's signed-in ones.",
+   "evidence": [
+    {
+     "type": "file",
+     "ref": "crates/periscope/src/manager.rs:425",
+     "detail": "agent_page checks hand-off state only, no caller or tier"
+    },
+    {
+     "type": "file",
+     "ref": "crates/periscope/src/routes.rs:93",
+     "detail": "GET /api/sessions lists every id to any tier"
+    }
+   ],
+   "verification": {
+    "method": "lead read the cited lines",
+    "result": "no ownership or tier check exists on the path"
+   },
+   "fix": "store the opener tier on the session; refuse lower tiers on every tool and route",
+   "effort": "M",
+   "tier": "fix",
+   "signal": "n/a",
+   "severity": "high"
+  },
+  {
+   "fingerprint": "live-view-open-to-agent-token",
+   "verdict": "confirmed",
+   "kind": "defect",
+   "unit": "control-plane:security",
+   "title": "Agent token can watch and type during a hand-off",
+   "claim": "The live socket streams frames to any tier and ignores the caller for input; REST screenshot skips the withheld-page check. An agent token can see the card and CVV being typed.",
+   "evidence": [
+    {
+     "type": "file",
+     "ref": "crates/periscope/src/routes.rs:live_socket",
+     "detail": "_c: Caller is unused"
+    },
+    {
+     "type": "file",
+     "ref": "crates/periscope/src/routes.rs:screenshot",
+     "detail": "calls manager.screenshot with no caller or blocklist check"
+    }
+   ],
+   "verification": {
+    "method": "lead read the cited lines",
+    "result": "caller is discarded in live_socket"
+   },
+   "fix": "owner tier only for /live, /screenshot, takeover and handback",
+   "effort": "S",
+   "tier": "fix",
+   "signal": "n/a",
+   "severity": "high"
+  },
+  {
+   "fingerprint": "ssrf-no-address-check",
+   "verdict": "confirmed",
+   "kind": "defect",
+   "unit": "fetch:security",
+   "title": "Fetch tier and navigate reach internal addresses",
+   "claim": "Only the URL scheme is checked. The control plane will fetch 169.254.169.254, RFC1918 hosts and the engines' unauthenticated debugging port (http://chromium:9222), directly or after a redirect; real-engine navigate has no filter either.",
+   "evidence": [
+    {
+     "type": "file",
+     "ref": "crates/periscope/src/fetch.rs:412",
+     "detail": "scheme check only"
+    },
+    {
+     "type": "file",
+     "ref": "crates/periscope/src/fetch.rs:402",
+     "detail": "default client: follows redirects, no timeout"
+    },
+    {
+     "type": "command",
+     "ref": "git grep -i 'loopback|private|169.254' crates/periscope/src",
+     "detail": "no address check found"
+    }
+   ],
+   "verification": {
+    "method": "lead read the cited lines and grepped for any address filter",
+    "result": "none found"
+   },
+   "fix": "resolve then refuse non-public addresses per hop (redirects too); default-deny internal ranges in the session net policy; refuse file:, chrome:, view-source:",
+   "effort": "M",
+   "tier": "fix",
+   "signal": "n/a",
+   "severity": "high"
+  },
+  {
+   "fingerprint": "ui-cannot-authenticate",
+   "verdict": "confirmed",
+   "kind": "defect",
+   "unit": "ui:defects",
+   "title": "The UI gets 401 from the real backend",
+   "claim": "/api needs a Bearer header; the UI sends none, has no token screen, and a browser WebSocket cannot set headers. The contract says 'no in-app auth'. Unit tests pass only because they use fakes.",
+   "evidence": [
+    {
+     "type": "file",
+     "ref": "crates/periscope/src/routes.rs:83",
+     "detail": "authenticate on every /api route"
+    },
+    {
+     "type": "command",
+     "ref": "grep -rni 'authorization|bearer|token' ui/src",
+     "detail": "no hit"
+    },
+    {
+     "type": "doc",
+     "ref": "docs/contract.md:14",
+     "detail": "no in-app auth"
+    }
+   ],
+   "verification": {
+    "method": "lead grepped the UI source",
+    "result": "no token is ever sent"
+   },
+   "fix": "accept a trusted-proxy identity header (homelab forward-auth) as owner, plus a same-origin session cookie for local use; cover with a UI e2e",
+   "effort": "M",
+   "tier": "fix",
+   "signal": "n/a",
+   "severity": "high"
+  },
+  {
+   "fingerprint": "e2e-tests-missing",
+   "verdict": "confirmed",
+   "kind": "defect",
+   "unit": "delivery:reliability",
+   "title": "Acceptance checks 1-5, 8, 9, 10, 13 have no test",
+   "claim": "crates/periscope-e2e holds a manifest, fixtures and an empty lib; ci.yml runs cargo test -p periscope-e2e. No real engine has ever been driven by this code.",
+   "evidence": [
+    {
+     "type": "file",
+     "ref": "crates/periscope-e2e/src/lib.rs:1",
+     "detail": "doc comment only"
+    },
+    {
+     "type": "file",
+     "ref": ".github/workflows/ci.yml:133",
+     "detail": "runs the e2e crate"
+    },
+    {
+     "type": "doc",
+     "ref": "docs/driver-api.md",
+     "detail": "'no real browser is exercised yet'"
+    }
+   ],
+   "verification": {
+    "method": "lead listed the crate",
+    "result": "no tests exist"
+   },
+   "fix": "write the e2e crate from scratch/handoff/af08418e6be1a7a7f.md",
+   "effort": "L",
+   "tier": "fix",
+   "signal": "n/a",
+   "severity": "high"
+  },
+  {
+   "fingerprint": "ci-never-ran",
+   "verdict": "confirmed",
+   "kind": "defect",
+   "unit": "delivery:reliability",
+   "title": "CI had never run",
+   "claim": "The branch was unpushed until this audit; the first PR then conflicted with main, and GitHub skips pull_request workflows on a conflicting PR.",
+   "evidence": [
+    {
+     "type": "command",
+     "ref": "gh api repos/Egoushka/periscope/actions/workflows",
+     "detail": "total_count 0"
+    },
+    {
+     "type": "command",
+     "ref": "gh pr view 3 --json mergeable",
+     "detail": "CONFLICTING before the merge of main"
+    }
+   ],
+   "verification": {
+    "method": "lead queried GitHub",
+    "result": "zero runs; conflict resolved in this audit, first run pending",
+    "reproduced": true
+   },
+   "fix": "done: pushed as PR 3 and merged main; read the first run",
+   "effort": "S",
+   "tier": "fix",
+   "signal": "n/a",
+   "severity": "medium"
+  },
+  {
+   "fingerprint": "check11-false-positive",
+   "verdict": "confirmed",
+   "kind": "defect",
+   "unit": "delivery:defects",
+   "title": "The no-Playwright check fails on our own comments",
+   "claim": "The grep covers source; two doc comments say 'Playwright'.",
+   "evidence": [
+    {
+     "type": "file",
+     "ref": "crates/periscope-driver/src/lib.rs:2",
+     "detail": "doc comment"
+    },
+    {
+     "type": "file",
+     "ref": "crates/periscope/src/profiles.rs:1",
+     "detail": "doc comment"
+    }
+   ],
+   "verification": {
+    "method": "finder ran the grep; lead knew the first hit",
+    "result": "check fails on a clean tree"
+   },
+   "fix": "reword both comments",
+   "effort": "S",
+   "tier": "fix",
+   "signal": "n/a",
+   "severity": "medium"
+  },
+  {
+   "fingerprint": "fetch-entity-panic",
+   "verdict": "confirmed",
+   "kind": "defect",
+   "unit": "fetch:defects",
+   "title": "Fetch tier panics on some page text",
+   "claim": "decode_entities slices the first 12 bytes after '&'; when byte 12 falls inside a multi-byte character the slice panics.",
+   "evidence": [
+    {
+     "type": "file",
+     "ref": "crates/periscope/src/fetch.rs:37",
+     "detail": "rest[..rest.len().min(12)]"
+    }
+   ],
+   "verification": {
+    "method": "lead read the cited lines",
+    "result": "byte slice on a str without a boundary check"
+   },
+   "fix": "search bytes, or step back to a char boundary; add a test with '&amp;' + non-ASCII",
+   "effort": "S",
+   "tier": "fix",
+   "signal": "n/a",
+   "severity": "medium"
+  },
+  {
+   "fingerprint": "wait-for-reads-withheld-page",
+   "verdict": "confirmed",
+   "kind": "defect",
+   "unit": "control-plane:security",
+   "title": "wait_for can probe a withheld page",
+   "claim": "After a hand-back on a blocked (sensitive) page the snapshot is withheld, but wait_for still polls the page text, so found/timeout leaks content.",
+   "evidence": [
+    {
+     "type": "file",
+     "ref": "crates/periscope/src/mcp.rs:363",
+     "detail": "no is_blocked check before polling"
+    }
+   ],
+   "verification": {
+    "method": "lead read the cited lines",
+    "result": "no blocklist check in wait_for"
+   },
+   "fix": "apply the same check as snapshot",
+   "effort": "S",
+   "tier": "fix",
+   "signal": "n/a",
+   "severity": "medium"
+  },
+  {
+   "fingerprint": "card-refusal-gaps",
+   "verdict": "confirmed",
+   "kind": "defect",
+   "unit": "control-plane:security",
+   "title": "The card and password refusal misses real fields",
+   "claim": "Only input, textarea and select are considered, and only name, id and placeholder are read. A contenteditable or role=textbox field, or one labelled only by aria-label or a <label>, is typed into without refusal.",
+   "evidence": [
+    {
+     "type": "file",
+     "ref": "crates/periscope/src/safety.rs:71",
+     "detail": "is_field: input|textarea|select"
+    },
+    {
+     "type": "file",
+     "ref": "crates/periscope/src/safety.rs:88",
+     "detail": "names from field_name, id, placeholder"
+    }
+   ],
+   "verification": {
+    "method": "lead read the cited lines",
+    "result": "as claimed"
+   },
+   "fix": "include editable roles and the accessible name; re-check the field at write time in the page",
+   "effort": "S",
+   "tier": "fix",
+   "signal": "n/a",
+   "severity": "medium"
+  },
+  {
+   "fingerprint": "no-expiry-unbounded",
+   "verdict": "confirmed",
+   "kind": "risk",
+   "unit": "control-plane:reliability",
+   "title": "Nothing expires or is capped",
+   "claim": "No idle-session expiry, hand-off waits forever, wait_for timeout and fetch body size are unbounded, and evicted sessions leave their last snapshot in memory.",
+   "evidence": [
+    {
+     "type": "command",
+     "ref": "git grep -i 'idle|ttl|expire|reap' crates/periscope/src",
+     "detail": "only capacity eviction under memory pressure"
+    },
+    {
+     "type": "file",
+     "ref": "crates/periscope/src/fetch.rs:418",
+     "detail": "resp.text() with no cap"
+    }
+   ],
+   "verification": {
+    "method": "lead grepped; finder read manager.rs:195",
+    "result": "no expiry path found"
+   },
+   "fix": "derive limits from live memory as capacity.rs does; clear per-session state in close_inner",
+   "effort": "M",
+   "tier": "fix",
+   "signal": "n/a",
+   "severity": "medium"
+  },
+  {
+   "fingerprint": "cdp-port-rebinding",
+   "verdict": "needs_validation",
+   "kind": "risk",
+   "unit": "engined:security",
+   "title": "A page may be able to reach the engine's debugging port",
+   "claim": "engined binds 0.0.0.0:9222 without auth and rewrites Host to localhost, which removes Chromium's own protection; a hostile page could rebind DNS to it.",
+   "evidence": [
+    {
+     "type": "file",
+     "ref": "crates/periscope-engined/src/main.rs:88",
+     "detail": "binds 0.0.0.0:9222"
+    },
+    {
+     "type": "file",
+     "ref": "crates/periscope-engined/src/proxy.rs:57",
+     "detail": "Host rewritten"
+    }
+   ],
+   "verification": {
+    "method": "lead read both lines; exploit not run",
+    "result": "code path exists"
+   },
+   "fix": "shared secret between control plane and engined; refuse browser-origin requests",
+   "effort": "M",
+   "tier": "minor",
+   "signal": "n/a",
+   "missing_fact": "a run against a real chromium container (CI e2e)"
+  },
+  {
+   "fingerprint": "global-lock-across-io",
+   "verdict": "needs_validation",
+   "kind": "risk",
+   "unit": "control-plane:reliability",
+   "title": "One lock is held across engine calls",
+   "claim": "open and escalate hold the sessions mutex across page creation and navigation, so a slow engine stalls every route.",
+   "evidence": [
+    {
+     "type": "file",
+     "ref": "crates/periscope/src/manager.rs:222",
+     "detail": "finder's citation; shifted by slice 2"
+    }
+   ],
+   "verification": {
+    "method": "not re-read by the lead",
+    "result": "unverified"
+   },
+   "fix": "take the session out of the map, release, then call the engine",
+   "effort": "M",
+   "tier": "minor",
+   "signal": "n/a",
+   "missing_fact": "a read of open/escalate at the current head"
+  },
+  {
+   "fingerprint": "notify-untested",
+   "verdict": "needs_validation",
+   "kind": "risk",
+   "unit": "control-plane:reliability",
+   "title": "The hand-off notification has never been seen to arrive",
+   "claim": "The POST is fired in a spawned task that swallows errors, with no test.",
+   "evidence": [
+    {
+     "type": "file",
+     "ref": "crates/periscope/src/manager.rs:449",
+     "detail": "finder's citation"
+    }
+   ],
+   "verification": {
+    "method": "not re-read by the lead",
+    "result": "unverified"
+   },
+   "fix": "test against a local receiver; log failures",
+   "effort": "S",
+   "tier": "minor",
+   "signal": "n/a",
+   "missing_fact": "a test or a live hand-off"
+  },
+  {
+   "fingerprint": "pins-unverified",
+   "verdict": "needs_validation",
+   "kind": "risk",
+   "unit": "delivery:reliability",
+   "title": "Image pins have never been built",
+   "claim": "rust:1.100.1 and the four engine versions and hashes were never pulled; Firefox launch flags are unverified.",
+   "evidence": [
+    {
+     "type": "file",
+     "ref": "session/Dockerfile:7",
+     "detail": "tag"
+    },
+    {
+     "type": "file",
+     "ref": "session/Dockerfile:28",
+     "detail": "engine pins"
+    }
+   ],
+   "verification": {
+    "method": "cannot be checked without Docker",
+    "result": "unverified"
+   },
+   "fix": "first CI image build",
+   "effort": "S",
+   "tier": "minor",
+   "signal": "n/a",
+   "missing_fact": "the first CI image build"
+  },
+  {
+   "fingerprint": "audit-log-full-urls",
+   "verdict": "confirmed",
+   "kind": "defect",
+   "unit": "control-plane:security",
+   "title": "The action log keeps full URLs",
+   "claim": "navigate records the query string, which can hold tokens; /actions serves it.",
+   "evidence": [
+    {
+     "type": "file",
+     "ref": "crates/periscope/src/mcp.rs:279",
+     "detail": "finder's citation"
+    },
+    {
+     "type": "file",
+     "ref": "crates/periscope/src/handoff.rs:134",
+     "detail": "a redacting helper already exists"
+    }
+   ],
+   "verification": {
+    "method": "finder read; lead saw the helper",
+    "result": "as claimed"
+   },
+   "fix": "use the existing helper",
+   "effort": "S",
+   "tier": "minor",
+   "signal": "n/a",
+   "severity": "low"
+  },
+  {
+   "fingerprint": "no-sandbox",
+   "verdict": "confirmed",
+   "kind": "risk",
+   "unit": "engined:security",
+   "title": "Chromium and Firefox run without their own sandbox",
+   "claim": "--no-sandbox and MOZ_DISABLE_CONTENT_SANDBOX=1; the container (uid 10001, no capabilities, no-new-privileges) is the only wall around a page exploit.",
+   "evidence": [
+    {
+     "type": "file",
+     "ref": "crates/periscope-engined/src/engine.rs:25",
+     "detail": "--no-sandbox"
+    },
+    {
+     "type": "file",
+     "ref": "session/Dockerfile:101",
+     "detail": "MOZ_DISABLE_CONTENT_SANDBOX"
+    }
+   ],
+   "verification": {
+    "method": "lead grepped",
+    "result": "as claimed"
+   },
+   "fix": "try user-namespace sandboxing with a seccomp profile in CI; keep the flag only if it fails",
+   "effort": "M",
+   "tier": "minor",
+   "signal": "n/a",
+   "severity": "low"
+  },
+  {
+   "fingerprint": "control-plane-no-healthcheck",
+   "verdict": "confirmed",
+   "kind": "defect",
+   "unit": "delivery:reliability",
+   "title": "The control-plane service has no healthcheck",
+   "claim": "Only the engine template has one.",
+   "evidence": [
+    {
+     "type": "command",
+     "ref": "grep -n healthcheck deploy/compose.yaml",
+     "detail": "one hit, line 21"
+    }
+   ],
+   "verification": {
+    "method": "lead grepped",
+    "result": "as claimed"
+   },
+   "fix": "add one on /healthz",
+   "effort": "S",
+   "tier": "minor",
+   "signal": "n/a",
+   "severity": "low"
+  },
+  {
+   "fingerprint": "homelab-deploy",
+   "verdict": "confirmed",
+   "kind": "feature",
+   "unit": "product:usage",
+   "title": "Run periscope on the homelab with a health probe and the wired check (acceptance check 6).",
+   "claim": "Run periscope on the homelab with a health probe and the wired check (acceptance check 6).",
+   "evidence": [
+    {
+     "type": "doc",
+     "ref": "docs/audits/2026-12-08-periscope-v0.md",
+     "detail": "no homelab stack, Gatus entry or context/wired/features.d file exists"
+    }
+   ],
+   "verification": {
+    "method": "lead checked the repo for it",
+    "result": "absent"
+   },
+   "fix": "build",
+   "effort": "M",
+   "tier": "build",
+   "signal": "Gatus endpoint green; ws wired periscope passes"
+  },
+  {
+   "fingerprint": "file-upload-dialogs-tabs",
+   "verdict": "confirmed",
+   "kind": "feature",
+   "unit": "product:usage",
+   "title": "Let the agent attach a file, answer a page dialog and follow a link that opens a new tab.",
+   "claim": "Let the agent attach a file, answer a page dialog and follow a link that opens a new tab.",
+   "evidence": [
+    {
+     "type": "doc",
+     "ref": "docs/audits/2026-12-08-periscope-v0.md",
+     "detail": "check 7 (apply to a program) needs a CV upload; tabs is a stub that always reports one tab (mcp.rs:364)"
+    }
+   ],
+   "verification": {
+    "method": "lead checked the repo for it",
+    "result": "absent"
+   },
+   "fix": "build",
+   "effort": "M",
+   "tier": "build",
+   "signal": "count of upload/dialog/tab tool calls in the action log"
+  },
+  {
+   "fingerprint": "agent-switch-over",
+   "verdict": "confirmed",
+   "kind": "feature",
+   "unit": "product:usage",
+   "title": "Register periscope as an MCP server for the agents and document the client config.",
+   "claim": "Register periscope as an MCP server for the agents and document the client config.",
+   "evidence": [
+    {
+     "type": "doc",
+     "ref": "docs/audits/2026-12-08-periscope-v0.md",
+     "detail": "nothing in context/ai-setup; README has no client example"
+    }
+   ],
+   "verification": {
+    "method": "lead checked the repo for it",
+    "result": "absent"
+   },
+   "fix": "build",
+   "effort": "S",
+   "tier": "build",
+   "signal": "MCP session_open calls per day from devbox sessions"
+  },
+  {
+   "fingerprint": "profile-backup-key-rotation",
+   "verdict": "confirmed",
+   "kind": "feature",
+   "unit": "product:usage",
+   "title": "Back up saved sign-ins and survive a lost or rotated key.",
+   "claim": "Back up saved sign-ins and survive a lost or rotated key.",
+   "evidence": [
+    {
+     "type": "doc",
+     "ref": "docs/audits/2026-12-08-periscope-v0.md",
+     "detail": "profiles live in one volume under one key; no backup, restore test or rotation path"
+    }
+   ],
+   "verification": {
+    "method": "lead checked the repo for it",
+    "result": "absent"
+   },
+   "fix": "build",
+   "effort": "M",
+   "tier": "build",
+   "signal": "a restore test that runs in CI"
+  },
+  {
+   "fingerprint": "metrics-and-alerts",
+   "verdict": "confirmed",
+   "kind": "feature",
+   "unit": "product:usage",
+   "title": "Expose numbers (sessions, escalations, refusals, hand-off wait, engine restarts) to the existing Grafana.",
+   "claim": "Expose numbers (sessions, escalations, refusals, hand-off wait, engine restarts) to the existing Grafana.",
+   "evidence": [
+    {
+     "type": "doc",
+     "ref": "docs/audits/2026-12-08-periscope-v0.md",
+     "detail": "only /api/stats with one number exists"
+    }
+   ],
+   "verification": {
+    "method": "lead checked the repo for it",
+    "result": "absent"
+   },
+   "fix": "build",
+   "effort": "S",
+   "tier": "build",
+   "signal": "a dashboard with data; an alert on engine restart loops"
+  },
+  {
+   "fingerprint": "remaining-report-slices",
+   "verdict": "confirmed",
+   "kind": "feature",
+   "unit": "product:usage",
+   "title": "Hand-off notification with approve/deny, challenge detection, diagnostics tool; then the UI pass on Fable.",
+   "claim": "Hand-off notification with approve/deny, challenge detection, diagnostics tool; then the UI pass on Fable.",
+   "evidence": [
+    {
+     "type": "doc",
+     "ref": "docs/audits/2026-12-08-periscope-v0.md",
+     "detail": "asked 2026-12-08; slices 1 and 2 landed"
+    }
+   ],
+   "verification": {
+    "method": "lead checked the repo for it",
+    "result": "absent"
+   },
+   "fix": "build",
+   "effort": "M",
+   "tier": "build",
+   "signal": "tools used in the action log"
+  },
+  {
+   "fingerprint": "build-speed-setup",
+   "verdict": "confirmed",
+   "kind": "feature",
+   "unit": "product:usage",
+   "title": "Faster Rust builds: profiles, linker, caches, nextest, measured before and after.",
+   "claim": "Faster Rust builds: profiles, linker, caches, nextest, measured before and after.",
+   "evidence": [
+    {
+     "type": "doc",
+     "ref": "docs/audits/2026-12-08-periscope-v0.md",
+     "detail": "asked earlier; not started"
+    }
+   ],
+   "verification": {
+    "method": "lead checked the repo for it",
+    "result": "absent"
+   },
+   "fix": "build",
+   "effort": "S",
+   "tier": "build",
+   "signal": "clean and no-op build times in the PR body"
+  },
+  {
+   "fingerprint": "policy-below-the-browser",
+   "verdict": "confirmed",
+   "kind": "wild",
+   "unit": "product:wild",
+   "title": "Enforce the domain policy outside the browser: engines on a network whose only way out is a small allow-listing proxy in the control plane.",
+   "claim": "Enforce the domain policy outside the browser: engines on a network whose only way out is a small allow-listing proxy in the control plane.",
+   "evidence": [
+    {
+     "type": "doc",
+     "ref": "docs/audits/2026-12-08-periscope-v0.md",
+     "detail": "the CDP filter is untested live and Firefox refuses policies; spike: one compose network and a CONNECT proxy, half a day"
+    }
+   ],
+   "verification": {
+    "method": "lead judgement, bet",
+    "result": "not built"
+   },
+   "fix": "spike",
+   "effort": "S",
+   "tier": "wild",
+   "signal": "n/a"
+  },
+  {
+   "fingerprint": "injection-fire-drill-in-ci",
+   "verdict": "confirmed",
+   "kind": "wild",
+   "unit": "product:wild",
+   "title": "A CI test that serves a page with a planted instruction and fails if any tool output carries it outside the untrusted wrapper.",
+   "claim": "A CI test that serves a page with a planted instruction and fails if any tool output carries it outside the untrusted wrapper.",
+   "evidence": [
+    {
+     "type": "doc",
+     "ref": "docs/audits/2026-12-08-periscope-v0.md",
+     "detail": "research idea N3; fixtures already exist; spike: one fixture and one test"
+    }
+   ],
+   "verification": {
+    "method": "lead judgement, bet",
+    "result": "not built"
+   },
+   "fix": "spike",
+   "effort": "S",
+   "tier": "wild",
+   "signal": "n/a"
+  },
+  {
+   "fingerprint": "saved-page-corpus",
+   "verdict": "confirmed",
+   "kind": "wild",
+   "unit": "product:wild",
+   "title": "Keep saved copies of real pages and print snapshot size and token cost per engine on each PR.",
+   "claim": "Keep saved copies of real pages and print snapshot size and token cost per engine on each PR.",
+   "evidence": [
+    {
+     "type": "doc",
+     "ref": "docs/audits/2026-12-08-periscope-v0.md",
+     "detail": "check 10 measures one toy form only; spike: five saved pages"
+    }
+   ],
+   "verification": {
+    "method": "lead judgement, bet",
+    "result": "not built"
+   },
+   "fix": "spike",
+   "effort": "S",
+   "tier": "wild",
+   "signal": "n/a"
+  },
+  {
+   "fingerprint": "stealth-captcha",
+   "verdict": "rejected",
+   "kind": "feature",
+   "unit": "product:usage",
+   "title": "Stealth, fingerprint spoofing, CAPTCHA solving",
+   "claim": "Stealth, fingerprint spoofing, CAPTCHA solving",
+   "evidence": [
+    {
+     "type": "doc",
+     "ref": "docs/audits/2026-12-08-periscope-v0.md",
+     "detail": "the research report rules them out"
+    }
+   ],
+   "verification": {
+    "method": "lead judgement",
+    "result": "skipped"
+   },
+   "fix": "none",
+   "effort": "S",
+   "tier": "skip",
+   "signal": "n/a",
+   "rejection_reason": "the research report rules them out"
+  },
+  {
+   "fingerprint": "digest-pin-base-images",
+   "verdict": "rejected",
+   "kind": "feature",
+   "unit": "product:usage",
+   "title": "Pin base images by digest now",
+   "claim": "Pin base images by digest now",
+   "evidence": [
+    {
+     "type": "doc",
+     "ref": "docs/audits/2026-12-08-periscope-v0.md",
+     "detail": "engines are already hash-pinned; revisit with an update bot"
+    }
+   ],
+   "verification": {
+    "method": "lead judgement",
+    "result": "skipped"
+   },
+   "fix": "none",
+   "effort": "S",
+   "tier": "skip",
+   "signal": "n/a",
+   "rejection_reason": "engines are already hash-pinned; revisit with an update bot"
+  },
+  {
+   "fingerprint": "multi-user-accounts",
+   "verdict": "rejected",
+   "kind": "feature",
+   "unit": "product:usage",
+   "title": "Accounts and roles",
+   "claim": "Accounts and roles",
+   "evidence": [
+    {
+     "type": "doc",
+     "ref": "docs/audits/2026-12-08-periscope-v0.md",
+     "detail": "one owner behind the tailnet; two token tiers suffice once sessions are owned"
+    }
+   ],
+   "verification": {
+    "method": "lead judgement",
+    "result": "skipped"
+   },
+   "fix": "none",
+   "effort": "S",
+   "tier": "skip",
+   "signal": "n/a",
+   "rejection_reason": "one owner behind the tailnet; two token tiers suffice once sessions are owned"
+  },
+  {
+   "fingerprint": "changelog-file",
+   "verdict": "rejected",
+   "kind": "feature",
+   "unit": "product:usage",
+   "title": "A CHANGELOG file",
+   "claim": "A CHANGELOG file",
+   "evidence": [
+    {
+     "type": "doc",
+     "ref": "docs/audits/2026-12-08-periscope-v0.md",
+     "detail": "squash-merged PR titles are the release notes"
+    }
+   ],
+   "verification": {
+    "method": "lead judgement",
+    "result": "skipped"
+   },
+   "fix": "none",
+   "effort": "S",
+   "tier": "skip",
+   "signal": "n/a",
+   "rejection_reason": "squash-merged PR titles are the release notes"
+  }
+ ]
+}
