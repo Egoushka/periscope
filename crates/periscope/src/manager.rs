@@ -22,6 +22,31 @@ use crate::util;
 
 const MB: u64 = 1024 * 1024;
 
+/// Bounds on how long anything may live or wait. Defaults are defined here once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// A session with no agent or owner activity this long is closed.
+    pub idle_secs: u64,
+    /// The same for a session in a hand-off, and how long an unanswered hand-off is awaited.
+    pub handoff_secs: u64,
+    /// Upper bound for `wait_for`'s `timeout_ms`.
+    pub wait_max_ms: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { idle_secs: 900, handoff_secs: 1800, wait_max_ms: 60_000 }
+    }
+}
+
+impl Limits {
+    pub fn from_env() -> Self {
+        let d = Self::default();
+        let get = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).filter(|v| *v > 0).unwrap_or(d);
+        Limits { idle_secs: get("PERISCOPE_IDLE_SECS", d.idle_secs), handoff_secs: get("PERISCOPE_HANDOFF_SECS", d.handoff_secs), wait_max_ms: get("PERISCOPE_WAIT_MAX_MS", d.wait_max_ms) }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ManagerError {
     #[error("no such session")]
@@ -144,6 +169,9 @@ pub struct Manager {
     sessions: Mutex<HashMap<String, Session>>,
     /// Per session: the page URL the running token total belongs to, and the total.
     tokens: std::sync::Mutex<HashMap<String, (String, u64)>>,
+    /// Last snapshot handed to the agent per session, the base for the next diff. Dropped when the session ends.
+    pub(crate) snapshots: Mutex<HashMap<String, periscope_driver::Snapshot>>,
+    limits: Limits,
 }
 
 /// Rough token estimate: bytes / 4, rounded up. An estimate, not the model's tokenizer.
@@ -154,7 +182,16 @@ pub fn estimate_tokens(bytes: usize) -> u64 {
 impl Manager {
     pub fn new(registry: Arc<Registry>, connector: Arc<dyn Connector>, profiles: ProfileStore, costs: CostBook, data_dir: std::path::PathBuf) -> Self {
         let guard = NetGuard::from_env().with_services(registry.service_hosts());
-        Self { registry, connector, profiles, costs: Mutex::new(costs), data_dir, guard, notify_url: None, public_url: None, sessions: Mutex::new(HashMap::new()), tokens: Default::default() }
+        Self { registry, connector, profiles, costs: Mutex::new(costs), data_dir, guard, notify_url: None, public_url: None, sessions: Mutex::new(HashMap::new()), tokens: Default::default(), snapshots: Default::default(), limits: Limits::default() }
+    }
+
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.limits
     }
 
     /// Adds `bytes` to the session's running total for the page at `url` (a new URL starts a new
@@ -231,6 +268,54 @@ impl Manager {
             let _ = s.events.send(json!({"type": "state", "state": "closed"}));
             s.released.notify_waiters();
         }
+        self.snapshots.lock().await.remove(id);
+        self.tokens.lock().unwrap().remove(id);
+    }
+
+    /// Closes every session that has been silent past its limit as of `now` (unix seconds).
+    /// A session in a hand-off waits for the person, so it gets the hand-off limit instead.
+    pub async fn sweep_at(&self, now: u64) -> Vec<String> {
+        let mut sessions = self.sessions.lock().await;
+        let stale: Vec<String> = sessions
+            .values()
+            .filter(|s| {
+                let limit = if matches!(s.handoff.state(), State::NeedsYou | State::Human) { self.limits.handoff_secs } else { self.limits.idle_secs };
+                now.saturating_sub(s.last_activity) >= limit
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        for id in &stale {
+            self.close_inner(&mut sessions, id, "idle").await;
+        }
+        stale
+    }
+
+    /// Runs the idle sweep until the process ends; the period follows the shortest limit.
+    pub fn spawn_sweeper(self: &Arc<Self>) {
+        let m = self.clone();
+        tokio::spawn(async move {
+            let period = std::time::Duration::from_secs((m.limits.idle_secs.min(m.limits.handoff_secs) / 4).max(1));
+            loop {
+                tokio::time::sleep(period).await;
+                m.sweep_at(util::unix_now()).await;
+            }
+        });
+    }
+
+    /// Unix time of the last agent or owner action, if the session exists.
+    pub async fn activity(&self, id: &str) -> Option<u64> {
+        self.sessions.lock().await.get(id).map(|s| s.last_activity)
+    }
+
+    /// Ends an unanswered hand-off: control returns to the agent and the log says why.
+    /// An unanswered hand-off closes the session. Giving control back would let the agent act on a page
+    /// where the person may be half way through typing a card or password.
+    pub async fn expire_handoff(&self, id: &str) {
+        let mut sessions = self.sessions.lock().await;
+        let Some(s) = sessions.get_mut(id) else { return };
+        s.audit.record("control-plane", "handoff", "hand-off timed out", "timeout");
+        s.released.notify_waiters();
+        self.close_inner(&mut sessions, id, "hand-off timed out").await;
     }
 
     async fn rss_of(&self, engine: Engine) -> Option<u64> {
@@ -370,7 +455,6 @@ impl Manager {
             s.audit.record(actor, "profile_save", format!("saved as {name}"), "ok");
         }
         self.close_inner(&mut sessions, id, &format!("closed by {actor}")).await;
-        self.tokens.lock().unwrap().remove(id);
         Ok(())
     }
 
@@ -496,6 +580,7 @@ impl Manager {
         let mut sessions = self.sessions.lock().await;
         let s = visible_mut(&mut sessions, id, who)?;
         s.handoff.request(reason).map_err(|e| ManagerError::Conflict(e.to_string()))?;
+        s.last_activity = util::unix_now();
         s.done_when = done_when;
         s.url_at_handoff = s.page.url().await.unwrap_or_default();
         let cond = s.done_when.as_ref().map(|d| format!(" (returns when {})", d.describe())).unwrap_or_default();

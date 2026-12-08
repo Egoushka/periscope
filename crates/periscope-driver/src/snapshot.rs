@@ -21,6 +21,12 @@ pub struct Node {
     pub field_name: Option<String>,
     pub id: Option<String>,
     pub placeholder: Option<String>,
+    /// True for contenteditable elements, which accept typing without being form controls.
+    pub editable: bool,
+    /// The `inputmode` and `pattern` attributes, kept as hints for the credential check.
+    pub input_mode: Option<String>,
+    pub pattern: Option<String>,
+    pub title: Option<String>,
     pub href: Option<String>,
     pub depth: u32,
     pub disabled: bool,

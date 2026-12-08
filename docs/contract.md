@@ -47,3 +47,13 @@ No agent-supplied or page-initiated request may reach a non-public address or a 
 - Real engines: `navigate` refuses other schemes (file, chrome, about except about:blank, data, javascript, view-source), non-public IP literals, and names that resolve to non-public addresses, before the driver is called. Where the CDP Fetch filter is installed (Chromium family), it now always runs, so page-initiated requests to non-public IP literals and engine service names are denied by default.
 - Gap: Firefox (BiDi) has no request filter, so only the navigate-time check applies; redirects and subrequests of a Firefox page are not checked. Engines also resolve names themselves, so a hostname that resolves to a private address only on a later lookup, or in a subrequest, is not caught (the filter sees names, not addresses).
 - Local development and tests only: `PERISCOPE_ALLOW_PRIVATE_HOSTS` is a comma list of `host[:port]` exempt from these rules. Default empty.
+
+## Limits
+
+Nothing lives or waits without a bound. Read once at start from the environment (positive integers; anything else falls back to the default):
+
+- `PERISCOPE_IDLE_SECS` (default 900): a session with no agent or owner activity this long is closed, reason `idle` in its action log.
+- `PERISCOPE_HANDOFF_SECS` (default 1800): the idle limit for a session in a hand-off, and how long the agent's waiting `handoff` call waits in silence before it returns "hand-off timed out" and the session is closed (the agent never gets back a page the person may be half way through). Any action by the person restarts the wait.
+- `PERISCOPE_WAIT_MAX_MS` (default 60000): upper bound for `wait_for`'s `timeout_ms`.
+
+Closing or evicting a session also drops its stored snapshot and token state.

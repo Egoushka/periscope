@@ -23,6 +23,12 @@
     return false;
   }
 
+  function isEditable(el) {
+    if (el.isContentEditable === true) return true;
+    const v = el.getAttribute('contenteditable');
+    return v !== null && /^(|true|plaintext-only)$/i.test(v);
+  }
+
   function roleOf(el) {
     const explicit = attr(el, 'role');
     if (explicit) return explicit.split(/\s+/)[0];
@@ -31,6 +37,7 @@
     if (t === 'A' && !el.hasAttribute('href')) return null;
     if (t === 'SELECT' && (el.multiple || el.size > 1)) return 'listbox';
     if (t === 'IMG' && el.getAttribute('alt') === '') return null;
+    if (isEditable(el)) return 'textbox';
     return TAG_ROLE[t] || null;
   }
 
@@ -89,6 +96,14 @@
     const tag = el.tagName;
     const n = { ref: stamp(el), role, name: nameOf(el, role), tag: tag.toLowerCase(), depth, inFrame };
     const isField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    const ce = isEditable(el);
+    if (ce) n.editable = true;
+    if (isField || ce) {
+      n.inputMode = attr(el, 'inputmode');
+      n.pattern = attr(el, 'pattern');
+      const ti = attr(el, 'title');
+      if (ti) n.title = ti;
+    }
     if (tag === 'INPUT') n.inputType = (el.type || 'text').toLowerCase();
     else if (tag === 'BUTTON') n.inputType = (el.type || 'submit').toLowerCase();
     if (isField) {

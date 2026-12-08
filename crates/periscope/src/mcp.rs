@@ -1,6 +1,5 @@
 //! MCP server (Streamable HTTP at `/mcp`). Tools call the session manager; page text is always
 //! wrapped as untrusted, actions return snapshot diffs, safety refusals name `handoff`.
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +9,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use base64::Engine as _;
-use periscope_driver::{snapshot_diff, Snapshot};
+use periscope_driver::snapshot_diff;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig};
@@ -20,7 +19,6 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use rmcp::{tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use tokio::sync::Mutex;
 
 use crate::audit::{summarize_fill, summarize_type};
 use crate::auth::{agent_name, Auth, Tier};
@@ -164,18 +162,12 @@ pub struct CloseP {
 #[derive(Clone)]
 pub struct Mcp {
     m: Arc<Manager>,
-    /// Last snapshot handed to the agent per session, the base for the next diff.
-    prev: Arc<Mutex<HashMap<String, Snapshot>>>,
     tool_router: ToolRouter<Self>,
 }
 
 impl Mcp {
     pub fn new(m: Arc<Manager>) -> Self {
-        Self::with_prev(m, Arc::new(Mutex::new(HashMap::new())))
-    }
-
-    fn with_prev(m: Arc<Manager>, prev: Arc<Mutex<HashMap<String, Snapshot>>>) -> Self {
-        Mcp { m, prev, tool_router: Self::tool_router() }
+        Mcp { m, tool_router: Self::tool_router() }
     }
 
     pub fn tool_names() -> Vec<String> {
@@ -221,7 +213,7 @@ impl Mcp {
                 .ok_or_else(|| format!("unknown ref {r}: it is not on the page now; take a full snapshot for current refs"))?
                 .text(),
         };
-        let mut prev = self.prev.lock().await;
+        let mut prev = self.m.snapshots.lock().await;
         let body = match (full, prev.get(id), &next) {
             (false, Some(p), Some(n)) if p.url == n.url => {
                 let d = match scope {
@@ -292,7 +284,7 @@ impl Mcp {
             }
             let note = match self.m.check_break(&p.session, &c.actor).await {
                 Ok(Some(v)) => {
-                    self.prev.lock().await.remove(&p.session);
+                    self.m.snapshots.lock().await.remove(&p.session);
                     format!("note: the page did not work on the light engine; the session moved to {} and earlier refs are invalid\n", v.engine)
                 }
                 _ => String::new(),
@@ -367,7 +359,7 @@ impl Mcp {
             return Err("give text or ref to wait for".into());
         }
         let (page, _) = self.m.agent_page(c.tier, &p.session).await.map_err(mgr)?;
-        let limit = Duration::from_millis(p.timeout_ms.unwrap_or(10_000));
+        let limit = Duration::from_millis(p.timeout_ms.unwrap_or(10_000).min(self.m.limits().wait_max_ms));
         let found = tokio::time::timeout(limit, async {
             loop {
                 // A withheld page must not answer "found" or "timed out": that leaks its text.
@@ -420,8 +412,11 @@ impl Mcp {
         };
         self.m.request_handoff(c.tier, &p.session, &p.reason, done, &c.actor).await.map_err(mgr)?;
         let mut auto = None;
-        self.prev.lock().await.remove(&p.session);
+        self.m.snapshots.lock().await.remove(&p.session);
         tokio::pin!(cancel);
+        let limit = Duration::from_secs(self.m.limits().handoff_secs);
+        let mut seen = self.m.activity(&p.session).await;
+        let mut deadline = tokio::time::Instant::now() + limit;
         loop {
             tokio::select! {
                 _ = self.m.wait_handback(&p.session) => {}
@@ -435,6 +430,15 @@ impl Mcp {
             let v = self.m.get(c.tier, &p.session).await.map_err(|_| "the session was closed while waiting for the person".to_string())?;
             if v.state == HState::Agent {
                 break;
+            }
+            // Any action by the person restarts the wait; only silence ends it.
+            let now_seen = self.m.activity(&p.session).await;
+            if now_seen != seen {
+                seen = now_seen;
+                deadline = tokio::time::Instant::now() + limit;
+            } else if tokio::time::Instant::now() >= deadline {
+                self.m.expire_handoff(&p.session).await;
+                return Err(format!("hand-off timed out: the person did not respond within {} s; the session is closed", limit.as_secs()));
             }
         }
         let page = self.m.page(c.tier, &p.session).await.map_err(mgr)?;
@@ -452,7 +456,7 @@ impl Mcp {
             return Err("this token may not use profiles".into());
         }
         self.m.close(c.tier, &p.session, p.save_profile.as_deref(), &c.actor).await.map_err(mgr)?;
-        self.prev.lock().await.remove(&p.session);
+        self.m.snapshots.lock().await.remove(&p.session);
         Ok(text("session closed"))
     }
 }
@@ -586,10 +590,9 @@ fn halve(src: &[u8]) -> Option<Vec<u8>> {
 
 /// `/mcp`, behind the Bearer check. Merge into the main router.
 pub fn router(manager: Arc<Manager>, auth: Arc<Auth>) -> Router {
-    let prev = Arc::new(Mutex::new(HashMap::new()));
     // Host filtering is off: the service sits behind the lab proxy, auth is the Bearer token.
     let svc = StreamableHttpService::new(
-        move || Ok(Mcp::with_prev(manager.clone(), prev.clone())),
+        move || Ok(Mcp::new(manager.clone())),
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default().disable_allowed_hosts(),
     );
@@ -598,6 +601,7 @@ pub fn router(manager: Arc<Manager>, auth: Arc<Auth>) -> Router {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::path::PathBuf;
 
     use async_trait::async_trait;
@@ -636,9 +640,13 @@ mod tests {
     }
 
     fn setup_with(nodes: Vec<Node>) -> (Arc<Manager>, Mcp, tempfile::TempDir) {
+        setup_limits(nodes, crate::manager::Limits::default())
+    }
+
+    fn setup_limits(nodes: Vec<Node>, limits: crate::manager::Limits) -> (Arc<Manager>, Mcp, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let vars = HashMap::from([("PERISCOPE_ENGINE_CHROMIUM".to_string(), "http://chromium:9222".to_string())]);
-        let m = Arc::new(Manager::new(Arc::new(Registry::from_vars(&vars)), Arc::new(Conn(nodes)), ProfileStore::new(dir.path(), None), CostBook::in_memory(), PathBuf::from(dir.path())).with_private_hosts("a.test,anything.test,bad.test,both.test,ok.test,shop.test"));
+        let m = Arc::new(Manager::new(Arc::new(Registry::from_vars(&vars)), Arc::new(Conn(nodes)), ProfileStore::new(dir.path(), None), CostBook::in_memory(), PathBuf::from(dir.path())).with_private_hosts("a.test,anything.test,bad.test,both.test,ok.test,shop.test").with_limits(limits));
         (m.clone(), Mcp::new(m), dir)
     }
 
@@ -1021,5 +1029,62 @@ mod tests {
         assert_eq!(app.clone().oneshot(req(Some("rdr"))).await.unwrap().status(), StatusCode::UNAUTHORIZED);
         let ok = app.oneshot(req(Some("own"))).await.unwrap().status();
         assert!(ok != StatusCode::UNAUTHORIZED && ok != StatusCode::FORBIDDEN, "{ok}");
+    }
+
+    fn small() -> crate::manager::Limits {
+        crate::manager::Limits { idle_secs: 10, handoff_secs: 30, wait_max_ms: 500 }
+    }
+
+    #[tokio::test]
+    async fn idle_session_is_closed_with_reason_and_state_freed() {
+        let (m, mcp, d) = setup_limits(vec![], small());
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        m.snapshots.lock().await.insert(id.clone(), Default::default());
+        let now = crate::util::unix_now();
+        assert!(m.sweep_at(now + 5).await.is_empty());
+        assert!(m.get(Tier::Owner, &id).await.is_ok());
+        assert_eq!(m.sweep_at(now + 11).await, vec![id.clone()]);
+        assert!(m.get(Tier::Owner, &id).await.is_err());
+        assert!(m.snapshots.lock().await.is_empty());
+        let log = std::fs::read_to_string(d.path().join(format!("audit/{id}.jsonl"))).unwrap();
+        assert!(log.contains("\"idle\""), "{log}");
+    }
+
+    #[tokio::test]
+    async fn closing_a_session_drops_its_snapshot_state() {
+        let (m, mcp, _d) = setup_limits(vec![], small());
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        m.snapshots.lock().await.insert(id.clone(), Default::default());
+        mcp.session_close(&owner(), CloseP { session: id, save_profile: None }).await.unwrap();
+        assert!(m.snapshots.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_in_handoff_uses_the_handoff_limit() {
+        let (m, mcp, _d) = setup_limits(vec![], small());
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        m.request_handoff(Tier::Owner, &id, "enter the card", None, "t").await.unwrap();
+        let now = crate::util::unix_now();
+        assert!(m.sweep_at(now + 11).await.is_empty());
+        assert_eq!(m.sweep_at(now + 31).await.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_handoff_times_out_with_clear_error() {
+        let (m, mcp, _d) = setup_limits(vec![], small());
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        let err = mcp.handoff(&owner(), HandoffP { session: id.clone(), reason: "enter the card".into(), done_when: None }, std::future::pending()).await.unwrap_err();
+        assert!(err.contains("hand-off timed out"), "{err}");
+        assert!(m.get(Tier::Owner, &id).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_timeout_is_clamped() {
+        let (_m, mcp, _d) = setup_limits(vec![], small());
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        let t0 = tokio::time::Instant::now();
+        let r = mcp.wait_for(&owner(), WaitP { session: id, text: Some("never".into()), reference: None, timeout_ms: Some(u64::MAX / 2) }).await;
+        assert!(r.is_err());
+        assert!(t0.elapsed() < Duration::from_millis(1500), "{:?}", t0.elapsed());
     }
 }

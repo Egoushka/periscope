@@ -26,7 +26,7 @@ const HANDOFF_HINT: &str = "Call handoff(reason) so the person enters it themsel
 // Short tokens would match inside ordinary words, so they must be a whole token.
 const EXACT_TOKENS: &[&str] = &["pwd", "cvv", "cvc", "csc", "otp", "totp", "passwd"];
 // Long patterns are compared against the name with separators removed.
-const CONTAINS: &[&str] = &["password", "passcode", "onetime", "cardnumber", "creditcard", "ccnumber", "cardnum"];
+const CONTAINS: &[&str] = &["password", "passcode", "onetime", "cardnumber", "creditcard", "ccnumber", "cardnum", "securitycode", "verificationcode", "cardcode", "cardverification"];
 
 fn tokens(s: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -69,7 +69,20 @@ fn autocomplete_is_sensitive(ac: &str) -> bool {
 }
 
 fn is_field(n: &Node) -> bool {
-    matches!(n.tag.to_ascii_lowercase().as_str(), "input" | "textarea" | "select")
+    n.editable
+        || matches!(n.tag.to_ascii_lowercase().as_str(), "input" | "textarea" | "select")
+        || matches!(n.role.to_ascii_lowercase().as_str(), "textbox" | "combobox" | "searchbox" | "spinbutton")
+}
+
+/// A numeric field whose pattern demands 13 to 19 digits is a card number whatever it is called.
+fn pattern_is_card(n: &Node) -> bool {
+    let numeric = n.input_mode.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("numeric"));
+    let Some(p) = n.pattern.as_deref() else { return false };
+    numeric
+        && p.split('{').skip(1).any(|rest| {
+            let lo: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            lo.parse::<u32>().is_ok_and(|v| (13..=19).contains(&v))
+        })
 }
 
 /// Why this field must not be typed into by an agent, if it must not.
@@ -86,8 +99,9 @@ pub fn sensitive_reason(n: &Node) -> Option<&'static str> {
     if n.autocomplete.as_deref().is_some_and(autocomplete_is_sensitive) {
         return Some("its autocomplete hint marks a credential or card field");
     }
-    let named = [&n.field_name, &n.id, &n.placeholder].into_iter().flatten().any(|s| name_is_sensitive(s));
-    if named {
+    // `name` is the accessible name the walker computed: aria-labelledby, aria-label, label text, placeholder or title.
+    let named = [Some(&n.name), n.field_name.as_ref(), n.id.as_ref(), n.placeholder.as_ref(), n.title.as_ref()].into_iter().flatten().any(|s| name_is_sensitive(s));
+    if named || pattern_is_card(n) {
         return Some("its name looks like a password, card or one-time-code field");
     }
     None
@@ -173,6 +187,37 @@ mod tests {
         assert!(check_write(Policy::Read, Write::Click, &input("text")).is_ok());
         let a = Node { tag: "a".into(), ..Default::default() };
         assert!(check_write(Policy::Read, Write::Click, &a).is_ok());
+    }
+
+    fn labelled(tag: &str, role: &str, name: &str, editable: bool) -> Node {
+        Node { tag: tag.into(), role: role.into(), name: name.into(), editable, reference: Some("e1".into()), ..Default::default() }
+    }
+
+    #[test]
+    fn accessible_name_and_nonstandard_fields_refused() {
+        for n in [
+            labelled("div", "", "Card number", true),
+            labelled("input", "textbox", "Security code", false),
+            labelled("input", "textbox", "Password", false),
+            labelled("div", "textbox", "CVV", false),
+            labelled("div", "combobox", "One-time code", false),
+        ] {
+            assert!(check_write(Policy::Act, Write::Type, &n).is_err(), "{n:?}");
+        }
+        let mut n = labelled("input", "textbox", "Number", false);
+        n.input_mode = Some("numeric".into());
+        n.pattern = Some("[0-9]{16}".into());
+        assert!(check_write(Policy::Act, Write::Type, &n).is_err());
+        n.pattern = Some("[0-9]{5}".into());
+        assert!(check_write(Policy::Act, Write::Type, &n).is_ok());
+    }
+
+    #[test]
+    fn harmless_labelled_fields_allowed() {
+        assert!(check_write(Policy::Act, Write::Type, &labelled("input", "searchbox", "Search", false)).is_ok());
+        assert!(check_write(Policy::Act, Write::Type, &labelled("div", "", "Message", true)).is_ok());
+        let link = labelled("a", "link", "Password help", false);
+        assert!(check_write(Policy::Act, Write::Click, &link).is_ok());
     }
 
     #[test]
