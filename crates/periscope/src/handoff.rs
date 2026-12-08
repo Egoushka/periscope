@@ -1,0 +1,276 @@
+//! Pure session-driver state machine plus the "withheld pages" rule for card and password hand-offs.
+use std::collections::HashSet;
+
+use serde::Serialize;
+use url::Url;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum State {
+    Starting,
+    Agent,
+    Human,
+    NeedsYou,
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("cannot {action} while the session is {state:?}")]
+pub struct Invalid {
+    pub action: &'static str,
+    pub state: State,
+}
+
+#[derive(Debug, Clone)]
+pub struct Handoff {
+    state: State,
+    /// In `NeedsYou`, the person has opened the session and may drive.
+    taken_over: bool,
+    reason: Option<String>,
+}
+
+impl Default for Handoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Handoff {
+    pub fn new() -> Self {
+        Handoff { state: State::Starting, taken_over: false, reason: None }
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
+    pub fn taken_over(&self) -> bool {
+        self.taken_over
+    }
+
+    fn bad<T>(&self, action: &'static str) -> Result<T, Invalid> {
+        Err(Invalid { action, state: self.state })
+    }
+
+    pub fn ready(&mut self) -> Result<(), Invalid> {
+        match self.state {
+            State::Starting => {
+                self.state = State::Agent;
+                Ok(())
+            }
+            _ => self.bad("start"),
+        }
+    }
+
+    /// The person grabs the wheel. While `NeedsYou` the state stays and `taken_over` is set.
+    pub fn takeover(&mut self) -> Result<(), Invalid> {
+        match self.state {
+            State::Agent => {
+                self.state = State::Human;
+                Ok(())
+            }
+            State::NeedsYou => {
+                self.taken_over = true;
+                Ok(())
+            }
+            State::Human => Ok(()),
+            _ => self.bad("take over"),
+        }
+    }
+
+    pub fn handback(&mut self) -> Result<(), Invalid> {
+        match self.state {
+            State::Human | State::NeedsYou => {
+                self.state = State::Agent;
+                self.taken_over = false;
+                self.reason = None;
+                Ok(())
+            }
+            _ => self.bad("hand back"),
+        }
+    }
+
+    /// The agent asks for help.
+    pub fn request(&mut self, reason: &str) -> Result<(), Invalid> {
+        match self.state {
+            State::Agent | State::Human => {
+                self.state = State::NeedsYou;
+                self.taken_over = false;
+                self.reason = Some(reason.to_string());
+                Ok(())
+            }
+            _ => self.bad("hand off"),
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.state = State::Closed;
+    }
+
+    pub fn input_allowed(&self) -> bool {
+        matches!(self.state, State::Human | State::NeedsYou)
+    }
+
+    /// Agent tools may run only while the agent drives.
+    pub fn agent_may_act(&self) -> bool {
+        self.state == State::Agent
+    }
+}
+
+/// Card and password reasons: the pages touched are never read back as text.
+pub fn is_sensitive_reason(reason: &str) -> bool {
+    let r = reason.to_ascii_lowercase();
+    if ["credit", "password", "passcode", "one-time", "one time", "onetime"].iter().any(|k| r.contains(k)) {
+        return true;
+    }
+    // Short words only as whole words ("footprint" contains "otp").
+    r.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "card" | "cards" | "cvc" | "cvv" | "otp" | "totp" | "2fa" | "pin"))
+}
+
+/// Scheme, host, port and path; query and fragment can hold tokens.
+pub fn origin_path(url: &str) -> String {
+    match Url::parse(url) {
+        Ok(u) => {
+            let mut s = format!("{}://{}", u.scheme(), u.host_str().unwrap_or(""));
+            if let Some(p) = u.port() {
+                s.push_str(&format!(":{p}"));
+            }
+            s.push_str(u.path());
+            s
+        }
+        Err(_) => String::new(),
+    }
+}
+
+pub const WITHHELD_NOTICE: &str = "This page was handled by the person (card or password hand-off), so its content is withheld. Navigate elsewhere to continue.";
+
+#[derive(Debug, Default, Clone)]
+pub struct Blocklist {
+    urls: HashSet<String>,
+}
+
+impl Blocklist {
+    pub fn block(&mut self, url: &str) {
+        let k = origin_path(url);
+        if !k.is_empty() {
+            self.urls.insert(k);
+        }
+    }
+
+    pub fn is_blocked(&self, url: &str) -> bool {
+        !self.urls.is_empty() && self.urls.contains(&origin_path(url))
+    }
+
+    /// Call with the session's current URL after every navigation: leaving the blocked pages lifts the block.
+    pub fn observe(&mut self, current: &str) {
+        if !self.is_blocked(current) {
+            self.urls.clear();
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.urls.is_empty()
+    }
+}
+
+/// What a hand-back returns to the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Readback {
+    /// Normal: new URL and a fresh snapshot.
+    UrlAndSnapshot,
+    /// Sensitive: only this origin+path; no text, and these URLs are now blocked.
+    UrlOnly(String),
+}
+
+pub fn complete_handback(reason: &str, url_before: &str, url_after: &str, blocks: &mut Blocklist) -> Readback {
+    if !is_sensitive_reason(reason) {
+        return Readback::UrlAndSnapshot;
+    }
+    blocks.block(url_before);
+    blocks.block(url_after);
+    Readback::UrlOnly(origin_path(url_after))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn happy_path() {
+        let mut h = Handoff::new();
+        assert!(!h.input_allowed());
+        h.ready().unwrap();
+        assert!(h.agent_may_act());
+        h.takeover().unwrap();
+        assert_eq!(h.state(), State::Human);
+        assert!(h.input_allowed() && !h.agent_may_act());
+        h.handback().unwrap();
+        assert_eq!(h.state(), State::Agent);
+    }
+
+    #[test]
+    fn needs_you_flow() {
+        let mut h = Handoff::new();
+        h.ready().unwrap();
+        h.request("captcha").unwrap();
+        assert_eq!(h.state(), State::NeedsYou);
+        assert_eq!(h.reason(), Some("captcha"));
+        assert!(h.input_allowed());
+        h.takeover().unwrap();
+        assert_eq!(h.state(), State::NeedsYou);
+        assert!(h.taken_over());
+        h.handback().unwrap();
+        assert_eq!(h.state(), State::Agent);
+        assert!(h.reason().is_none() && !h.taken_over());
+    }
+
+    #[test]
+    fn invalid_transitions() {
+        let mut h = Handoff::new();
+        assert!(h.takeover().is_err());
+        assert!(h.handback().is_err());
+        assert!(h.request("x").is_err());
+        h.ready().unwrap();
+        assert!(h.ready().is_err());
+        assert!(h.handback().is_err());
+        h.close();
+        assert!(h.takeover().is_err());
+        assert!(!h.input_allowed());
+    }
+
+    #[test]
+    fn sensitive_reasons() {
+        assert!(is_sensitive_reason("Enter the card number"));
+        assert!(is_sensitive_reason("login password"));
+        assert!(is_sensitive_reason("one-time code"));
+        assert!(!is_sensitive_reason("solve the captcha"));
+        assert!(!is_sensitive_reason("check footprint and discard"));
+        assert!(is_sensitive_reason("enter OTP"));
+    }
+
+    #[test]
+    fn sensitive_handback_returns_no_text_and_blocks() {
+        let mut b = Blocklist::default();
+        let r = complete_handback("pay with card", "https://shop.test/cart?x=1", "https://shop.test/pay?token=abc#f", &mut b);
+        assert_eq!(r, Readback::UrlOnly("https://shop.test/pay".into()));
+        assert!(b.is_blocked("https://shop.test/pay?other=1"));
+        assert!(b.is_blocked("https://shop.test/cart"));
+        assert!(!b.is_blocked("https://shop.test/home"));
+        b.observe("https://shop.test/pay");
+        assert!(!b.is_empty());
+        b.observe("https://shop.test/home");
+        assert!(b.is_empty());
+        assert!(!b.is_blocked("https://shop.test/pay"));
+    }
+
+    #[test]
+    fn plain_handback_reads_back_normally() {
+        let mut b = Blocklist::default();
+        assert_eq!(complete_handback("captcha", "https://a.test/", "https://a.test/b", &mut b), Readback::UrlAndSnapshot);
+        assert!(b.is_empty());
+    }
+}
