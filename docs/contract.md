@@ -11,7 +11,16 @@ Layout: `Cargo.toml` | `crates/periscope-driver` (CDP + BiDi client, JS walker, 
 ## Control plane config (env)
 `PERISCOPE_ENGINE_CHROMIUM|FIREFOX|MOLI|LIGHTPANDA` (base URL of the engine's :9222; unset = engine not available) | `PERISCOPE_ENGINE_STATS_<NAME>` (url of :9223, default derived) | `PERISCOPE_DATA_DIR` (/data) | `PERISCOPE_PROFILE_KEY` (age identity, secret) | `PERISCOPE_OWNER_TOKEN` (act+profile sessions, Yehor's sessions only) | `PERISCOPE_AGENT_TOKEN` (reader tier: read sessions, no profile) | `PERISCOPE_NOTIFY_URL` (POST json on hand-off) | `PERISCOPE_PUBLIC_URL` | `PERISCOPE_LISTEN` (default 0.0.0.0:8080) | `PERISCOPE_WWWROOT` (default ./wwwroot). Tokens are Bearer on `/mcp`; missing config = that tier refused (fail closed). Agent name from header `X-Periscope-Agent`.
 
-## REST + WS (UI and tests; no in-app auth, lab auth sits in front)
+## Sign-in (`/api` and the live WebSocket; `/mcp` is Bearer-only)
+
+Three ways in, tried in this order:
+1. `Authorization: Bearer <token>`: owner or agent tier, no Origin check.
+2. Trusted proxy: when `PERISCOPE_PROXY_USER_HEADER`, `PERISCOPE_PROXY_USERS` (comma list) and `PERISCOPE_PROXY_SECRET` are all set, a request carrying the secret in `X-Periscope-Proxy-Secret` and a listed value in the user header is Owner. Without a matching secret the user header is ignored. Any unset = off.
+3. Cookie: `POST /api/login` `{"token": "<owner token>"}` sets `periscope_session` (HttpOnly, SameSite=Strict, Path=/, Secure behind `X-Forwarded-Proto: https`); the agent token cannot log in. Lifetime `PERISCOPE_LOGIN_SECS` (default 28800). `POST /api/logout` ends it; `GET /api/me` returns `{"tier":"owner"|"agent"}` or 401.
+
+Proxy and cookie callers are always Owner, and every non-GET request and WebSocket upgrade from them must carry an `Origin` whose host equals `Host` (or the host of `PERISCOPE_PUBLIC_URL` when set), else 403.
+
+## REST + WS (UI and tests)
 - `GET /healthz` -> 200 `ok` ; `GET /api/stats` -> `{rssMb}` (control-plane process RSS) ; `GET /api/engines` `[{name, tier:"fetch"|"light"|"full", protocol, available, footprintMb|null}]`
 - `GET /api/sessions`, `GET /api/sessions/{id}`; `POST /api/sessions` `{engine:"auto"|<engine>, profile?, purpose, policy:"read"|"act", driver:"agent"|"human"}` -> Session; `DELETE /api/sessions/{id}?saveProfile=<name>`
 - `POST /api/sessions/{id}/takeover`, `POST /api/sessions/{id}/handback` (releases a pending `handoff` call)

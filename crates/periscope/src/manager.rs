@@ -404,7 +404,7 @@ impl Manager {
         if let Some(c) = cost {
             self.costs.lock().await.record(engine, c);
         }
-        let id = util::random_id(8);
+        let id = util::random_id(16);
         let mut handoff = Handoff::new();
         let _ = handoff.ready();
         if req.driver == Driver::Human {

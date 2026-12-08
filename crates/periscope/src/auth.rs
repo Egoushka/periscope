@@ -1,6 +1,61 @@
-//! Bearer tiers for /mcp. A tier with no configured token is refused, never open.
+//! Bearer tiers for /mcp and /api; browser sign-in (trusted proxy or session cookie) for /api only.
+//! A tier with no configured token is refused, never open.
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use axum::http::{header, HeaderMap};
+
 use crate::safety::Policy;
-use crate::util::ct_eq;
+use crate::util::{ct_eq, random_id};
+
+pub const SESSION_COOKIE: &str = "periscope_session";
+const PROXY_SECRET_HEADER: &str = "x-periscope-proxy-secret";
+/// Single place for the default sign-in lifetime; `PERISCOPE_LOGIN_SECS` overrides it.
+pub const DEFAULT_LOGIN_SECS: u64 = 8 * 3600;
+const LOGIN_DELAY_MS: u64 = 250;
+
+/// Identity set by a sign-in proxy in front of periscope. All three parts must be configured.
+#[derive(Debug, Clone)]
+pub struct ProxyConfig {
+    pub user_header: String,
+    pub users: Vec<String>,
+    pub secret: String,
+}
+
+impl ProxyConfig {
+    pub fn new(user_header: &str, users: &str, secret: &str) -> Option<Self> {
+        let users: Vec<String> = users.split(',').map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).collect();
+        let user_header = user_header.trim();
+        if user_header.is_empty() || users.is_empty() || secret.is_empty() {
+            return None;
+        }
+        Some(ProxyConfig { user_header: user_header.to_string(), users, secret: secret.to_string() })
+    }
+
+    pub fn from_env() -> Option<Self> {
+        let get = |k: &str| std::env::var(k).unwrap_or_default();
+        Self::new(&get("PERISCOPE_PROXY_USER_HEADER"), &get("PERISCOPE_PROXY_USERS"), &get("PERISCOPE_PROXY_SECRET"))
+    }
+
+    fn matches(&self, headers: &HeaderMap) -> bool {
+        let secret = headers.get(PROXY_SECRET_HEADER).map(|v| v.as_bytes()).unwrap_or(b"");
+        // The user header is not even read unless the secret matches.
+        if secret.is_empty() || !ct_eq(self.secret.as_bytes(), secret) {
+            return false;
+        }
+        let Some(user) = headers.get(self.user_header.as_str()).map(|v| v.as_bytes()) else { return false };
+        self.users.iter().fold(false, |acc, u| acc | ct_eq(u.as_bytes(), user))
+    }
+}
+
+/// How the caller proved who they are. Ambient credentials are sent by a browser on its own, so they need the Origin check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    Bearer,
+    Ambient,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tier {
@@ -18,20 +73,142 @@ pub enum AuthError {
     Forbidden(String),
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug)]
 pub struct Auth {
     owner: Option<String>,
     agent: Option<String>,
+    proxy: Option<ProxyConfig>,
+    login_life: Duration,
+    public_host: Option<String>,
+    sessions: Mutex<HashMap<String, Instant>>,
+    failed_logins: AtomicU64,
+}
+
+impl Default for Auth {
+    fn default() -> Self {
+        Self::new(None, None)
+    }
+}
+
+/// `host[:port]` of an origin or URL such as `https://a.example:8443/x`.
+fn authority(url: &str) -> Option<&str> {
+    let rest = url.split_once("://")?.1;
+    let a = rest.split(['/', '?', '#']).next()?;
+    (!a.is_empty()).then_some(a)
 }
 
 impl Auth {
     /// Empty strings count as unset.
     pub fn new(owner: Option<String>, agent: Option<String>) -> Self {
-        Auth { owner: owner.filter(|s| !s.is_empty()), agent: agent.filter(|s| !s.is_empty()) }
+        Auth {
+            owner: owner.filter(|s| !s.is_empty()),
+            agent: agent.filter(|s| !s.is_empty()),
+            proxy: None,
+            login_life: Duration::from_secs(DEFAULT_LOGIN_SECS),
+            public_host: None,
+            sessions: Mutex::new(HashMap::new()),
+            failed_logins: AtomicU64::new(0),
+        }
     }
 
     pub fn from_env() -> Self {
+        let secs = std::env::var("PERISCOPE_LOGIN_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|v| *v > 0).unwrap_or(DEFAULT_LOGIN_SECS);
         Self::new(std::env::var("PERISCOPE_OWNER_TOKEN").ok(), std::env::var("PERISCOPE_AGENT_TOKEN").ok())
+            .with_proxy(ProxyConfig::from_env())
+            .with_login_life(Duration::from_secs(secs))
+            .with_public_url(std::env::var("PERISCOPE_PUBLIC_URL").ok().as_deref())
+    }
+
+    pub fn with_proxy(mut self, p: Option<ProxyConfig>) -> Self {
+        self.proxy = p;
+        self
+    }
+
+    pub fn with_login_life(mut self, d: Duration) -> Self {
+        self.login_life = d;
+        self
+    }
+
+    pub fn with_public_url(mut self, url: Option<&str>) -> Self {
+        self.public_host = url.and_then(authority).map(|a| a.to_ascii_lowercase());
+        self
+    }
+
+    pub fn login_life(&self) -> Duration {
+        self.login_life
+    }
+
+    /// Bearer, then proxy identity, then session cookie. The last two are always Owner.
+    pub fn authenticate_request(&self, headers: &HeaderMap) -> Result<(Tier, Via), AuthError> {
+        let authz = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+        if let Ok(t) = self.authenticate(authz) {
+            return Ok((t, Via::Bearer));
+        }
+        if self.proxy.as_ref().is_some_and(|p| p.matches(headers)) {
+            return Ok((Tier::Owner, Via::Ambient));
+        }
+        if self.session_valid(headers) {
+            return Ok((Tier::Owner, Via::Ambient));
+        }
+        Err(AuthError::Unauthorized)
+    }
+
+    fn cookie_value(headers: &HeaderMap) -> Option<String> {
+        headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|c| c.split(';')).find_map(|kv| {
+            let (k, v) = kv.trim().split_once('=')?;
+            (k == SESSION_COOKIE && !v.is_empty()).then(|| v.to_string())
+        })
+    }
+
+    pub fn session_valid(&self, headers: &HeaderMap) -> bool {
+        let Some(id) = Self::cookie_value(headers) else { return false };
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(&id) {
+            Some(exp) if *exp > Instant::now() => true,
+            Some(_) => {
+                map.remove(&id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Owner token in, session id out. Wrong tokens (including the agent token) wait before the answer.
+    pub async fn login(&self, token: &str) -> Option<String> {
+        let ok = !token.is_empty() && self.owner.as_ref().is_some_and(|t| ct_eq(t.as_bytes(), token.as_bytes()));
+        if !ok {
+            let n = self.failed_logins.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::warn!(failed_logins = n, "login refused");
+            // Delay grows with the log of failures seen since the last success, so it stays bounded.
+            tokio::time::sleep(Duration::from_millis(LOGIN_DELAY_MS * (1 + u64::from(n.ilog2())))).await;
+            return None;
+        }
+        self.failed_logins.store(0, Ordering::Relaxed);
+        let id = random_id(32);
+        let now = Instant::now();
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, exp| *exp > now);
+        map.insert(id.clone(), now + self.login_life);
+        Some(id)
+    }
+
+    pub fn logout(&self, headers: &HeaderMap) {
+        if let Some(id) = Self::cookie_value(headers) {
+            self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        }
+    }
+
+    /// Cross-site guard for ambient credentials: Origin must name this server.
+    pub fn origin_ok(&self, headers: &HeaderMap) -> bool {
+        let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()).and_then(authority) else { return false };
+        let want = match &self.public_host {
+            Some(h) => h.clone(),
+            None => match headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+                Some(h) if !h.is_empty() => h.to_ascii_lowercase(),
+                _ => return false,
+            },
+        };
+        origin.eq_ignore_ascii_case(&want)
     }
 
     /// `header` is the raw `Authorization` value.
@@ -103,6 +280,32 @@ mod tests {
         assert!(Tier::Agent.may_open(Policy::Read, false).is_ok());
         assert!(Tier::Agent.may_open(Policy::Act, false).is_err());
         assert!(Tier::Agent.may_open(Policy::Read, true).is_err());
+    }
+
+    #[test]
+    fn origin_rules() {
+        let mut h = HeaderMap::new();
+        h.insert("host", "a.test:8080".parse().unwrap());
+        assert!(!auth().origin_ok(&h));
+        h.insert("origin", "http://a.test:8080".parse().unwrap());
+        assert!(auth().origin_ok(&h));
+        h.insert("origin", "http://evil.test".parse().unwrap());
+        assert!(!auth().origin_ok(&h));
+        h.insert("origin", "null".parse().unwrap());
+        assert!(!auth().origin_ok(&h));
+        let pubd = auth().with_public_url(Some("https://p.test/x"));
+        h.insert("origin", "https://p.test".parse().unwrap());
+        assert!(pubd.origin_ok(&h));
+        h.insert("origin", "http://a.test:8080".parse().unwrap());
+        assert!(!pubd.origin_ok(&h));
+    }
+
+    #[test]
+    fn proxy_config_needs_all_three() {
+        assert!(ProxyConfig::new("Remote-User", "a,b", "s").is_some());
+        assert!(ProxyConfig::new("", "a", "s").is_none());
+        assert!(ProxyConfig::new("Remote-User", " , ", "s").is_none());
+        assert!(ProxyConfig::new("Remote-User", "a", "").is_none());
     }
 
     #[test]

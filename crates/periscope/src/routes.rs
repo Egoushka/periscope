@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tower_http::services::{ServeDir, ServeFile};
 
-use crate::auth::{agent_name, Auth, AuthError, Tier};
+use crate::auth::{agent_name, Auth, AuthError, Tier, Via};
 use crate::driver_seam::InputEvent;
 use crate::manager::{Manager, ManagerError, OpenRequest};
 use crate::registry::{Driver, Engine};
@@ -79,16 +79,56 @@ impl Caller {
 }
 
 async fn require_auth(State(st): State<AppState>, mut req: Request, next: Next) -> Result<Response, ApiError> {
-    let authz = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(String::from);
     let name = req.headers().get("x-periscope-agent").and_then(|v| v.to_str().ok()).map(String::from);
-    let tier = st.auth.authenticate(authz.as_deref())?;
+    let (tier, via) = st.auth.authenticate_request(req.headers())?;
+    if via == Via::Ambient && needs_origin(&req) && !st.auth.origin_ok(req.headers()) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "cross-site request refused".into()));
+    }
     let actor = agent_name(name.as_deref());
     req.extensions_mut().insert(Caller { tier, actor });
     Ok(next.run(req).await)
 }
 
+/// Everything that is not a plain read, and every WebSocket upgrade.
+fn needs_origin(req: &Request) -> bool {
+    !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS) || req.headers().contains_key(header::UPGRADE)
+}
+
+#[derive(Deserialize)]
+struct LoginBody {
+    token: String,
+}
+
+fn secure_request(h: &HeaderMap) -> bool {
+    h.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').next().is_some_and(|p| p.trim().eq_ignore_ascii_case("https")))
+}
+
+fn session_cookie(value: &str, max_age: u64, secure: bool) -> String {
+    format!("{}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{}", crate::auth::SESSION_COOKIE, if secure { "; Secure" } else { "" })
+}
+
+async fn login(State(st): State<AppState>, headers: HeaderMap, Json(b): Json<LoginBody>) -> Res<Response> {
+    let Some(id) = st.auth.login(&b.token).await else { return Err(AuthError::Unauthorized.into()) };
+    let cookie = session_cookie(&id, st.auth.login_life().as_secs(), secure_request(&headers));
+    Ok(([(header::SET_COOKIE, cookie)], Json(json!({"tier": "owner"}))).into_response())
+}
+
+async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Res<Response> {
+    // A cookie holder must prove same-origin, like any other state change.
+    if st.auth.session_valid(&headers) && !st.auth.origin_ok(&headers) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "cross-site request refused".into()));
+    }
+    st.auth.logout(&headers);
+    Ok(([(header::SET_COOKIE, session_cookie("", 0, secure_request(&headers)))], StatusCode::NO_CONTENT).into_response())
+}
+
+async fn me(Extension(c): Extension<Caller>) -> Json<serde_json::Value> {
+    Json(json!({"tier": if c.tier == Tier::Owner { "owner" } else { "agent" }}))
+}
+
 pub fn router(st: AppState) -> Router {
     let api = Router::new()
+        .route("/me", get(me))
         .route("/stats", get(stats))
         .route("/engines", get(engines))
         .route("/sessions", get(list_sessions).post(open_session))
@@ -105,7 +145,7 @@ pub fn router(st: AppState) -> Router {
         .layer(middleware::from_fn_with_state(st.clone(), require_auth));
     let index = st.wwwroot.join("index.html");
     let statics = ServeDir::new(&st.wwwroot).fallback(ServeFile::new(index));
-    Router::new().route("/healthz", get(|| async { "ok" })).nest("/api", api).fallback_service(statics).with_state(st.clone()).merge(crate::mcp::router(st.manager.clone(), st.auth.clone()))
+    Router::new().route("/healthz", get(|| async { "ok" })).nest("/api", api.merge(Router::new().route("/login", post(login)).route("/logout", post(logout)))).fallback_service(statics).with_state(st.clone()).merge(crate::mcp::router(st.manager.clone(), st.auth.clone()))
 }
 
 async fn stats() -> Json<serde_json::Value> {

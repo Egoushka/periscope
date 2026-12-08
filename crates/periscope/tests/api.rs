@@ -364,3 +364,195 @@ async fn rest_snapshot_scopes_to_a_ref_and_meters_tokens() {
     assert_eq!(shallow["nodes"], 1);
     assert_eq!(json(&r.state, "GET", &format!("{uri}?ref=nope"), Some(OWNER), None).await.0, StatusCode::NOT_FOUND);
 }
+
+// ---- browser sign-in ----
+
+const HOST: &str = "periscope.test";
+const ORIGIN: &str = "http://periscope.test";
+
+fn with_auth(r: &Rig, a: Auth) -> AppState {
+    AppState { auth: Arc::new(a), ..r.state.clone() }
+}
+
+fn base_auth() -> Auth {
+    Auth::new(Some(OWNER.into()), Some(AGENT.into()))
+}
+
+async fn raw(st: &AppState, method: &str, uri: &str, headers: &[(&str, &str)], body: Option<serde_json::Value>) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let mut b = Request::builder().method(method).uri(uri).header("host", HOST);
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    let req = match body {
+        Some(v) => b.header("content-type", "application/json").body(Body::from(v.to_string())).unwrap(),
+        None => b.body(Body::empty()).unwrap(),
+    };
+    let resp = router(st.clone()).oneshot(req).await.unwrap();
+    let (s, h) = (resp.status(), resp.headers().clone());
+    (s, h, axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec())
+}
+
+/// Logs in with the given token; returns the status and the `name=value` cookie pair when one was set.
+async fn login_with(st: &AppState, token: &str) -> (StatusCode, Option<String>, Option<String>) {
+    let (s, h, _) = raw(st, "POST", "/api/login", &[], Some(serde_json::json!({"token": token}))).await;
+    let sc = h.get("set-cookie").map(|v| v.to_str().unwrap().to_string());
+    let pair = sc.as_ref().map(|c| c.split(';').next().unwrap().to_string());
+    (s, pair, sc)
+}
+
+#[tokio::test]
+async fn cookie_login_then_api_with_cookie_only() {
+    let r = chromium();
+    let st = with_auth(&r, base_auth());
+    let (s, pair, sc) = login_with(&st, OWNER).await;
+    assert_eq!(s, StatusCode::OK);
+    let sc = sc.unwrap();
+    assert!(sc.contains("HttpOnly") && sc.contains("SameSite=Strict") && sc.contains("Path=/"), "{sc}");
+    assert!(!sc.contains("Secure"));
+    let cookie = pair.unwrap();
+    assert_eq!(raw(&st, "GET", "/api/sessions", &[("cookie", &cookie)], None).await.0, StatusCode::OK);
+    let me = raw(&st, "GET", "/api/me", &[("cookie", &cookie)], None).await;
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&me.2).unwrap()["tier"], "owner");
+    assert_eq!(raw(&st, "GET", "/api/me", &[], None).await.0, StatusCode::UNAUTHORIZED);
+    let me = raw(&st, "GET", "/api/me", &[("authorization", &format!("Bearer {AGENT}"))], None).await;
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&me.2).unwrap()["tier"], "agent");
+    // the token travels over https only as Secure
+    let (_, h, _) = raw(&st, "POST", "/api/login", &[("x-forwarded-proto", "https")], Some(serde_json::json!({"token": OWNER}))).await;
+    assert!(h.get("set-cookie").unwrap().to_str().unwrap().contains("Secure"));
+}
+
+#[tokio::test]
+async fn login_refuses_agent_and_wrong_tokens() {
+    let r = chromium();
+    let st = with_auth(&r, base_auth());
+    for t in [AGENT, "nope", ""] {
+        let (s, pair, sc) = login_with(&st, t).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert!(pair.is_none() && sc.is_none());
+    }
+    // no owner token configured: nothing can log in
+    let st = with_auth(&r, Auth::new(None, Some(AGENT.into())));
+    assert_eq!(login_with(&st, "").await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn cookie_writes_need_same_host_origin() {
+    let r = chromium();
+    let st = with_auth(&r, base_auth());
+    let cookie = login_with(&st, OWNER).await.1.unwrap();
+    let body = open_body("read");
+    let post = |extra: Vec<(&'static str, &'static str)>| {
+        let st = st.clone();
+        let cookie = cookie.clone();
+        let body = body.clone();
+        async move {
+            let mut h = vec![("cookie", cookie.as_str())];
+            h.extend(extra);
+            raw(&st, "POST", "/api/sessions", &h, Some(body)).await.0
+        }
+    };
+    assert_eq!(post(vec![]).await, StatusCode::FORBIDDEN);
+    assert_eq!(post(vec![("origin", "http://evil.test")]).await, StatusCode::FORBIDDEN);
+    assert_eq!(post(vec![("origin", "null")]).await, StatusCode::FORBIDDEN);
+    assert_eq!(post(vec![("origin", ORIGIN)]).await, StatusCode::CREATED);
+    // Bearer is not a browser credential and needs no Origin
+    assert_eq!(raw(&st, "POST", "/api/sessions", &[("authorization", &format!("Bearer {OWNER}"))], Some(body.clone())).await.0, StatusCode::CREATED);
+    // PERISCOPE_PUBLIC_URL replaces Host as the expected origin
+    let st2 = AppState { auth: Arc::new(base_auth().with_public_url(Some("https://pub.test"))), ..st.clone() };
+    let c2 = login_with(&st2, OWNER).await.1.unwrap();
+    assert_eq!(raw(&st2, "POST", "/api/sessions", &[("cookie", &c2), ("origin", ORIGIN)], Some(body.clone())).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(raw(&st2, "POST", "/api/sessions", &[("cookie", &c2), ("origin", "https://pub.test")], Some(body)).await.0, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn live_socket_with_cookie_checks_origin() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let r = chromium();
+    let st = with_auth(&r, base_auth());
+    let cookie = login_with(&st, OWNER).await.1.unwrap();
+    let (_, v) = json(&st, "POST", "/api/sessions", Some(OWNER), Some(open_body("read"))).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(st.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let connect = |origin: Option<String>| {
+        let cookie = cookie.clone();
+        let id = id.clone();
+        async move {
+            let mut req = format!("ws://{addr}/api/sessions/{id}/live").into_client_request().unwrap();
+            req.headers_mut().insert("cookie", cookie.parse().unwrap());
+            if let Some(o) = origin {
+                req.headers_mut().insert("origin", o.parse().unwrap());
+            }
+            tokio_tungstenite::connect_async(req).await
+        }
+    };
+    let (mut ws, _) = connect(Some(format!("http://{addr}"))).await.unwrap();
+    assert_eq!(next_text(&mut ws).await["type"], "state");
+    for o in [Some("http://evil.test".to_string()), None] {
+        match connect(o).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => assert_eq!(resp.status(), 403),
+            other => panic!("upgrade not refused: {:?}", other.map(|_| ())),
+        }
+    }
+}
+
+fn proxy_auth() -> Auth {
+    base_auth().with_proxy(periscope::auth::ProxyConfig::new("Remote-User", "yehor, anna", "s3cret"))
+}
+
+#[tokio::test]
+async fn proxy_identity_needs_secret_and_listed_user() {
+    let r = chromium();
+    let st = with_auth(&r, proxy_auth());
+    let get = |h: Vec<(&'static str, &'static str)>| {
+        let st = st.clone();
+        async move { raw(&st, "GET", "/api/sessions", &h, None).await.0 }
+    };
+    let sec = ("x-periscope-proxy-secret", "s3cret");
+    assert_eq!(get(vec![("remote-user", "yehor"), sec]).await, StatusCode::OK);
+    assert_eq!(get(vec![("remote-user", "anna"), sec]).await, StatusCode::OK);
+    assert_eq!(get(vec![("remote-user", "yehor")]).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(get(vec![("remote-user", "yehor"), ("x-periscope-proxy-secret", "wrong")]).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(get(vec![("remote-user", "mallory"), sec]).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(get(vec![sec]).await, StatusCode::UNAUTHORIZED);
+    // proxy identity is ambient too: writes need a same-host Origin
+    let b = open_body("read");
+    assert_eq!(raw(&st, "POST", "/api/sessions", &[("remote-user", "yehor"), sec], Some(b.clone())).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(raw(&st, "POST", "/api/sessions", &[("remote-user", "yehor"), sec, ("origin", ORIGIN)], Some(b)).await.0, StatusCode::CREATED);
+    // feature off: partial config or none
+    for off in [base_auth(), base_auth().with_proxy(periscope::auth::ProxyConfig::new("Remote-User", "yehor", ""))] {
+        let st = with_auth(&r, off);
+        assert_eq!(raw(&st, "GET", "/api/sessions", &[("remote-user", "yehor"), sec], None).await.0, StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[tokio::test]
+async fn mcp_ignores_cookie_and_proxy_identity() {
+    let r = chromium();
+    let st = with_auth(&r, proxy_auth());
+    let cookie = login_with(&st, OWNER).await.1.unwrap();
+    let init = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+    let (s, _, _) = raw(&st, "POST", "/mcp", &[("cookie", &cookie), ("origin", ORIGIN), ("accept", "application/json, text/event-stream")], Some(init.clone())).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, _) = raw(&st, "POST", "/mcp", &[("remote-user", "yehor"), ("x-periscope-proxy-secret", "s3cret"), ("accept", "application/json, text/event-stream")], Some(init)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn logout_and_expiry_end_the_session() {
+    let r = chromium();
+    let st = with_auth(&r, base_auth());
+    let cookie = login_with(&st, OWNER).await.1.unwrap();
+    assert_eq!(raw(&st, "POST", "/api/logout", &[("cookie", &cookie)], None).await.0, StatusCode::FORBIDDEN);
+    let (s, h, _) = raw(&st, "POST", "/api/logout", &[("cookie", &cookie), ("origin", ORIGIN)], None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert!(h.get("set-cookie").unwrap().to_str().unwrap().contains("Max-Age=0"));
+    assert_eq!(raw(&st, "GET", "/api/sessions", &[("cookie", &cookie)], None).await.0, StatusCode::UNAUTHORIZED);
+
+    let st = with_auth(&r, base_auth().with_login_life(std::time::Duration::from_millis(1)));
+    let cookie = login_with(&st, OWNER).await.1.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(raw(&st, "GET", "/api/sessions", &[("cookie", &cookie)], None).await.0, StatusCode::UNAUTHORIZED);
+}
