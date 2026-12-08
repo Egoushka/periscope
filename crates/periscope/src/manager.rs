@@ -552,12 +552,17 @@ impl Manager {
 
     // ---- views ----
 
-    /// An Agent-tier reader gets the origin and path only: the query and fragment of a page the person
-    /// is on or withheld can hold tokens.
+    /// An Agent-tier reader gets the origin and redacted path, and the origin alone for a page the person
+    /// is on or that is withheld.
     async fn view(&self, s: &Session, tier: Caller) -> SessionView {
         let url = s.page.url().await.unwrap_or_default();
-        let url = if tier == Caller::Agent { handoff::origin_path(&url) } else { url };
         let human = matches!(s.handoff.state(), State::Human) || (s.handoff.state() == State::NeedsYou && s.handoff.taken_over());
+        // A withheld page, or one the person is on, may sit at a one-use address no shape test recognises.
+        let url = match tier {
+            Caller::Agent if human || s.handoff.state() == State::NeedsYou || s.blocks.is_blocked(&url) => handoff::origin_only(&url),
+            Caller::Agent => handoff::origin_path(&url),
+            _ => url,
+        };
         SessionView {
             id: s.id.clone(),
             engine: s.engine.name(),

@@ -873,7 +873,7 @@ async fn agent_tier_reads_nothing_while_the_person_drives_and_never_the_query() 
     assert!(!body.to_string().contains("SECRET"));
     assert_ne!(get(AGENT, "/screenshot").await.0, StatusCode::OK);
     let (_, view) = get(AGENT, "").await;
-    assert_eq!(view["url"], "https://shop.example/account");
+    assert_eq!(view["url"], "https://shop.example", "the path is not shown while the person drives");
     let (_, ownerview) = get(OWNER, "").await;
     assert!(ownerview["url"].as_str().unwrap().contains("code=SECRET"));
     assert_eq!(get(OWNER, "/snapshot").await.0, StatusCode::OK);

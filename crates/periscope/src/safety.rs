@@ -76,7 +76,10 @@ fn query_name_is_sensitive(name: &str) -> bool {
 }
 
 // Path words after which the next segments are usually a one-use credential (reset, invite and magic links).
-const PATH_CREDENTIAL_WORDS: &[&str] = &["reset", "verify", "verification", "confirm", "confirmation", "activate", "activation", "invite", "invitation", "token", "magic", "unsubscribe", "recover", "recovery", "password", "otp", "secret", "share", "auth", "login", "signin", "sso", "callback", "key"];
+// A segment containing one of these is followed by the credential itself, whatever its shape (`/passwordreset/<code>`).
+const PATH_CREDENTIAL_STEMS: &[&str] = &["reset", "verif", "confirm", "activat", "invit", "token", "magic", "unsubscribe", "recover", "password", "otp", "secret"];
+// These also head ordinary pages (`/login/help`), so only a later segment holding a digit is taken for a credential.
+const PATH_CREDENTIAL_WORDS: &[&str] = &["share", "auth", "login", "signin", "sso", "callback", "key"];
 
 /// One run of letters and digits long enough to be a bearer secret: 16 characters of the URL-safe
 /// base64 alphabet hold 96 bits, and shorter runs with both letters and digits are ordinary ids and dates.
@@ -145,12 +148,16 @@ fn segment_names_a_credential(seg: &str) -> bool {
 /// are dropped, a segment that looks like a random token is replaced anywhere, and after a word such as
 /// `reset` or `invite` every later segment that holds a digit is replaced too.
 pub fn redact_path(path: &str) -> String {
-    let mut after_word = false;
+    let (mut after_stem, mut after_word) = (false, false);
+    // An encoded `/` hides segments from the split below.
+    let path = path.replace("%2F", "/").replace("%2f", "/");
     path.split('/')
         .map(|part| {
             let seg = part.split(';').next().unwrap_or("");
-            let hide = segment_is_opaque(seg) || segment_names_a_credential(seg) || (after_word && seg.chars().any(|c| c.is_ascii_digit()));
-            after_word |= tokens(&percent_decode(seg)).iter().any(|t| PATH_CREDENTIAL_WORDS.contains(&t.as_str()));
+            let hide = segment_is_opaque(seg) || segment_names_a_credential(seg) || (after_stem && !seg.is_empty()) || (after_word && seg.chars().any(|c| c.is_ascii_digit()));
+            let plain = percent_decode(seg).to_ascii_lowercase();
+            after_stem |= PATH_CREDENTIAL_STEMS.iter().any(|w| plain.contains(w));
+            after_word |= tokens(&plain).iter().any(|t| PATH_CREDENTIAL_WORDS.contains(&t.as_str()));
             if hide { URL_MARK.to_string() } else { seg.to_string() }
         })
         .collect::<Vec<_>>()
@@ -334,7 +341,10 @@ mod tests {
             ("https://a.example/cb?eyJhbGciOi", "https://a.example/cb?REDACTED"),
             ("https://a.example/?ticket=a&pass=b&pw=c&otpcode=d&smscode=e&SAMLResponse=f&assertion=g", "https://a.example/?ticket=REDACTED&pass=REDACTED&pw=REDACTED&otpcode=REDACTED&smscode=REDACTED&SAMLResponse=REDACTED&assertion=REDACTED"),
             ("https://a.example/go?continue=https%3A%2F%2Fb.example%2Fcb%3Fcode%3Dabc%26page%3D2", "https://a.example/go?continue=https%3A%2F%2Fb.example%2Fcb%3Fcode%3DREDACTED%26page%3D2"),
-            ("https://a.example/reset/MQ/c5k-6f2a9b0c1d2e3f4a5b6c7d8e9f0a1b2c/", "https://a.example/reset/MQ/REDACTED/"),
+            ("https://a.example/reset/MQ/c5k-6f2a9b0c1d2e3f4a5b6c7d8e9f0a1b2c/", "https://a.example/reset/REDACTED/REDACTED/"),
+            ("https://a.example/passwordreset/abc", "https://a.example/passwordreset/REDACTED"),
+            ("https://a.example/a/reset%2Fabcdef", "https://a.example/a/reset/REDACTED"),
+            ("https://a.example/login/help", "https://a.example/login/help"),
             ("https://a.example/invite/482913", "https://a.example/invite/REDACTED"),
             ("https://a.example/shop;jsessionid=ABC123/cart", "https://a.example/shop/cart"),
             ("https://a.example/d/3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b/view", "https://a.example/d/REDACTED/view"),
