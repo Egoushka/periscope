@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Periscope/Periscope.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Periscope.E2E/Periscope.E2E.csproj" />
+    <Project Path="tests/Periscope.Tests/Periscope.Tests.csproj" />
+  </Folder>
+</Solution>
