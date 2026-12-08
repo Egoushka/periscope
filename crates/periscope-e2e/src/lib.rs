@@ -194,7 +194,8 @@ impl Rig {
         });
         let control = format!("http://{addr}");
 
-        let cfg = StreamableHttpClientTransportConfig::with_uri(format!("{control}/mcp")).auth_header(AGENT_TOKEN);
+        // The agent token may open read sessions only; the form and refusal tests need an act session.
+        let cfg = StreamableHttpClientTransportConfig::with_uri(format!("{control}/mcp")).auth_header(OWNER_TOKEN);
         let transport = StreamableHttpClientTransport::from_config(cfg);
         let client = ().serve(transport).await.expect("connect the MCP client to /mcp");
         Rig { engine: engine.to_string(), fixture, control, http: reqwest::Client::new(), client: Arc::new(client), _dir: dir }
