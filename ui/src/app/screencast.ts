@@ -5,7 +5,7 @@ import { ApiService, InputMessage, LiveEvent } from './api';
 @Component({
   selector: 'app-screencast',
   template: `<canvas #cv tabindex="0" role="application" aria-label="Live browser view. The page text is in the Page text section. Press Escape to leave the view." (pointerdown)="click($event)" (wheel)="scroll($event)" (keydown)="key($event)"></canvas>`,
-  styles: `canvas { max-width: 100%; background: #000; display: block; }`,
+  styles: `canvas { width: 100%; height: auto; background: var(--stage); display: block; }`,
 })
 export class Screencast implements OnDestroy {
   private readonly api = inject(ApiService);

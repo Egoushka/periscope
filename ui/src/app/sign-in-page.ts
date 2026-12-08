@@ -8,6 +8,7 @@ import { Auth } from './auth';
   imports: [FormsModule],
   template: `
     <h1>Sign in</h1>
+    <p class="lead">Periscope gives your agents a browser and lets you step in when they need you.</p>
     <form class="block form" (ngSubmit)="submit()">
       <p class="muted" id="token-help">Paste your owner token. It is kept in a sign-in cookie, not in the browser's storage.</p>
       <label for="token">Owner token</label>
@@ -15,7 +16,7 @@ import { Auth } from './auth';
         [(ngModel)]="token" aria-describedby="token-help" [attr.aria-invalid]="error() ? 'true' : null"
         [attr.aria-errormessage]="error() ? 'token-error' : null" />
       <p id="token-error" class="error" role="alert">{{ error() }}</p>
-      <button type="submit" [disabled]="busy() || !token">Sign in</button>
+      <button type="submit" class="primary" [disabled]="busy() || !token">Sign in</button>
     </form>
   `,
 })

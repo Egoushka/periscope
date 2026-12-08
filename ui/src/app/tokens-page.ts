@@ -11,18 +11,18 @@ import { ApiService, NewToken } from './api';
   imports: [FormsModule, DatePipe],
   template: `
     <h1>Agent tokens</h1>
-    <p>These tokens let an agent read your sessions, not act in them.</p>
+    <p class="lead">These tokens let an agent read your sessions, not act in them.</p>
 
     @if (created(); as t) {
       <section class="block secret" aria-labelledby="secret-h">
         <h2 id="secret-h">New token: {{ t.name }}</h2>
-        <p><strong>Copy it now. It will not be shown again.</strong></p>
+        <p><strong>Copy it now.</strong> It will not be shown again.</p>
         <div class="row">
           <input class="mono" type="text" readonly aria-label="Token secret" [value]="t.token" (focus)="$any($event.target).select()" />
           <button type="button" (click)="copy(t.token)">Copy token</button>
         </div>
         <p role="status" class="muted">{{ copyNote() }}</p>
-        <button type="button" (click)="dismiss()">I have copied it</button>
+        <button type="button" class="primary" (click)="dismiss()">I have copied it</button>
       </section>
     }
 
@@ -34,7 +34,7 @@ import { ApiService, NewToken } from './api';
           aria-describedby="tname-help tname-error" [attr.aria-invalid]="error() ? 'true' : null" />
         <p id="tname-help" class="muted">Letters, digits, dot, dash and underscore, up to 64.</p>
         <p id="tname-error" class="error" role="alert">{{ error() }}</p>
-        <button type="submit" [disabled]="busy() || !name.trim()">Create token</button>
+        <button type="submit" class="primary" [disabled]="busy() || !name.trim()">Create token</button>
       </form>
     </section>
 
@@ -42,22 +42,27 @@ import { ApiService, NewToken } from './api';
       <h2 id="list-h">Your tokens</h2>
       <p role="status" class="muted">{{ note() }}</p>
       @if (tokens(); as list) {
-        @for (t of list; track t.name) {
-          <div class="row wrap">
-            <strong>{{ t.name }}</strong>
-            <span class="muted">Created {{ t.created | date: 'medium' }}</span>
-            <span class="muted">{{ t.lastUsed ? 'Last used ' + (t.lastUsed | date: 'medium') : 'Never used' }}</span>
-            @if (confirming() === t.name) {
-              <span id="confirm-text">Revoke "{{ t.name }}"? Any agent using it loses access.</span>
-              <button type="button" #confirmBtn class="danger" (click)="revoke(t.name)" aria-describedby="confirm-text">Yes, revoke "{{ t.name }}"</button>
-              <button type="button" (click)="confirming.set('')">Cancel</button>
-            } @else {
-              <button type="button" class="danger" (click)="ask(t.name)">Revoke {{ t.name }}</button>
-            }
-          </div>
-        } @empty {
-          <p class="muted">No tokens yet.</p>
-        }
+        <ul class="list">
+          @for (t of list; track t.name) {
+            <li class="item">
+              <div class="who-line">
+                <strong>{{ t.name }}</strong>
+                <span class="muted">Created {{ t.created | date: 'mediumDate' }} - {{ t.lastUsed ? 'last used ' + (t.lastUsed | date: 'medium') : 'never used' }}</span>
+              </div>
+              @if (confirming() === t.name) {
+                <div class="confirm">
+                  <span id="confirm-text">Revoke "{{ t.name }}"? Any agent using it loses access.</span>
+                  <button type="button" #confirmBtn class="danger" (click)="revoke(t.name)" aria-describedby="confirm-text">Yes, revoke "{{ t.name }}"</button>
+                  <button type="button" (click)="confirming.set('')">Cancel</button>
+                </div>
+              } @else {
+                <button type="button" class="danger quiet" (click)="ask(t.name)" [attr.aria-label]="'Revoke ' + t.name">Revoke</button>
+              }
+            </li>
+          } @empty {
+            <li class="muted">No tokens yet.</li>
+          }
+        </ul>
       } @else if (loadFailed()) {
         <p class="error">Could not load your tokens.</p>
       } @else {

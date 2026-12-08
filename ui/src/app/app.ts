@@ -16,7 +16,7 @@ import { SignInPage } from './sign-in-page';
         <nav aria-label="Main">
           <a routerLink="/" routerLinkActive="on" ariaCurrentWhenActive="page" [routerLinkActiveOptions]="{ exact: true }">Sessions</a>
           <a routerLink="/profiles" routerLinkActive="on" ariaCurrentWhenActive="page">Profiles</a>
-          <a routerLink="/sessions/new" routerLinkActive="on" ariaCurrentWhenActive="page">New session</a>
+          <a class="cta" routerLink="/sessions/new" routerLinkActive="on" ariaCurrentWhenActive="page">New session</a>
           <a routerLink="/tokens" routerLinkActive="on" ariaCurrentWhenActive="page">Agent tokens</a>
           @if (auth.isAdmin()) {
             <a routerLink="/people" routerLinkActive="on" ariaCurrentWhenActive="page">People</a>

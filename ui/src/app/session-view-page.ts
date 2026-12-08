@@ -1,3 +1,4 @@
+import { DatePipe } from '@angular/common';
 import { Component, computed, inject, signal } from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
@@ -8,66 +9,77 @@ import { Screencast } from './screencast';
 
 @Component({
   selector: 'app-session-view-page',
-  imports: [FormsModule, RouterLink, Screencast],
+  imports: [FormsModule, RouterLink, Screencast, DatePipe],
   template: `
-    <a routerLink="/">&larr; Sessions</a>
+    <a class="back" routerLink="/">&larr; Sessions</a>
     @if (view(); as s) {
       <h1>{{ s.purpose }}</h1>
       <div class="view">
-        <div class="stage block">
-          @switch (s.viewer) {
-            @case ('screencast') {
-              <app-screencast [sessionId]="s.id" [interactive]="s.state === 'human' || s.state === 'needs-you'" (live)="onLive($event)" />
-            }
-            @default {
-              <img class="readonly" [src]="api.screenshotUrl(s.id, tick() ?? 0)" alt="Last page screenshot" />
-              <p class="muted">Read-only session: no live view{{ s.url ? ' (' + s.url + ')' : '' }}.</p>
-            }
-          }
-          @if (s.state === 'agent') {
-            <div class="overlay" role="status">The agent is driving. Take over to use the browser.</div>
-          }
-        </div>
-        <aside class="side">
+        <div class="main-col">
+          <div class="stage block" [class.mine]="s.state === 'human' || s.state === 'needs-you'">
+            <div class="stage-head">
+              <span class="who-drives" role="status">{{ driverLabel(s.state, s.driver) }}</span>
+              <span class="url">{{ s.url || 'No page open' }}</span>
+              @if (s.state === 'human' || s.state === 'needs-you') {
+                <button type="button" class="primary" (click)="handback(s.id)">Hand back to the agent</button>
+              } @else {
+                <button type="button" class="primary" (click)="takeover(s.id)" [disabled]="s.state !== 'agent'">Take over</button>
+              }
+            </div>
+            <div class="stage-body">
+              @switch (s.viewer) {
+                @case ('screencast') {
+                  <app-screencast [sessionId]="s.id" [interactive]="s.state === 'human' || s.state === 'needs-you'" (live)="onLive($event)" />
+                }
+                @default {
+                  <img class="readonly" [src]="api.screenshotUrl(s.id, tick() ?? 0)" alt="Last page screenshot" />
+                  <p class="muted">Read-only session: no live view.</p>
+                }
+              }
+              @if (s.state === 'agent') {
+                <div class="overlay">Take over to use the browser.</div>
+              }
+            </div>
+          </div>
           <section class="block text-twin">
             <h2 id="twin-h">Page text</h2>
             @if (page(); as pg) {
-              <p class="muted">{{ pg.title || 'Untitled page' }}{{ pg.url ? ' - ' + pg.url : '' }}</p>
+              <p class="muted">{{ pg.title || 'Untitled page' }}</p>
               <div class="twin" role="region" aria-labelledby="twin-h" tabindex="0">{{ pg.text }}</div>
             } @else {
               <p class="muted">The page text is not available right now.</p>
             }
           </section>
-          <section class="block">
-            <h2>{{ s.engine }} <small class="muted">{{ s.tier }}</small>@if (s.escalatedFrom) { <small class="muted"> (escalated from {{ s.escalatedFrom }})</small> } <span class="state" [attr.data-state]="s.state">{{ s.state }}</span></h2>
-            <p><strong>Purpose:</strong> {{ s.purpose }}</p>
-            @if (s.url) { <p class="muted">{{ s.url }}</p> }
-            <p class="muted">Context cost: {{ s.contextCostMb }} MB</p>
-            @if (s.handoffReason) { <p class="needs-you" role="status"><strong>Needs you:</strong> {{ s.handoffReason }}</p> }
+        </div>
+        <aside class="side">
+          <section class="block" aria-labelledby="status-h">
+            <h2 id="status-h">{{ s.engine }} <span class="state" [attr.data-state]="s.state">{{ stateLabel(s.state) }}</span></h2>
+            <p class="muted">{{ s.tier }} tier{{ s.escalatedFrom ? ', escalated from ' + s.escalatedFrom : '' }}, {{ s.contextCostMb }} MB context</p>
+            @if (s.handoffReason) { <p class="callout" role="status"><strong>Needs you:</strong> {{ s.handoffReason }}</p> }
             <div class="row">
-              <button (click)="takeover(s.id)" [disabled]="s.state !== 'agent'">Take over</button>
-              <button (click)="handback(s.id)" [disabled]="s.state === 'agent' || s.state === 'starting'">Hand back</button>
+              <button type="button" class="danger" (click)="close(s.id)">Close session</button>
             </div>
           </section>
           @if (s.driver === 'human' || s.state === 'human') {
             <section class="block">
               <h2>Save profile</h2>
-              <input [(ngModel)]="profileName" placeholder="Profile name" aria-label="Profile name" />
-              <button (click)="save(s.id)" [disabled]="!profileName.trim()">Save profile</button>
+              <div class="row">
+                <input [(ngModel)]="profileName" placeholder="Profile name" aria-label="Profile name" />
+                <button type="button" (click)="save(s.id)" [disabled]="!profileName.trim()">Save profile</button>
+              </div>
             </section>
           }
           <section class="block">
             <h2>Actions</h2>
             @for (a of actions() ?? []; track $index) {
               <div class="action">
-                <span class="muted">{{ a.at }}</span> {{ a.actor }}: <strong>{{ a.tool }}</strong> {{ a.summary }}
-                <em>{{ a.outcome }}</em>
+                <strong>{{ a.tool }}</strong> {{ a.summary }}
+                <span class="muted">{{ a.at | date: 'mediumTime' }} - {{ a.actor }} - <span class="out">{{ a.outcome }}</span></span>
               </div>
             } @empty {
               <p class="muted">Nothing yet.</p>
             }
           </section>
-          <button type="button" class="danger" (click)="close(s.id)">Close session</button>
         </aside>
       </div>
     } @else {
@@ -93,6 +105,15 @@ export class SessionViewPage {
   protected readonly tick = toSignal(timer(0, POLL_MS * 2));
   protected readonly error = signal('');
   protected profileName = '';
+
+  protected stateLabel(state: string) {
+    return state === 'needs-you' ? 'Needs you' : state.charAt(0).toUpperCase() + state.slice(1);
+  }
+  protected driverLabel(state: string, driver: string) {
+    if (state === 'closed') return 'Session closed';
+    if (state === 'starting') return 'Starting';
+    return state === 'human' || state === 'needs-you' || driver === 'human' ? 'You are in control' : 'The agent is driving';
+  }
 
   protected onLive(ev: LiveEvent) {
     const { type, ...rest } = ev;
