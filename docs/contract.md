@@ -116,7 +116,7 @@ Closing or evicting a session also drops its stored snapshot and token state.
 - Every URL in the action log, in a notification or in an error stored as an outcome is cut to scheme, host, port and path (`handoff::scrub_urls`); queries and fragments are never kept.
 - After a hand-off for a card or password, the page content is withheld from the agent and a screenshot returns no image.
 - The action log directory is mode 0700 and its files 0600; profile files and their directory likewise, and profile contents are age-encrypted.
-- New browser contexts deny geolocation, camera, microphone, notifications, clipboard access and downloads.
+- New browser contexts deny geolocation, camera, microphone, notifications, clipboard access and downloads. Ctrl+C, Ctrl+X and Ctrl+V in the live view and in the agent `press` tool run no editing command: the engine has one clipboard for every session on it, so what one person copied could be pasted by another.
 - While the person drives or a hand-off is pending, an Agent-tier caller gets no snapshot, screenshot or action log, on REST as on MCP; the session view it sees carries origin and path only, never a query string.
 - Error text returned to a caller or written to the action log carries no typed or chosen value and no internal address or resolved IP.
 - A session never runs in a context shared with another session: when the engine refuses a new context, opening the session fails instead of falling back to the default context.

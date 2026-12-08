@@ -145,9 +145,7 @@ pub(crate) fn shortcut_command(mods: Mods, key: &str) -> Option<&'static str> {
     }
     match (key.to_ascii_lowercase().as_str(), mods.shift) {
         ("a", false) => Some("selectAll"),
-        ("c", false) => Some("copy"),
-        ("x", false) => Some("cut"),
-        ("v", false) => Some("paste"),
+        // No copy, cut or paste: those commands use the browser process's one clipboard, which every person's session on the engine shares.
         ("z", false) => Some("undo"),
         ("z", true) | ("y", false) => Some("redo"),
         _ => None,
