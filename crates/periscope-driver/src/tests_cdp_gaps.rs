@@ -152,3 +152,22 @@ async fn network_idle_on_closed_page_errors() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(matches!(p.wait_network_idle(Duration::from_secs(1)).await, Err(Error::Closed)));
 }
+
+#[tokio::test]
+async fn request_filter_fails_refused_requests_and_continues_the_rest() {
+    let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let p = b.default_context().new_page().await.unwrap();
+    p.set_request_filter(Arc::new(|u: &str| !u.contains("evil.test"))).await.unwrap();
+    assert_eq!(fake.calls_of("Fetch.enable").len(), 1);
+    fake.event("S1", "Fetch.requestPaused", json!({"requestId": "r1", "request": {"url": "https://ok.test/a"}}));
+    fake.event("S1", "Fetch.requestPaused", json!({"requestId": "r2", "request": {"url": "https://evil.test/steal?x=1"}}));
+    // Another page's request is not ours to decide.
+    fake.event("OTHER", "Fetch.requestPaused", json!({"requestId": "r3", "request": {"url": "https://evil.test/z"}}));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let ids = |m: &str| fake.calls_of(m).iter().map(|c| c.params["requestId"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(ids("Fetch.continueRequest"), vec!["r1"]);
+    assert_eq!(ids("Fetch.failRequest"), vec!["r2"]);
+    assert_eq!(p.take_blocked(), vec!["https://evil.test/steal?x=1"]);
+    assert!(p.take_blocked().is_empty());
+}

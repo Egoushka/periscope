@@ -30,6 +30,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 base64 = "0.22"
 rand = "0.8"
 url = "2"
+regex = "1"
 png = "0.17"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 

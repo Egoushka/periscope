@@ -40,6 +40,8 @@ pub(crate) struct PageState {
     /// Cached geometry probe of the current document.
     pub layout: Option<bool>,
     pub closed: bool,
+    /// URLs the request filter refused, until the owner of the page drains them.
+    pub blocked: Vec<String>,
 }
 
 /// Folds one protocol event into the page state. Pure so it can be tested with recorded frames.
@@ -532,6 +534,42 @@ impl Page {
         let l = self.walker("layout", &[]).await?.as_bool().unwrap_or(false);
         self.inner.state.lock().unwrap().layout = Some(l);
         Ok(l)
+    }
+
+    /// Decides every request of this page (navigations, redirects, subresources) before it leaves the browser:
+    /// `false` fails it. Fails closed: when interception cannot be enabled the call errors and the page must not be used.
+    pub async fn set_request_filter(&self, allow: Arc<dyn Fn(&str) -> bool + Send + Sync>) -> Result<()> {
+        let mut rx = self.inner.browser.conn.subscribe();
+        self.cdp("Fetch.enable", json!({"patterns": [{"urlPattern": "*"}]})).await?;
+        let page = self.clone();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) if ev.method == CLOSED_EVENT => break,
+                    Ok(ev) if ev.method == "Fetch.requestPaused" && ev.session_id.as_deref() == Some(page.inner.session.as_str()) => {
+                        let (Some(id), Some(url)) = (ev.params["requestId"].as_str(), ev.params["request"]["url"].as_str()) else { continue };
+                        if allow(url) {
+                            let _ = page.cdp("Fetch.continueRequest", json!({"requestId": id})).await;
+                        } else {
+                            page.inner.state.lock().unwrap().blocked.push(url.to_string());
+                            let _ = page.cdp("Fetch.failRequest", json!({"requestId": id, "errorReason": "BlockedByClient"})).await;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+                if page.inner.state.lock().unwrap().closed {
+                    break;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// URLs refused by the request filter since the last call.
+    pub fn take_blocked(&self) -> Vec<String> {
+        std::mem::take(&mut self.inner.state.lock().unwrap().blocked)
     }
 
     pub async fn close(&self) -> Result<()> {

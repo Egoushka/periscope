@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use periscope_driver::{Error, Snapshot, StorageState};
 
+use crate::netpolicy::NetPolicy;
 use crate::safety::{self, Policy, Write};
 
 pub type DriverResult<T> = std::result::Result<T, Error>;
@@ -28,6 +29,14 @@ pub trait PageDriver: Send + Sync {
     /// Cookies and storage of this page's context, for saving a profile.
     async fn export_state(&self) -> DriverResult<StorageState> {
         Err(Error::Unsupported("this engine cannot export its state".into()))
+    }
+    /// Refuses every request the policy forbids, at the network level; errors when the engine cannot (the session must not open).
+    async fn set_net_policy(&self, _policy: std::sync::Arc<NetPolicy>) -> DriverResult<()> {
+        Err(Error::Unsupported("this engine cannot enforce a domain policy".into()))
+    }
+    /// URLs refused by the policy since the last call.
+    fn take_blocked(&self) -> Vec<String> {
+        Vec::new()
     }
     /// Raw input from the person driving; viewport pixels.
     async fn input(&self, _event: &InputEvent) -> DriverResult<()> {
@@ -118,11 +127,19 @@ pub mod fake {
         pub snapshot: Mutex<Snapshot>,
         pub writes: Mutex<Vec<String>>,
         pub js_exceptions: Mutex<u32>,
+        pub net: Mutex<Option<std::sync::Arc<NetPolicy>>>,
+        pub blocked: Mutex<Vec<String>>,
     }
 
     #[async_trait]
     impl PageDriver for FakePage {
         async fn goto(&self, url: &str) -> DriverResult<()> {
+            if let Some(p) = self.net.lock().unwrap().as_ref() {
+                if let Err(why) = p.check(url) {
+                    self.blocked.lock().unwrap().push(url.to_string());
+                    return Err(Error::Protocol { code: None, message: format!("net::ERR_BLOCKED_BY_CLIENT ({why})") });
+                }
+            }
             self.writes.lock().unwrap().push(format!("goto {url}"));
             self.snapshot.lock().unwrap().url = url.into();
             Ok(())
@@ -156,6 +173,13 @@ pub mod fake {
         }
         async fn close(&self) -> DriverResult<()> {
             Ok(())
+        }
+        async fn set_net_policy(&self, p: std::sync::Arc<NetPolicy>) -> DriverResult<()> {
+            *self.net.lock().unwrap() = Some(p);
+            Ok(())
+        }
+        fn take_blocked(&self) -> Vec<String> {
+            std::mem::take(&mut self.blocked.lock().unwrap())
         }
     }
 

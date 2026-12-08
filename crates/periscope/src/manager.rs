@@ -12,7 +12,8 @@ use crate::audit::{AuditLog, Entry};
 use crate::capacity::{self, Candidate, Decision};
 use crate::driver_seam::{InputEvent, PageDriver};
 use crate::escalation::{self, Plan, Signals, Trigger};
-use crate::handoff::{self, Blocklist, Handoff, Readback, State};
+use crate::handoff::{self, Blocklist, DoneWhen, Handoff, Readback, State};
+use crate::netpolicy::NetPolicy;
 use crate::profiles::{ProfileError, ProfileInfo, ProfileStore};
 use crate::registry::{CostBook, Driver, Engine, EngineInfo, Registry, Tier};
 use crate::safety::Policy;
@@ -61,6 +62,8 @@ pub struct OpenRequest {
     pub policy: Policy,
     pub driver: Driver,
     pub actor: String,
+    /// Sites the session may reach; empty means no restriction.
+    pub net: NetPolicy,
 }
 
 /// Contract `Session` JSON.
@@ -93,6 +96,8 @@ struct Session {
     policy: Policy,
     purpose: String,
     handoff: Handoff,
+    net: Arc<NetPolicy>,
+    done_when: Option<DoneWhen>,
     blocks: Blocklist,
     page: Arc<dyn PageDriver>,
     audit: AuditLog,
@@ -239,6 +244,10 @@ impl Manager {
                 refusal.get_or_insert_with(|| "the fetch tier cannot hold a profile or be driven by a person".to_string());
                 continue;
             }
+            if e.tier() == Tier::Fetch && !req.net.is_empty() {
+                refusal.get_or_insert_with(|| "the fetch tier cannot enforce a domain policy at the network level".to_string());
+                continue;
+            }
             if req.driver == Driver::Human && !e.can_host_input() {
                 refusal.get_or_insert_with(|| format!("{} cannot show a page to a person", e.name()));
                 continue;
@@ -267,6 +276,13 @@ impl Manager {
         let host = self.connector.host(engine).await.map_err(drv)?;
         let before = if engine == Engine::Fetch { None } else { self.rss_of(engine).await };
         let page: Arc<dyn PageDriver> = Arc::from(host.new_page(state.as_ref()).await.map_err(drv)?);
+        let net = Arc::new(req.net);
+        if !net.is_empty() {
+            if let Err(e) = page.set_net_policy(net.clone()).await {
+                let _ = page.close().await;
+                return Err(drv(e));
+            }
+        }
         let cost = if engine == Engine::Fetch { None } else { CostBook::measure(before, self.rss_of(engine).await) };
         if let Some(c) = cost {
             self.costs.lock().await.record(engine, c);
@@ -279,6 +295,9 @@ impl Manager {
         }
         let mut audit = AuditLog::persisted(&self.data_dir, &id);
         audit.record(&req.actor, "session_open", format!("engine={} policy={:?} purpose={}", engine.name(), req.policy, req.purpose), "ok");
+        if !net.is_empty() {
+            audit.record(&req.actor, "net_policy", format!("{net:?}"), "enforced");
+        }
         let now = util::unix_now();
         let (events, _) = broadcast::channel(64);
         sessions.insert(
@@ -291,6 +310,8 @@ impl Manager {
                 policy: req.policy,
                 purpose: req.purpose,
                 handoff,
+                net,
+                done_when: None,
                 blocks: Blocklist::default(),
                 page,
                 audit,
@@ -438,12 +459,14 @@ impl Manager {
     }
 
     /// Agent asks the person to step in.
-    pub async fn request_handoff(&self, id: &str, reason: &str, actor: &str) -> Result<SessionView, ManagerError> {
+    pub async fn request_handoff(&self, id: &str, reason: &str, done_when: Option<DoneWhen>, actor: &str) -> Result<SessionView, ManagerError> {
         let mut sessions = self.sessions.lock().await;
         let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
         s.handoff.request(reason).map_err(|e| ManagerError::Conflict(e.to_string()))?;
+        s.done_when = done_when;
         s.url_at_handoff = s.page.url().await.unwrap_or_default();
-        s.audit.record(actor, "handoff", reason, "requested");
+        let cond = s.done_when.as_ref().map(|d| format!(" (returns when {})", d.describe())).unwrap_or_default();
+        s.audit.record(actor, "handoff", format!("{reason}{cond}"), "requested");
         let _ = s.events.send(json!({"type": "state", "state": s.handoff.state()}));
         let view = self.view(s).await;
         if let Some(url) = self.notify_url.clone() {
@@ -462,6 +485,7 @@ impl Manager {
         let mut sessions = self.sessions.lock().await;
         let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
         let reason = s.handoff.reason().unwrap_or("").to_string();
+        s.done_when = None;
         s.handoff.handback().map_err(|e| ManagerError::Conflict(e.to_string()))?;
         let after = s.page.url().await.unwrap_or_default();
         let before = s.url_at_handoff.clone();
@@ -471,6 +495,53 @@ impl Manager {
         let _ = s.events.send(json!({"type": "state", "state": s.handoff.state()}));
         s.released.notify_waiters();
         Ok((self.view(s).await, readback))
+    }
+
+    /// While the person drives, ends the hand-off when its `done_when` holds on the current page.
+    /// Returns what was met so the agent can be told why control came back.
+    pub async fn check_done(&self, id: &str) -> Result<Option<String>, ManagerError> {
+        let (page, cond) = {
+            let sessions = self.sessions.lock().await;
+            let s = sessions.get(id).ok_or(ManagerError::NotFound)?;
+            match (&s.done_when, s.handoff.input_allowed()) {
+                (Some(d), true) => (s.page.clone(), d.clone()),
+                _ => return Ok(None),
+            }
+        };
+        let url = page.url().await.unwrap_or_default();
+        let text = if cond.needs_text() && !self.is_blocked(id, &url).await? { page.snapshot_text().await.ok() } else { None };
+        if !cond.met(&url, text.as_deref()) {
+            return Ok(None);
+        }
+        let what = cond.describe();
+        match self.handback(id, "done_when").await {
+            Ok(_) => {
+                let _ = self.record(id, "done_when", "handoff", &format!("condition met: {what}"), "ok").await;
+                Ok(Some(what))
+            }
+            // The person handed back first.
+            Err(ManagerError::Conflict(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Requests the policy refused since the last call: audited, and returned as a note for the agent.
+    pub async fn blocked_note(&self, id: &str) -> Result<Option<String>, ManagerError> {
+        let mut sessions = self.sessions.lock().await;
+        let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
+        let urls = s.page.take_blocked();
+        if urls.is_empty() {
+            return Ok(None);
+        }
+        let mut shown = Vec::new();
+        for u in &urls {
+            let o = handoff::origin_path(u);
+            s.audit.record("policy", "blocked_request", &o, "blocked");
+            if !shown.contains(&o) {
+                shown.push(o);
+            }
+        }
+        Ok(Some(format!("note: the session's domain policy blocked {} request(s): {}", urls.len(), shown.join(", "))))
     }
 
     /// Blocks until the person hands back (or the session closes). Callers bound it with a timeout.
@@ -559,6 +630,13 @@ impl Manager {
                 let state = old.export_state().await.ok();
                 let before = self.rss_of(target).await;
                 let page: Arc<dyn PageDriver> = Arc::from(host.new_page(state.as_ref()).await.map_err(drv)?);
+                let net = sessions.get(id).ok_or(ManagerError::NotFound)?.net.clone();
+                if !net.is_empty() {
+                    if let Err(e) = page.set_net_policy(net).await {
+                        let _ = page.close().await;
+                        return Err(drv(e));
+                    }
+                }
                 let cost = CostBook::measure(before, self.rss_of(target).await);
                 if let Some(c) = cost {
                     self.costs.lock().await.record(target, c);

@@ -152,7 +152,7 @@ async fn open_session(State(st): State<AppState>, Extension(c): Extension<Caller
     if b.engine != "auto" && Engine::parse(&b.engine).is_none() {
         return Err(ApiError(StatusCode::BAD_REQUEST, format!("unknown engine {}", b.engine)));
     }
-    let v = st.manager.open(OpenRequest { engine: b.engine, profile: b.profile, purpose: b.purpose, policy: b.policy, driver, actor: c.actor }).await?;
+    let v = st.manager.open(OpenRequest { engine: b.engine, profile: b.profile, purpose: b.purpose, policy: b.policy, driver, actor: c.actor, net: Default::default() }).await?;
     Ok((StatusCode::CREATED, Json(json!(v))))
 }
 

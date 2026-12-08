@@ -121,6 +121,42 @@ impl Handoff {
     }
 }
 
+/// A condition under which a hand-off ends by itself. Every condition given must hold.
+#[derive(Debug, Clone)]
+pub struct DoneWhen {
+    url: Option<regex::Regex>,
+    text: Option<String>,
+}
+
+impl DoneWhen {
+    /// `Ok(None)` when no condition is given; an invalid regex is an error.
+    pub fn new(url_matches: Option<&str>, text_contains: Option<&str>) -> Result<Option<Self>, String> {
+        let url = url_matches.map(|r| regex::Regex::new(r).map_err(|e| format!("done_when.url_matches is not a valid regex: {e}"))).transpose()?;
+        let text = text_contains.filter(|t| !t.is_empty()).map(String::from);
+        Ok(if url.is_none() && text.is_none() { None } else { Some(DoneWhen { url, text }) })
+    }
+
+    pub fn needs_text(&self) -> bool {
+        self.text.is_some()
+    }
+
+    /// `page_text` is `None` when it could not be read; a text condition then does not hold.
+    pub fn met(&self, url: &str, page_text: Option<&str>) -> bool {
+        self.url.as_ref().map_or(true, |r| r.is_match(url)) && self.text.as_ref().map_or(true, |t| page_text.is_some_and(|p| p.contains(t.as_str())))
+    }
+
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(r) = &self.url {
+            parts.push(format!("url matches {}", r.as_str()));
+        }
+        if let Some(t) = &self.text {
+            parts.push(format!("page contains {t:?}"));
+        }
+        parts.join(" and ")
+    }
+}
+
 /// Card and password reasons: the pages touched are never read back as text.
 pub fn is_sensitive_reason(reason: &str) -> bool {
     let r = reason.to_ascii_lowercase();

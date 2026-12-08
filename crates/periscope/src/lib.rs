@@ -7,6 +7,7 @@ pub mod escalation;
 pub mod fetch;
 pub mod handoff;
 pub mod manager;
+pub mod netpolicy;
 pub mod mcp;
 pub mod profiles;
 pub mod routes;

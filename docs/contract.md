@@ -26,3 +26,11 @@ Layout: `Cargo.toml` | `crates/periscope-driver` (CDP + BiDi client, JS walker, 
 ## Scoped snapshots and token meter
 - `snapshot(session, full?, ref?, depth?)`: with `ref` only that element's subtree is returned (root at depth 0, `depth` levels below it, default all); refs are the page's own and stay stable. A ref not on the page is an error (`unknown ref eN ...`). Diffs of a scoped call compare the same subtree with what the agent last saw, and the stored page is updated only inside that subtree, so a later unscoped diff stays correct. The fetch engine has no node tree, so every ref is unknown there.
 - Every successful MCP tool result except `session_close` ends with one extra text block: `tokens: ~N (estimate, bytes/4); page total: ~M`. N is an estimate, not a tokenizer count: UTF-8 bytes of the result's text (image: base64 length) divided by 4, rounded up, excluding that line. M is the running sum for the session's current page URL; navigating to a different URL restarts it. The REST snapshot reports the same as `tokens` and `pageTokens`.
+
+## Domain policy and predicate hand-back
+- `session_open(allow?, deny?)`: host lists (exact `bank.example`, or `*.example` for subdomains only; it does not match the apex). Deny beats allow. Enforced on every request (redirects and subresources included) by the driver's request filter, not only on `navigate`. No lists means no change.
+- A refused request fails with `BlockedByClient`; the next `navigate`/view result starts with a note naming the blocked hosts, and the audit trail gets a `blocked_request` entry.
+- The fetch tier cannot enforce a policy, so opening or escalating with a policy fails closed (open refused; escalation refused). Engines whose page driver has no filter (BiDi/Firefox) are `Unsupported`, so open fails closed too.
+- `handoff(done_when?: {url_matches?, text_contains?})`: while the person has the session, the call re-checks the page; when it holds, control returns to the agent without a hand-back click (audited as `done_when`, result says "Control returned to you because the page condition was met"). `url_matches` is a regex, validated at call time (bad regex is an error). `text_contains` is skipped on blocked or sensitive pages.
+- Unverified live: the real CDP `Fetch.requestPaused` path is covered only by the driver's cdp-gaps test against a fake endpoint.
+

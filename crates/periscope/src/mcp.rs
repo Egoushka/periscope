@@ -26,8 +26,9 @@ use crate::audit::{summarize_fill, summarize_type};
 use crate::auth::{agent_name, Auth, Tier};
 use crate::driver_seam::{guarded_click, guarded_fill, guarded_select, guarded_type, GuardError};
 use crate::fetch::wrap_untrusted;
-use crate::handoff::{is_sensitive_reason, origin_path, State as HState, WITHHELD_NOTICE};
+use crate::handoff::{DoneWhen, is_sensitive_reason, origin_path, State as HState, WITHHELD_NOTICE};
 use crate::manager::{Manager, ManagerError, OpenRequest};
+use crate::netpolicy::NetPolicy;
 use crate::registry::Driver;
 use crate::safety::Policy;
 
@@ -69,6 +70,10 @@ pub struct OpenP {
     pub purpose: String,
     /// `read` (default) or `act`.
     pub policy: Option<String>,
+    /// Only these hosts may be reached (exact `bank.example` or `*.example` for subdomains). Enforced on every request, including redirects and subresources; needs a browser engine, not fetch.
+    pub allow: Option<Vec<String>>,
+    /// These hosts are never reached, even when allowed.
+    pub deny: Option<Vec<String>>,
 }
 #[derive(Deserialize, JsonSchema)]
 pub struct NavigateP {
@@ -138,6 +143,16 @@ pub struct HandoffP {
     pub session: String,
     /// What the person has to do, for example "solve the captcha" or "enter the card number".
     pub reason: String,
+    /// When this holds on the current page, control returns to you without waiting for the person to press hand back.
+    pub done_when: Option<DoneWhenP>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct DoneWhenP {
+    /// Regex matched against the page URL, for example `/receipt`.
+    pub url_matches: Option<String>,
+    /// Text the page must contain.
+    pub text_contains: Option<String>,
 }
 #[derive(Deserialize, JsonSchema)]
 pub struct CloseP {
@@ -184,6 +199,14 @@ impl Mcp {
     /// Diff when the page stayed on the same URL and the diff is shorter than the whole page.
     /// With `scope` (ref, depth) only that subtree is shown and diffed.
     async fn view(&self, id: &str, full: bool, scope: Option<(&str, Option<u32>)>) -> Out {
+        let mut out = self.view_inner(id, full, scope).await?;
+        if let Ok(Some(note)) = self.m.blocked_note(id).await {
+            out.insert(0, ContentBlock::text(note));
+        }
+        Ok(out)
+    }
+
+    async fn view_inner(&self, id: &str, full: bool, scope: Option<(&str, Option<u32>)>) -> Out {
         let page = self.m.page(id).await.map_err(mgr)?;
         let url = page.url().await.map_err(|e| e.to_string())?;
         if self.m.is_blocked(id, &url).await.map_err(mgr)? {
@@ -249,9 +272,10 @@ impl Mcp {
             other => return Err(format!("policy must be read or act, not {other}")),
         };
         c.tier.may_open(policy, p.profile.is_some()).map_err(|e| e.to_string())?;
+        let net = NetPolicy::new(p.allow.as_deref().unwrap_or(&[]), p.deny.as_deref().unwrap_or(&[]))?;
         let v = self
             .m
-            .open(OpenRequest { engine: p.engine.unwrap_or_else(|| "auto".into()), profile: p.profile, purpose: p.purpose, policy, driver: Driver::Agent, actor: c.actor.clone() })
+            .open(OpenRequest { engine: p.engine.unwrap_or_else(|| "auto".into()), profile: p.profile, purpose: p.purpose, policy, driver: Driver::Agent, actor: c.actor.clone(), net })
             .await
             .map_err(mgr)?;
         let out = text(format!("session: {}\nengine: {}\npolicy: {:?}\nstate: {:?}", v.id, v.engine, v.policy, v.state));
@@ -261,7 +285,10 @@ impl Mcp {
     pub async fn navigate(&self, c: &Caller, p: NavigateP) -> Out {
         let (page, _) = self.m.agent_page(&p.session).await.map_err(mgr)?;
         let r = async {
-            page.goto(&p.url).await.map_err(|e| e.to_string())?;
+            if let Err(e) = page.goto(&p.url).await {
+                let blocked = self.m.blocked_note(&p.session).await.ok().flatten();
+                return Err(blocked.map_or(e.to_string(), |b| format!("{e}\n{b}")));
+            }
             let note = match self.m.check_break(&p.session, &c.actor).await {
                 Ok(Some(v)) => {
                     self.prev.lock().await.remove(&p.session);
@@ -380,7 +407,12 @@ impl Mcp {
 
     /// Asks the person to step in and blocks until they hand back (or `cancel` fires / the session closes).
     pub async fn handoff(&self, c: &Caller, p: HandoffP, cancel: impl std::future::Future<Output = ()>) -> Out {
-        self.m.request_handoff(&p.session, &p.reason, &c.actor).await.map_err(mgr)?;
+        let done = match &p.done_when {
+            Some(d) => DoneWhen::new(d.url_matches.as_deref(), d.text_contains.as_deref())?,
+            None => None,
+        };
+        self.m.request_handoff(&p.session, &p.reason, done, &c.actor).await.map_err(mgr)?;
+        let mut auto = None;
         self.prev.lock().await.remove(&p.session);
         tokio::pin!(cancel);
         loop {
@@ -390,6 +422,9 @@ impl Mcp {
                 // The wake-up can race with the hand-back, so the state is re-read too.
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
+            if auto.is_none() {
+                auto = self.m.check_done(&p.session).await.ok().flatten();
+            }
             let v = self.m.get(&p.session).await.map_err(|_| "the session was closed while waiting for the person".to_string())?;
             if v.state == HState::Agent {
                 break;
@@ -398,9 +433,9 @@ impl Mcp {
         let page = self.m.page(&p.session).await.map_err(mgr)?;
         let url = page.url().await.map_err(|e| e.to_string())?;
         if is_sensitive_reason(&p.reason) {
-            return Ok(self.metered(&p.session, &url, text(format!("The person handed the session back. Page content is withheld because the reason was sensitive.\nurl: {}", origin_path(&url)))));
+            return Ok(self.metered(&p.session, &url, text(format!("{} Page content is withheld because the reason was sensitive.\nurl: {}", back_line(&auto), origin_path(&url)))));
         }
-        let mut out = vec![ContentBlock::text("The person handed the session back.")];
+        let mut out = vec![ContentBlock::text(back_line(&auto))];
         out.extend(self.view(&p.session, true, None).await?);
         Ok(out)
     }
@@ -412,6 +447,13 @@ impl Mcp {
         self.m.close(&p.session, p.save_profile.as_deref(), &c.actor).await.map_err(mgr)?;
         self.prev.lock().await.remove(&p.session);
         Ok(text("session closed"))
+    }
+}
+
+fn back_line(auto: &Option<String>) -> String {
+    match auto {
+        Some(c) => format!("Control returned to you because the page condition was met ({c})."),
+        None => "The person handed the session back.".into(),
     }
 }
 
@@ -598,7 +640,7 @@ mod tests {
     }
 
     fn open(policy: &str) -> OpenP {
-        OpenP { engine: Some("chromium".into()), profile: None, purpose: "test".into(), policy: Some(policy.into()) }
+        OpenP { engine: Some("chromium".into()), profile: None, purpose: "test".into(), policy: Some(policy.into()), allow: None, deny: None }
     }
 
     fn first_text(out: &[ContentBlock]) -> String {
@@ -728,7 +770,7 @@ mod tests {
         let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
         let task = {
             let (mcp, id) = (mcp.clone(), id.clone());
-            tokio::spawn(async move { mcp.handoff(&owner(), HandoffP { session: id, reason: "solve the captcha".into() }, std::future::pending()).await })
+            tokio::spawn(async move { mcp.handoff(&owner(), HandoffP { session: id, reason: "solve the captcha".into(), done_when: None }, std::future::pending()).await })
         };
         for _ in 0..100 {
             if m.get(&id).await.unwrap().state == HState::NeedsYou {
@@ -743,13 +785,82 @@ mod tests {
         assert!(out.contains("handed the session back") && out.contains("<untrusted-page-content>"), "{out}");
     }
 
+    fn nav(id: &str, url: &str) -> NavigateP {
+        NavigateP { session: id.into(), url: url.into() }
+    }
+
+    fn net_open(allow: &[&str], deny: &[&str]) -> OpenP {
+        let v = |x: &[&str]| Some(x.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        OpenP { allow: v(allow), deny: v(deny), ..open("act") }
+    }
+
+    #[tokio::test]
+    async fn denied_host_is_blocked_and_audited_while_allowed_passes_and_deny_wins() {
+        let (m, mcp, _d) = setup();
+        let id = session_id(&mcp.session_open(&owner(), net_open(&["ok.test", "both.test"], &["both.test"])).await.unwrap());
+        assert!(mcp.navigate(&owner(), nav(&id, "https://ok.test/a")).await.is_ok());
+        for url in ["https://bad.test/", "https://both.test/"] {
+            let err = mcp.navigate(&owner(), nav(&id, url)).await.unwrap_err();
+            assert!(format!("{err:?}").contains("blocked"), "{err:?}");
+        }
+        let log = m.actions(&id).await.unwrap();
+        assert!(log.iter().filter(|e| e.tool == "blocked_request").count() >= 2, "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn no_policy_changes_nothing() {
+        let (m, mcp, _d) = setup();
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        assert!(mcp.navigate(&owner(), nav(&id, "https://anything.test/")).await.is_ok());
+        assert!(!m.actions(&id).await.unwrap().iter().any(|e| e.tool == "blocked_request"));
+    }
+
+    #[tokio::test]
+    async fn bad_regex_is_rejected_at_call_time() {
+        let (m, mcp, _d) = setup();
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        let dw = DoneWhenP { url_matches: Some("(".into()), text_contains: None };
+        let r = mcp.handoff(&owner(), HandoffP { session: id.clone(), reason: "x".into(), done_when: Some(dw) }, std::future::pending()).await;
+        assert!(r.is_err());
+        assert_eq!(m.get(&id).await.unwrap().state, HState::Agent);
+    }
+
+    async fn run_done_when(url: &str) -> (Arc<Manager>, String, tokio::task::JoinHandle<Out>, tempfile::TempDir) {
+        let (m, mcp, d) = setup();
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        m.page(&id).await.unwrap().goto(url).await.unwrap();
+        let dw = DoneWhenP { url_matches: Some("/receipt".into()), text_contains: None };
+        let task = {
+            let (mcp, id) = (mcp.clone(), id.clone());
+            tokio::spawn(async move { mcp.handoff(&owner(), HandoffP { session: id, reason: "pay".into(), done_when: Some(dw) }, std::future::pending()).await })
+        };
+        (m, id, task, d)
+    }
+
+    #[tokio::test]
+    async fn done_when_returns_control_on_matching_url() {
+        let (m, id, task, _d) = run_done_when("https://shop.test/receipt/42").await;
+        let out = tokio::time::timeout(Duration::from_secs(10), task).await.expect("handoff should end").unwrap().unwrap();
+        assert!(first_text(&out).contains("Control returned to you"), "{}", first_text(&out));
+        assert_eq!(m.get(&id).await.unwrap().state, HState::Agent);
+    }
+
+    #[tokio::test]
+    async fn done_when_stays_with_person_on_other_url() {
+        let (m, id, task, _d) = run_done_when("https://shop.test/cart").await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!task.is_finished());
+        assert_eq!(m.get(&id).await.unwrap().state, HState::NeedsYou);
+        task.abort();
+    }
+
     #[tokio::test]
     async fn sensitive_handoff_returns_url_only() {
         let (m, mcp, _d) = setup();
         let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
         let task = {
             let (mcp, id) = (mcp.clone(), id.clone());
-            tokio::spawn(async move { mcp.handoff(&owner(), HandoffP { session: id, reason: "enter the credit card".into() }, std::future::pending()).await })
+            tokio::spawn(async move { mcp.handoff(&owner(), HandoffP { session: id, reason: "enter the credit card".into(), done_when: None }, std::future::pending()).await })
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
         m.handback(&id, "person").await.unwrap();

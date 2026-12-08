@@ -8,6 +8,7 @@ use tokio::sync::Mutex;
 
 use crate::driver_seam::{ContextHost, DriverResult, InputEvent, PageDriver};
 use crate::fetch::FetchPage;
+use crate::netpolicy::NetPolicy;
 use crate::registry::{Engine, Registry};
 
 /// Hands out one connection per engine.
@@ -113,6 +114,12 @@ impl PageDriver for DriverPage {
     }
     async fn js_exception_count(&self) -> DriverResult<u32> {
         Ok(self.page.js_errors().await.iter().filter(|e| e.kind == "exception").count() as u32)
+    }
+    async fn set_net_policy(&self, policy: Arc<NetPolicy>) -> DriverResult<()> {
+        self.page.set_request_filter(Arc::new(move |u: &str| policy.check(u).is_ok())).await
+    }
+    fn take_blocked(&self) -> Vec<String> {
+        self.page.take_blocked()
     }
     async fn close(&self) -> DriverResult<()> {
         if let Some(c) = self.cast.lock().await.take() {
