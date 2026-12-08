@@ -374,8 +374,19 @@ impl Mcp {
         self.view(&c.who(), &p.session, p.full.unwrap_or(false), p.reference.as_deref().map(|r| (r, p.depth))).await
     }
 
+    /// The page for a write tool. A page withheld from the agent takes no clicks or typing from it either:
+    /// a blind action could move it to a page that repeats what the person entered.
+    async fn acting_page(&self, c: &Caller, session: &str) -> Result<(Arc<dyn crate::driver_seam::PageDriver>, Policy), ManagerError> {
+        let (page, policy) = self.m.agent_page(&c.who(), session).await?;
+        let at = page.url().await.map_err(|e| ManagerError::Conflict(format!("the page address could not be read: {e}")))?;
+        if self.m.is_blocked(&c.who(), session, &at).await? {
+            return Err(ManagerError::Conflict("this page is withheld from you after a hand-off; navigate to another page before acting".to_string()));
+        }
+        Ok((page, policy))
+    }
+
     pub async fn click(&self, c: &Caller, p: ClickP) -> Out {
-        let (page, policy) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
+        let (page, policy) = self.acting_page(c, &p.session).await.map_err(mgr)?;
         let r = match guarded_click(&*page, policy, &p.reference).await {
             Ok(()) => self.view(&c.who(), &p.session, false, None).await,
             Err(e) => Err(guard(e)),
@@ -384,7 +395,7 @@ impl Mcp {
     }
 
     pub async fn type_text(&self, c: &Caller, p: TypeP) -> Out {
-        let (page, policy) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
+        let (page, policy) = self.acting_page(c, &p.session).await.map_err(mgr)?;
         let r = match guarded_type(&*page, policy, &p.reference, &p.text).await {
             Ok(()) => self.view(&c.who(), &p.session, false, None).await,
             Err(e) => Err(guard(e)),
@@ -393,7 +404,7 @@ impl Mcp {
     }
 
     pub async fn select(&self, c: &Caller, p: SelectP) -> Out {
-        let (page, policy) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
+        let (page, policy) = self.acting_page(c, &p.session).await.map_err(mgr)?;
         let r = match guarded_select(&*page, policy, &p.reference, &p.value).await {
             Ok(()) => self.view(&c.who(), &p.session, false, None).await,
             Err(e) => Err(guard(e)),
@@ -402,7 +413,7 @@ impl Mcp {
     }
 
     pub async fn fill_form(&self, c: &Caller, p: FillP) -> Out {
-        let (page, policy) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
+        let (page, policy) = self.acting_page(c, &p.session).await.map_err(mgr)?;
         let fields: Vec<(String, String)> = p.fields.into_iter().map(|f| (f.reference, f.value)).collect();
         let r = match guarded_fill(&*page, policy, &fields).await {
             Ok(()) => self.view(&c.who(), &p.session, false, None).await,
@@ -1061,6 +1072,8 @@ mod tests {
         m.handback_as(&Who::owner(), &id, "person", true).await.unwrap();
         let out = first_text(&task.await.unwrap().unwrap());
         assert!(out.contains("withheld") && !out.contains("untrusted-page-content"), "{out}");
+        let blind = mcp.click(&owner(), ClickP { session: id.clone(), reference: "e1".into() }).await;
+        assert!(blind.is_err(), "the agent clicked on a page withheld from it");
     }
 
     #[tokio::test]
