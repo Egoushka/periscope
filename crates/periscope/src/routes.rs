@@ -370,16 +370,32 @@ async fn save_profile(State(st): State<AppState>, Extension(c): Extension<Caller
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn live(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>, ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>, _h: HeaderMap) -> Res<Response> {
+async fn live(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>, ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>, h: HeaderMap) -> Res<Response> {
     // Owner check first: a malformed upgrade must not let an Agent tell "not an upgrade" from "not allowed".
     c.owner()?;
     st.manager.get(&c.who(), &id).await?;
     let ws = ws.map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(ws.on_upgrade(move |sock| live_socket(st, c, id, sock)))
+    // Subscribe before reading the sign-in, so a logout in between is not missed.
+    let ended = st.auth.signins_ended();
+    let signin = st.auth.cookie_signin(&h);
+    Ok(ws.on_upgrade(move |sock| live_socket(st, c, id, sock, signin, ended)))
 }
 
 /// Frames and events out; input in, honoured only while the person drives.
-async fn live_socket(st: AppState, c: Caller, id: String, mut sock: WebSocket) {
+/// A cookie sign-in that ends (logout or expiry) closes its socket, and no input is delivered after.
+async fn live_socket(st: AppState, c: Caller, id: String, mut sock: WebSocket, signin: Option<(String, std::time::Instant)>, mut ended: tokio::sync::broadcast::Receiver<String>) {
+    let (cookie, expiry) = match signin {
+        Some((id, exp)) => (Some(id), Some(tokio::time::Instant::from_std(exp))),
+        None => (None, None),
+    };
+    let signed_out = |cookie: &Option<String>| cookie.as_deref().is_some_and(|id| !st.auth.signin_holds(id));
+    let expired = async move {
+        match expiry {
+            Some(t) => tokio::time::sleep_until(t).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(expired);
     let Ok((mut events, _guard, page, hello)) = st.manager.subscribe(&c.who(), &id).await else { return };
     if sock.send(Message::Text(hello.to_string().into())).await.is_err() {
         return;
@@ -387,6 +403,13 @@ async fn live_socket(st: AppState, c: Caller, id: String, mut sock: WebSocket) {
     let mut frames = true;
     loop {
         tokio::select! {
+            _ = &mut expired => return,
+            gone = ended.recv() => match gone {
+                Ok(g) if cookie.as_deref() == Some(g.as_str()) => return,
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => if signed_out(&cookie) { return; },
+                Err(_) => return,
+            },
             frame = page.next_frame(), if frames => match frame {
                 Ok(Some(jpeg)) => {
                     if sock.send(Message::Binary(jpeg.into())).await.is_err() { return; }
@@ -403,6 +426,7 @@ async fn live_socket(st: AppState, c: Caller, id: String, mut sock: WebSocket) {
             },
             msg = sock.recv() => match msg {
                 Some(Ok(Message::Text(t))) => {
+                    if signed_out(&cookie) { return; }
                     let reply = match serde_json::from_str::<InputEvent>(&t) {
                         Ok(ev) => st.manager.input(&c.who(), &id, &ev).await.err().map(|e| e.to_string()),
                         Err(e) => Some(format!("bad input: {e}")),

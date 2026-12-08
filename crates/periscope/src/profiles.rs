@@ -35,14 +35,20 @@ pub struct ProfileInfo {
 struct Envelope {
     format: u32,
     name: String,
+    /// Bound inside the encryption, so a file copied into another person's directory does not load there.
+    #[serde(default)]
+    person: String,
     state: StorageState,
 }
 
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
+/// Written before profiles named their person; honoured only for the built-in person, whose directory it was written in.
+const FORMAT_UNBOUND: u32 = 1;
 
 pub struct ProfileStore {
     base: PathBuf,
     dir: PathBuf,
+    person: String,
     identity: Option<Arc<Identity>>,
 }
 
@@ -55,18 +61,18 @@ impl ProfileStore {
     pub fn new(data_dir: impl Into<PathBuf>, key: Option<&str>) -> Self {
         let identity = key.and_then(|k| k.trim().parse::<Identity>().ok());
         let base = data_dir.into();
-        ProfileStore { dir: base.join("profiles"), base, identity: identity.map(Arc::new) }
+        ProfileStore { dir: base.join("profiles"), base, person: crate::people::BUILT_IN.into(), identity: identity.map(Arc::new) }
     }
 
     pub fn with_identity(data_dir: impl Into<PathBuf>, identity: Identity) -> Self {
         let base = data_dir.into();
-        ProfileStore { dir: base.join("profiles"), base, identity: Some(Arc::new(identity)) }
+        ProfileStore { dir: base.join("profiles"), base, person: crate::people::BUILT_IN.into(), identity: Some(Arc::new(identity)) }
     }
 
     /// The store of one person: their own directory under the person's data root, the same key. Every
     /// caller-facing profile call goes through this, so a name can only ever resolve inside the caller's directory.
     pub fn scoped(&self, person: &str) -> ProfileStore {
-        ProfileStore { base: self.base.clone(), dir: crate::people::data_root(&self.base, person).join("profiles"), identity: self.identity.clone() }
+        ProfileStore { base: self.base.clone(), dir: crate::people::data_root(&self.base, person).join("profiles"), person: person.into(), identity: self.identity.clone() }
     }
 
     pub fn is_configured(&self) -> bool {
@@ -83,7 +89,7 @@ impl ProfileStore {
     pub fn save(&self, name: &str, state: &StorageState) -> Result<(), ProfileError> {
         let path = self.path(name)?;
         let id: &Identity = self.identity.as_deref().ok_or(ProfileError::NoKey)?;
-        let plain = serde_json::to_vec(&Envelope { format: FORMAT, name: name.into(), state: state.clone() }).map_err(|e| ProfileError::Io(e.to_string()))?;
+        let plain = serde_json::to_vec(&Envelope { format: FORMAT, name: name.into(), person: self.person.clone(), state: state.clone() }).map_err(|e| ProfileError::Io(e.to_string()))?;
         let recipient = id.to_public();
         let enc = age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient)).map_err(|e| ProfileError::Io(e.to_string()))?;
         let mut out = Vec::new();
@@ -105,8 +111,9 @@ impl ProfileStore {
         let mut plain = Vec::new();
         r.read_to_end(&mut plain).map_err(|_| ProfileError::Tampered)?;
         let env: Envelope = serde_json::from_slice(&plain).map_err(|_| ProfileError::Tampered)?;
-        // A file renamed to another profile's name must not load.
-        if env.format != FORMAT || env.name != name {
+        // A file renamed to another profile's name, or copied from another person's directory, must not load.
+        let bound = (env.format == FORMAT && env.person == self.person) || (env.format == FORMAT_UNBOUND && self.person == crate::people::BUILT_IN);
+        if !bound || env.name != name {
             return Err(ProfileError::Tampered);
         }
         Ok(env.state)
@@ -196,6 +203,21 @@ mod tests {
         raw[n - 3] ^= 0xff;
         std::fs::write(&path, raw).unwrap();
         assert!(matches!(s.load("p"), Err(ProfileError::Tampered)));
+    }
+
+    #[test]
+    fn a_profile_copied_to_another_person_does_not_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = ProfileStore::new(dir.path(), Some(&generate_key()));
+        s.scoped("anna").save("bank", &state()).unwrap();
+        std::fs::create_dir_all(dir.path().join("people/bob/profiles")).unwrap();
+        std::fs::copy(dir.path().join("people/anna/profiles/bank.age"), dir.path().join("people/bob/profiles/bank.age")).unwrap();
+        assert!(matches!(s.scoped("bob").load("bank"), Err(ProfileError::Tampered)));
+        assert!(s.scoped("anna").load("bank").is_ok());
+        // The built-in person's store does not take another person's file either.
+        std::fs::create_dir_all(dir.path().join("profiles")).unwrap();
+        std::fs::copy(dir.path().join("people/anna/profiles/bank.age"), dir.path().join("profiles/bank.age")).unwrap();
+        assert!(matches!(s.load("bank"), Err(ProfileError::Tampered)));
     }
 
     #[test]

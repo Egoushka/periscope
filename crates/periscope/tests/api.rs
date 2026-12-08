@@ -113,6 +113,10 @@ struct Rig {
 }
 
 fn rig(engines: &[(Engine, (Option<u64>, Option<u64>))], costs: &[(Engine, u64)]) -> Rig {
+    rig_with(engines, costs, |m| m)
+}
+
+fn rig_with(engines: &[(Engine, (Option<u64>, Option<u64>))], costs: &[(Engine, u64)], tune: impl FnOnce(Manager) -> Manager) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let mut vars = HashMap::new();
     let mut hosts = HashMap::new();
@@ -127,7 +131,7 @@ fn rig(engines: &[(Engine, (Option<u64>, Option<u64>))], costs: &[(Engine, u64)]
     for (e, b) in costs {
         book.record(*e, *b);
     }
-    let manager = Manager::new(Arc::new(Registry::from_vars(&vars)), Arc::new(FakeConnector(hosts)), ProfileStore::new(dir.path(), Some(&generate_key())), book, dir.path().to_path_buf());
+    let manager = tune(Manager::new(Arc::new(Registry::from_vars(&vars)), Arc::new(FakeConnector(hosts)), ProfileStore::new(dir.path(), Some(&generate_key())), book, dir.path().to_path_buf()));
     let state = AppState { manager: Arc::new(manager), auth: Arc::new(Auth::new(Some(OWNER.into()), Some(AGENT.into()))), wwwroot: dir.path().join("www") };
     Rig { state, shared, _dir: dir }
 }
@@ -842,4 +846,110 @@ async fn capacity_only_evicts_the_callers_own_sessions() {
     assert_eq!(open("anna").await.0, StatusCode::CREATED);
     assert_eq!(as_user(&st, "anna", "GET", &format!("/api/sessions/{a1}"), None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(as_user(&st, "bob", "GET", &format!("/api/sessions/{b1}"), None).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn agent_tier_reads_nothing_while_the_person_drives_and_never_the_query() {
+    let r = chromium();
+    r.shared[&Engine::Chromium].snapshot.lock().unwrap().url = "https://shop.example/account?code=SECRET#frag".into();
+    let (_, v) = json(&r.state, "POST", "/api/sessions", Some(AGENT), Some(open_body("read"))).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    assert_eq!(v["url"], "https://shop.example/account");
+    let get = |tok: &'static str, suffix: &'static str| {
+        let (st, uri) = (r.state.clone(), format!("/api/sessions/{id}{suffix}"));
+        async move { json(&st, "GET", &uri, Some(tok), None).await }
+    };
+    assert_eq!(get(AGENT, "/snapshot").await.0, StatusCode::OK);
+    let (_, view) = get(AGENT, "").await;
+    assert_eq!(view["url"], "https://shop.example/account");
+    let (_, list) = get(AGENT, "").await;
+    assert!(!list.to_string().contains("SECRET"));
+    let (_, all) = json(&r.state, "GET", "/api/sessions", Some(AGENT), None).await;
+    assert!(!all.to_string().contains("SECRET"));
+
+    assert_eq!(json(&r.state, "POST", &format!("/api/sessions/{id}/takeover"), Some(OWNER), None).await.0, StatusCode::OK);
+    let (s, body) = get(AGENT, "/snapshot").await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(!body.to_string().contains("SECRET"));
+    assert_ne!(get(AGENT, "/screenshot").await.0, StatusCode::OK);
+    let (_, view) = get(AGENT, "").await;
+    assert_eq!(view["url"], "https://shop.example/account");
+    let (_, ownerview) = get(OWNER, "").await;
+    assert!(ownerview["url"].as_str().unwrap().contains("code=SECRET"));
+    assert_eq!(get(OWNER, "/snapshot").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn handoff_notification_goes_to_the_operator_only_for_the_operators_own_sessions() {
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = format!("http://{}/n", listener.local_addr().unwrap());
+    let sink = hits.clone();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut c, _)) = listener.accept().await else { return };
+            let sink = sink.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = c.read(&mut buf).await.unwrap_or(0);
+                sink.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = c.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+            });
+        }
+    });
+    let r = rig_with(&[(Engine::Chromium, (Some(200 << 20), Some(4 * GIB)))], &[], |m| m.with_notify(Some(target), Some("https://p.test".into())));
+    let st = three_people(&r);
+    let (_, a) = as_user(&st, "anna", "POST", "/api/sessions", Some(open_body("read"))).await;
+    let anna_id = a["id"].as_str().unwrap().to_string();
+    let who = periscope::manager::Who::new("anna", periscope::auth::Tier::Owner);
+    r.state.manager.request_handoff(&who, &anna_id, "enter the card for the flight to Lisbon", None, "t").await.unwrap();
+    let (_, o) = json(&st, "POST", "/api/sessions", Some(OWNER), Some(open_body("read"))).await;
+    let own_id = o["id"].as_str().unwrap().to_string();
+    r.state.manager.request_handoff(&periscope::manager::Who::owner(), &own_id, "log in", None, "t").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let seen = hits.lock().unwrap().join("\n---\n");
+    assert!(seen.contains(&own_id), "the operator's own hand-off is notified: {seen}");
+    assert!(!seen.contains(&anna_id) && !seen.contains("Lisbon"), "another person's hand-off must not reach the operator: {seen}");
+}
+
+#[tokio::test]
+async fn live_socket_closes_and_drops_input_when_the_cookie_sign_in_ends() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::Message;
+    for by_logout in [true, false] {
+        let r = chromium();
+        let life = if by_logout { std::time::Duration::from_secs(3600) } else { std::time::Duration::from_millis(600) };
+        let st = with_auth(&r, base_auth().with_login_life(life));
+        let cookie = login_with(&st, OWNER).await.1.unwrap();
+        let (_, v) = json(&st, "POST", "/api/sessions", Some(OWNER), Some(open_body("read"))).await;
+        let id = v["id"].as_str().unwrap().to_string();
+        assert_eq!(call(&st, "POST", &format!("/api/sessions/{id}/takeover"), Some(OWNER), None).await.0, StatusCode::OK);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(st.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut req = format!("ws://{addr}/api/sessions/{id}/live").into_client_request().unwrap();
+        req.headers_mut().insert("cookie", cookie.parse().unwrap());
+        req.headers_mut().insert("origin", format!("http://{addr}").parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        assert_eq!(next_text(&mut ws).await["type"], "state");
+        if by_logout {
+            let (s, _, _) = raw(&st, "POST", "/api/logout", &[("cookie", &cookie), ("origin", ORIGIN)], None).await;
+            assert_eq!(s, StatusCode::NO_CONTENT);
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        }
+        // Whatever arrives next, the socket must end without delivering the click.
+        let _ = ws.send(Message::Text(r#"{"type":"click","x":1,"y":2}"#.into())).await;
+        let end = async {
+            while let Some(m) = ws.next().await {
+                if m.is_err() || matches!(m, Ok(Message::Close(_))) {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), end).await.expect("socket stayed open after the sign-in ended");
+        assert!(!r.shared[&Engine::Chromium].log.lock().unwrap().iter().any(|l| l == "input click"), "input reached the page after sign-out");
+    }
 }

@@ -135,6 +135,8 @@ pub struct Auth {
     login_life: Duration,
     public_host: Option<String>,
     sessions: Mutex<HashMap<String, Instant>>,
+    /// Ids of cookie sign-ins that were ended by logout, so open sockets of that sign-in can close.
+    ended: tokio::sync::broadcast::Sender<String>,
     failed_logins: AtomicU64,
 }
 
@@ -162,6 +164,7 @@ impl Auth {
             login_life: Duration::from_secs(DEFAULT_LOGIN_SECS),
             public_host: None,
             sessions: Mutex::new(HashMap::new()),
+            ended: tokio::sync::broadcast::channel(64).0,
             failed_logins: AtomicU64::new(0),
         }
     }
@@ -261,7 +264,25 @@ impl Auth {
     pub fn logout(&self, headers: &HeaderMap) {
         if let Some(id) = Self::cookie_value(headers) {
             self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            let _ = self.ended.send(id);
         }
+    }
+
+    /// The cookie sign-in a request carries, with the moment it expires. `None` when it carries none or it is over.
+    pub fn cookie_signin(&self, headers: &HeaderMap) -> Option<(String, Instant)> {
+        let id = Self::cookie_value(headers)?;
+        let exp = *self.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(&id)?;
+        (exp > Instant::now()).then_some((id, exp))
+    }
+
+    /// Whether the cookie sign-in `id` still holds.
+    pub fn signin_holds(&self, id: &str) -> bool {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(id).is_some_and(|exp| *exp > Instant::now())
+    }
+
+    /// Fires with the id of each cookie sign-in that logout ends.
+    pub fn signins_ended(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.ended.subscribe()
     }
 
     /// Cross-site guard for ambient credentials: Origin must name this server.

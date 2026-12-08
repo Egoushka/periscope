@@ -482,7 +482,7 @@ impl Manager {
                 events,
             },
         );
-        Ok(self.view(sessions.get(&id).unwrap()).await)
+        Ok(self.view(sessions.get(&id).unwrap(), req.owner_tier).await)
     }
 
     pub async fn close(&self, who: &Who, id: &str, save_profile: Option<&str>, actor: &str) -> Result<(), ManagerError> {
@@ -516,8 +516,11 @@ impl Manager {
 
     // ---- views ----
 
-    async fn view(&self, s: &Session) -> SessionView {
+    /// An Agent-tier reader gets the origin and path only: the query and fragment of a page the person
+    /// is on or withheld can hold tokens.
+    async fn view(&self, s: &Session, tier: Caller) -> SessionView {
         let url = s.page.url().await.unwrap_or_default();
+        let url = if tier == Caller::Agent { handoff::origin_path(&url) } else { url };
         let human = matches!(s.handoff.state(), State::Human) || (s.handoff.state() == State::NeedsYou && s.handoff.taken_over());
         SessionView {
             id: s.id.clone(),
@@ -540,14 +543,14 @@ impl Manager {
 
     pub async fn get(&self, who: &Who, id: &str) -> Result<SessionView, ManagerError> {
         let sessions = self.sessions.lock().await;
-        Ok(self.view(visible(&sessions, id, who)?).await)
+        Ok(self.view(visible(&sessions, id, who)?, who.tier).await)
     }
 
     pub async fn list(&self, who: &Who) -> Vec<SessionView> {
         let sessions = self.sessions.lock().await;
         let mut v = Vec::new();
         for s in sessions.values().filter(|s| s.seen_by(who)) {
-            v.push(self.view(s).await);
+            v.push(self.view(s, who.tier).await);
         }
         v.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
         v
@@ -580,10 +583,15 @@ impl Manager {
         page.screenshot_png().await.map_err(drv)
     }
 
-    /// The page handle for tools; callers check `agent_may_act` through `session_gate`.
+    /// The page handle for reads (snapshot, screenshot, URL). An Agent-tier caller gets it only while
+    /// the agent drives, so no route can show it the page a person is typing on.
     pub async fn page(&self, who: &Who, id: &str) -> Result<Arc<dyn PageDriver>, ManagerError> {
         let sessions = self.sessions.lock().await;
-        Ok(visible(&sessions, id, who)?.page.clone())
+        let s = visible(&sessions, id, who)?;
+        if who.tier == Caller::Agent && !s.handoff.agent_may_act() {
+            return Err(ManagerError::Conflict(format!("the session is {:?}; the agent may read it only while it drives", s.handoff.state())));
+        }
+        Ok(s.page.clone())
     }
 
     /// For agent tools: the page, the policy, and the blocklist verdict for its current URL.
@@ -625,7 +633,7 @@ impl Manager {
         s.last_activity = util::unix_now();
         s.audit.record(actor, "takeover", "person took over", "ok");
         let _ = s.events.send(json!({"type": "state", "state": s.handoff.state()}));
-        Ok(self.view(s).await)
+        Ok(self.view(s, who.tier).await)
     }
 
     /// Agent asks the person to step in.
@@ -639,8 +647,9 @@ impl Manager {
         let cond = s.done_when.as_ref().map(|d| format!(" (returns when {})", d.describe())).unwrap_or_default();
         s.audit.record(actor, "handoff", format!("{reason}{cond}"), "requested");
         let _ = s.events.send(json!({"type": "state", "state": s.handoff.state()}));
-        let view = self.view(s).await;
-        if let Some(url) = self.notify_url.clone() {
+        let view = self.view(s, who.tier).await;
+        // One process-wide target belongs to the operator: only the built-in person's hand-offs go there until a person has their own.
+        if let Some(url) = self.notify_url.clone().filter(|_| s.person == people::BUILT_IN) {
             let body = json!({
                 "session": view.id, "reason": handoff::scrub_urls(reason),
                 "url": self.public_url.as_ref().map(|p| format!("{}/sessions/{}", p.trim_end_matches('/'), view.id)),
@@ -655,10 +664,10 @@ impl Manager {
     pub async fn handback(&self, who: &Who, id: &str, actor: &str) -> Result<(SessionView, Readback), ManagerError> {
         let mut sessions = self.sessions.lock().await;
         let s = visible_mut(&mut sessions, id, who)?;
-        self.handback_in(s, actor).await
+        self.handback_in(s, actor, who.tier).await
     }
 
-    async fn handback_in(&self, s: &mut Session, actor: &str) -> Result<(SessionView, Readback), ManagerError> {
+    async fn handback_in(&self, s: &mut Session, actor: &str, tier: Caller) -> Result<(SessionView, Readback), ManagerError> {
         let reason = s.handoff.reason().unwrap_or("").to_string();
         s.done_when = None;
         s.handoff.handback().map_err(|e| ManagerError::Conflict(e.to_string()))?;
@@ -669,7 +678,7 @@ impl Manager {
         s.audit.record(actor, "handback", "person handed back", "ok");
         let _ = s.events.send(json!({"type": "state", "state": s.handoff.state()}));
         s.released.notify_waiters();
-        Ok((self.view(s).await, readback))
+        Ok((self.view(s, tier).await, readback))
     }
 
     /// While the person drives, ends the hand-off when its `done_when` holds on the current page.
@@ -692,7 +701,7 @@ impl Manager {
         let handed = {
             let mut sessions = self.sessions.lock().await;
             match sessions.get_mut(id) {
-                Some(s) => self.handback_in(s, "done_when").await,
+                Some(s) => self.handback_in(s, "done_when", Caller::Agent).await,
                 None => Err(ManagerError::NotFound),
             }
         };
@@ -842,7 +851,7 @@ impl Manager {
                 s.audit.record(actor, "escalate", format!("{} -> {}: {}", engine.name(), target.name(), reason.unwrap_or("person takeover")), "ok");
                 let _ = s.events.send(json!({"type": "escalated", "from": engine.name(), "to": target.name()}));
                 let _ = old.close().await;
-                Ok(Some(self.view(s).await))
+                Ok(Some(self.view(s, Caller::Agent).await))
             }
         }
     }
