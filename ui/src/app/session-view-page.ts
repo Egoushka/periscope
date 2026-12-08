@@ -1,0 +1,92 @@
+import { Component, computed, inject, signal } from '@angular/core';
+import { toSignal } from '@angular/core/rxjs-interop';
+import { DomSanitizer } from '@angular/platform-browser';
+import { FormsModule } from '@angular/forms';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
+import { ApiService, poll } from './api';
+
+@Component({
+  selector: 'app-session-view-page',
+  imports: [FormsModule, RouterLink],
+  template: `
+    <a routerLink="/">&larr; Sessions</a>
+    @if (session(); as s) {
+      <div class="view">
+        <div class="stage block">
+          <iframe [src]="viewerSrc()" title="Session view" allow="clipboard-read; clipboard-write; autoplay"></iframe>
+          @if (s.state === 'agent') {
+            <div class="overlay">The agent is driving. Take over to use the browser.</div>
+          }
+        </div>
+        <aside class="side">
+          <section class="block">
+            <h2>{{ s.engine }} <span class="state" [attr.data-state]="s.state">{{ s.state }}</span></h2>
+            <p><strong>Purpose:</strong> {{ s.purpose }}</p>
+            @if (s.handoffReason) { <p class="needs-you"><strong>Needs you:</strong> {{ s.handoffReason }}</p> }
+            <div class="row">
+              <button (click)="takeover(s.id)" [disabled]="s.state !== 'agent'">Take over</button>
+              <button (click)="handback(s.id)" [disabled]="s.state === 'agent' || s.state === 'starting'">Hand back</button>
+            </div>
+          </section>
+          @if (s.driver === 'human' || s.state === 'human') {
+            <section class="block">
+              <h2>Save profile</h2>
+              <input [(ngModel)]="profileName" placeholder="Profile name" aria-label="Profile name" />
+              <button (click)="save(s.id)" [disabled]="!profileName.trim()">Save profile</button>
+            </section>
+          }
+          <section class="block">
+            <h2>Actions</h2>
+            @for (a of actions() ?? []; track $index) {
+              <div class="action">
+                <span class="muted">{{ a.at }}</span> {{ a.actor }}: <strong>{{ a.tool }}</strong> {{ a.summary }}
+                <em>{{ a.outcome }}</em>
+              </div>
+            } @empty {
+              <p class="muted">Nothing yet.</p>
+            }
+          </section>
+          <button class="danger" (click)="close(s.id)">Close session</button>
+        </aside>
+      </div>
+    } @else {
+      <p class="muted">Loading...</p>
+    }
+    @if (error()) { <p class="error">{{ error() }}</p> }
+  `,
+})
+export class SessionViewPage {
+  private readonly api = inject(ApiService);
+  private readonly router = inject(Router);
+  private readonly sanitizer = inject(DomSanitizer);
+  private readonly id = inject(ActivatedRoute).snapshot.paramMap.get('id')!;
+  protected readonly session = toSignal(poll(() => this.api.session(this.id)));
+  protected readonly actions = toSignal(poll(() => this.api.actions(this.id)));
+  protected readonly error = signal('');
+  protected profileName = '';
+
+  // Only the control plane's own /neko path is ever framed, so trusting it is safe.
+  protected readonly viewerSrc = computed(() => {
+    const s = this.session();
+    return this.sanitizer.bypassSecurityTrustResourceUrl(s?.viewerUrl ?? 'about:blank');
+  });
+
+  takeover(id: string) {
+    this.api.takeover(id).subscribe({ error: () => this.error.set('Take over failed.') });
+  }
+  handback(id: string) {
+    this.api.handback(id).subscribe({ error: () => this.error.set('Hand back failed.') });
+  }
+  save(id: string) {
+    this.api.deleteSession(id, this.profileName.trim()).subscribe({
+      next: () => this.router.navigate(['/profiles']),
+      error: () => this.error.set('Saving the profile failed.'),
+    });
+  }
+  close(id: string) {
+    this.api.deleteSession(id).subscribe({
+      next: () => this.router.navigate(['/']),
+      error: () => this.error.set('Closing failed.'),
+    });
+  }
+}

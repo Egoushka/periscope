@@ -1,0 +1,89 @@
+import { Injectable, inject } from '@angular/core';
+import { HttpClient } from '@angular/common/http';
+import { Observable, switchMap, timer } from 'rxjs';
+
+export type SessionState = 'starting' | 'agent' | 'human' | 'needs-you' | 'closed';
+
+export interface Session {
+  id: string;
+  engine: string;
+  profile: string | null;
+  policy: 'read' | 'act';
+  purpose: string;
+  state: SessionState;
+  driver: 'agent' | 'human';
+  url: string | null;
+  viewerUrl: string;
+  handoffReason: string | null;
+  createdAt: string;
+  lastActivityAt: string;
+  containerMemoryMb: number;
+}
+
+export interface ActionEntry {
+  at: string;
+  actor: string;
+  tool: string;
+  summary: string;
+  outcome: string;
+}
+
+export interface Profile {
+  name: string;
+  createdAt: string;
+}
+
+export interface NewSession {
+  engine: string;
+  profile?: string;
+  purpose: string;
+  policy: 'read' | 'act';
+  driver: 'agent' | 'human';
+}
+
+export const POLL_MS = 2000;
+
+/** Re-runs `source` immediately and then every `ms`, so a slow request never stacks up. */
+export function poll<T>(source: () => Observable<T>, ms = POLL_MS): Observable<T> {
+  return timer(0, ms).pipe(switchMap(source));
+}
+
+@Injectable({ providedIn: 'root' })
+export class ApiService {
+  private readonly http = inject(HttpClient);
+
+  engines() {
+    return this.http.get<string[]>('/api/engines');
+  }
+  sessions() {
+    return this.http.get<Session[]>('/api/sessions');
+  }
+  session(id: string) {
+    return this.http.get<Session>(`/api/sessions/${encodeURIComponent(id)}`);
+  }
+  createSession(body: NewSession) {
+    return this.http.post<Session>('/api/sessions', body);
+  }
+  deleteSession(id: string, saveProfile?: string) {
+    const url = `/api/sessions/${encodeURIComponent(id)}`;
+    return this.http.delete<void>(url, saveProfile ? { params: { saveProfile } } : {});
+  }
+  takeover(id: string) {
+    return this.http.post<void>(`/api/sessions/${encodeURIComponent(id)}/takeover`, {});
+  }
+  handback(id: string) {
+    return this.http.post<void>(`/api/sessions/${encodeURIComponent(id)}/handback`, {});
+  }
+  actions(id: string) {
+    return this.http.get<ActionEntry[]>(`/api/sessions/${encodeURIComponent(id)}/actions`);
+  }
+  profiles() {
+    return this.http.get<Profile[]>('/api/profiles');
+  }
+  deleteProfile(name: string) {
+    return this.http.delete<void>(`/api/profiles/${encodeURIComponent(name)}`);
+  }
+  screenshotUrl(id: string, tick: number) {
+    return `/api/sessions/${encodeURIComponent(id)}/screenshot?t=${tick}`;
+  }
+}

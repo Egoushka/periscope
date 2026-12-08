@@ -1,0 +1,5 @@
+{
+  "/api": { "target": "http://localhost:8080", "secure": false },
+  "/neko": { "target": "http://localhost:8080", "secure": false, "ws": true },
+  "/healthz": { "target": "http://localhost:8080", "secure": false }
+}

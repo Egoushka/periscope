@@ -1,0 +1,32 @@
+import { TestBed } from '@angular/core/testing';
+import { provideHttpClient } from '@angular/common/http';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { provideRouter } from '@angular/router';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { SessionsPage } from './sessions-page';
+
+const session = (id: string, state: string) => ({
+  id, engine: 'chromium', profile: null, policy: 'read', purpose: 'p', state, driver: 'agent',
+  url: null, viewerUrl: `/neko/${id}/`, handoffReason: null, createdAt: '', lastActivityAt: '', containerMemoryMb: 0,
+});
+
+describe('SessionsPage', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('shows live sessions and highlights needs-you', () => {
+    vi.useFakeTimers();
+    TestBed.configureTestingModule({ providers: [provideHttpClient(), provideHttpClientTesting(), provideRouter([])] });
+    const fixture = TestBed.createComponent(SessionsPage);
+    fixture.detectChanges();
+    vi.advanceTimersByTime(0);
+    TestBed.inject(HttpTestingController)
+      .expectOne('/api/sessions')
+      .flush([session('a', 'needs-you'), session('b', 'agent'), session('c', 'closed')]);
+    fixture.detectChanges();
+    const el: HTMLElement = fixture.nativeElement;
+    expect(el.querySelectorAll('.card').length).toBe(2);
+    expect(el.querySelectorAll('.card.needs-you').length).toBe(1);
+    expect(el.querySelector('img')?.getAttribute('src')).toContain('/api/sessions/a/screenshot');
+    fixture.destroy();
+  });
+});
