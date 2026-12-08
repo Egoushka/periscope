@@ -146,9 +146,9 @@ async fn bidi_protocol_error_surfaces_and_unknown_calls_are_unsupported() {
     })
     .await;
     let b = connect(&fake.http, Engine::Firefox).await.unwrap();
-    // No isolated contexts on this build: falls back to the default context like CDP does.
-    let c = b.new_context().await.unwrap();
-    assert!(!c.isolated());
+    // No isolated contexts on this build: refused, never the shared default context.
+    let e = b.new_context().await.err().expect("must refuse");
+    assert!(e.to_string().contains("one session at a time"), "{e}");
 }
 
 #[tokio::test]

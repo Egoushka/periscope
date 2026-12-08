@@ -69,6 +69,10 @@ struct DriverHost {
 impl ContextHost for DriverHost {
     async fn new_page(&self, state: Option<&StorageState>) -> DriverResult<Box<dyn PageDriver>> {
         let ctx = self.browser.new_context().await?;
+        // Defence in depth: a context shared with other sessions would leak one person's state to another.
+        if !ctx.isolated() {
+            return Err(Error::Unsupported(periscope_driver::ONE_SESSION.into()));
+        }
         if let Some(s) = state {
             ctx.storage_import(s).await?;
         }

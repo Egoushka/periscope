@@ -21,7 +21,7 @@ mod tests_bidi;
 #[cfg(test)]
 mod tests_cdp_gaps;
 
-pub use browser::{connect, connect_with, Browser, Context};
+pub use browser::{connect, connect_with, Browser, Context, ONE_SESSION};
 pub use engine::{Engine, Protocol};
 pub use error::{Error, Result};
 pub use page::{Page, Screencast};

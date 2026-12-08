@@ -85,9 +85,18 @@ async fn node_of(page: &dyn PageDriver, reference: &str) -> Result<periscope_dri
     snap.find(reference).cloned().ok_or_else(|| GuardError::Driver(Error::ElementNotFound(reference.into())))
 }
 
+/// A label is not a field: browsers forward focus from it to its control, which the safety rules never judged.
+fn refuse_label(node: &periscope_driver::Node, reference: &str) -> Result<(), GuardError> {
+    if node.role == "label" || node.tag.eq_ignore_ascii_case("label") {
+        return Err(GuardError::Refused(format!("{reference} is a label, not a field: type into the field's own ref (the textbox, combobox or checkbox line), not its label")));
+    }
+    Ok(())
+}
+
 /// Looks the node up on a fresh snapshot, applies the safety rules, then writes.
 pub async fn guarded_type(page: &dyn PageDriver, policy: Policy, reference: &str, text: &str) -> Result<(), GuardError> {
     let node = node_of(page, reference).await?;
+    refuse_label(&node, reference)?;
     safety::check_write(policy, Write::Type, &node).map_err(|r| GuardError::Refused(r.0))?;
     Ok(page.type_text(reference, text).await?)
 }
@@ -109,6 +118,7 @@ pub async fn guarded_fill(page: &dyn PageDriver, policy: Policy, fields: &[(Stri
     let snap = page.snapshot().await?;
     for (r, _) in fields {
         let node = snap.find(r).ok_or_else(|| GuardError::Driver(Error::ElementNotFound(r.clone())))?;
+        refuse_label(node, r)?;
         safety::check_write(policy, Write::FillForm, node).map_err(|e| GuardError::Refused(e.0))?;
     }
     for (r, v) in fields {
@@ -211,6 +221,17 @@ mod tests {
         assert!(matches!(&err, GuardError::Refused(m) if m.contains("handoff")));
         assert!(matches!(guarded_type(&p, Policy::Act, "e9", "x").await, Err(GuardError::Driver(Error::ElementNotFound(_)))));
         assert_eq!(*p.writes.lock().unwrap(), vec!["type e1 hello"]);
+    }
+
+    #[tokio::test]
+    async fn a_label_is_refused_so_the_guard_and_the_write_hit_the_same_element() {
+        let label = Node { reference: Some("e1".into()), role: "label".into(), tag: "label".into(), ..Default::default() };
+        let p = page_with(vec![label, field("e2", "password")]);
+        let err = guarded_type(&p, Policy::Act, "e1", "pw").await.unwrap_err();
+        assert!(matches!(&err, GuardError::Refused(m) if m.contains("label") && m.contains("own ref")), "{err}");
+        let r = guarded_fill(&p, Policy::Act, &[("e1".into(), "pw".into())]).await;
+        assert!(matches!(r, Err(GuardError::Refused(_))));
+        assert!(p.writes.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

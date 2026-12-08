@@ -408,11 +408,13 @@ impl Mcp {
 
     /// One tab per session: the engine drivers hold a single page.
     pub async fn tabs(&self, c: &Caller, p: SessionP) -> Out {
-        let _ = c;
         let (page, _) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
         let url = page.url().await.map_err(|e| e.to_string())?;
+        if self.m.is_blocked(&c.who(), &p.session, &url).await.map_err(mgr)? {
+            return Ok(self.metered(&p.session, &url, text(WITHHELD_NOTICE)));
+        }
         let title = page.snapshot().await.map(|s| s.title).unwrap_or_default();
-        Ok(self.metered(&p.session, &url, text(format!("1 tab (active)\nurl: {url}\n{}", wrap_untrusted(&title)))))
+        Ok(self.metered(&p.session, &url, text(format!("1 tab (active)\nurl: {}\n{}", origin_path(&url), wrap_untrusted(&title)))))
     }
 
     pub async fn back(&self, c: &Caller, p: SessionP) -> Out {
@@ -947,6 +949,27 @@ mod tests {
         m.handback(&Who::owner(), &id, "person").await.unwrap();
         let out = first_text(&task.await.unwrap().unwrap());
         assert!(out.contains("withheld") && !out.contains("untrusted-page-content"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn tabs_shows_origin_and_path_only_and_nothing_while_withheld() {
+        let (m, mcp, _d) = setup();
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        m.page(&Who::owner(), &id).await.unwrap().goto("https://shop.test/cart?token=s3cret#frag").await.unwrap();
+        let out = first_text(&mcp.tabs(&owner(), SessionP { session: id.clone() }).await.unwrap());
+        assert!(out.contains("url: https://shop.test/cart") && !out.contains("cart?") && !out.contains("s3cret") && !out.contains("frag"), "{out}");
+
+        let task = {
+            let (mcp, id) = (mcp.clone(), id.clone());
+            tokio::spawn(async move { mcp.handoff(&owner(), HandoffP { session: id, reason: "enter the credit card".into(), done_when: None }, std::future::pending()).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Hand-off pending: the page belongs to the person.
+        assert!(mcp.tabs(&owner(), SessionP { session: id.clone() }).await.is_err());
+        m.handback(&Who::owner(), &id, "person").await.unwrap();
+        task.await.unwrap().unwrap();
+        let out = first_text(&mcp.tabs(&owner(), SessionP { session: id.clone() }).await.unwrap());
+        assert!(out.contains("withheld") && !out.contains("shop.test") && !out.contains("untrusted-page-content"), "{out}");
     }
 
     #[tokio::test]

@@ -32,6 +32,9 @@ pub async fn connect_with(endpoint: &str, engine: Engine, opts: ConnectOptions) 
     Ok(Browser::build(conn, engine, opts, version))
 }
 
+/// What the agent sees when the engine will not open another isolated context.
+pub const ONE_SESSION: &str = "this engine holds one session at a time; use another engine or close the other session";
+
 impl Browser {
     pub(crate) fn build(conn: Arc<Conn>, engine: Engine, opts: ConnectOptions, version: String) -> Browser {
         Browser { inner: Arc::new(BrowserInner { conn, engine, opts, version, pages: Mutex::default(), ctxs: Mutex::default() }) }
@@ -76,7 +79,8 @@ impl Browser {
     pub fn default_context(&self) -> Context {
         Context { browser: self.inner.clone(), ctx: None }
     }
-    /// An isolated context where the engine supports it, else the default context (see `Context::isolated`).
+    /// An isolated context. An engine that refuses one (Lightpanda allows a single context per connection) is an
+    /// error: a session never runs in the shared default context, where it would see another person's state.
     pub async fn new_context(&self) -> Result<Context> {
         match self.inner.conn.call("Target.createBrowserContext", json!({"disposeOnDetach": true}), None).await {
             Ok(v) => {
@@ -85,7 +89,7 @@ impl Browser {
                 self.deny_powerful_features(&id).await;
                 Ok(Context { browser: self.inner.clone(), ctx: Some(id) })
             }
-            Err(Error::Protocol { .. }) | Err(Error::Unsupported(_)) => Ok(self.default_context()),
+            Err(Error::Protocol { .. }) | Err(Error::Unsupported(_)) => Err(Error::Unsupported(ONE_SESSION.into())),
             Err(e) => Err(e),
         }
     }

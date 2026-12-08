@@ -22,6 +22,20 @@ async fn connects_directly_to_ws_url() {
 }
 
 #[tokio::test]
+async fn refused_context_is_an_error_never_the_default_context() {
+    let h = cdp_handler(|_| Ok(Value::Null));
+    let fake = start(move |c| match c.method.as_str() {
+        "Target.createBrowserContext" => (Reply::Err(-32000, "Cannot have more than one browser context at a time"), vec![]),
+        _ => h(c),
+    })
+    .await;
+    let b = connect(&fake.http, Engine::Lightpanda).await.unwrap();
+    let e = b.new_context().await.err().expect("a refused context must not fall back");
+    assert!(matches!(e, Error::Unsupported(_)), "{e}");
+    assert!(e.to_string().contains("one session at a time") && e.to_string().contains("another engine"), "{e}");
+}
+
+#[tokio::test]
 async fn new_context_is_isolated() {
     let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
     let b = connect(&fake.http, Engine::Chromium).await.unwrap();

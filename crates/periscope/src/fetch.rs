@@ -488,6 +488,8 @@ impl FetchPage {
         });
         let client = reqwest::Client::builder()
             .user_agent("periscope-fetch/0.1")
+            // A proxy would resolve the target name itself and skip the resolver check below.
+            .no_proxy()
             .dns_resolver(Arc::new(GuardedResolver(guard.clone())))
             .redirect(redirects)
             .timeout(limits.timeout)
@@ -688,6 +690,20 @@ mod tests {
 
     fn ok(body: &str) -> String {
         format!("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+    }
+
+    #[tokio::test]
+    async fn a_proxy_in_the_environment_is_never_used() {
+        let (proxy, hits) = serve_raw(|_| ok("via proxy")).await;
+        // Only this test touches the proxy variables; the client reads them once, when it is built.
+        unsafe { std::env::set_var("HTTP_PROXY", &proxy) };
+        unsafe { std::env::set_var("http_proxy", &proxy) };
+        let mut p = FetchPage::with_config(NetGuard::default(), FetchLimits::default());
+        unsafe { std::env::remove_var("HTTP_PROXY") };
+        unsafe { std::env::remove_var("http_proxy") };
+        // A name, not an address: only the resolver check judges it, and a proxy would skip that.
+        assert!(p.goto("http://proxied-name.invalid/").await.is_err());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "the request went through the proxy");
     }
 
     #[tokio::test]

@@ -196,13 +196,11 @@
   }
   function find(ref) { return findIn(document, ref, 0); }
   function need(ref) { const el = find(ref); if (!el) throw new Error('ELEMENT_NOT_FOUND ' + ref); return el; }
-  // A ref for typing may point at a field's label: browsers disagree on whether focusing a label reaches its field, so resolve it here.
+  // Typing acts on exactly the element the safety check judged: a label is never redirected to its field, and
+  // focusing one would let the browser forward the keys to a field the guard never saw.
   function field(ref) {
     const el = need(ref);
-    if (el.tagName === 'LABEL') {
-      const c = el.control || (el.htmlFor && el.ownerDocument.getElementById(el.htmlFor)) || el.querySelector('input,textarea,select');
-      if (c) return c;
-    }
+    if (el.tagName === 'LABEL') throw new Error('NOT_EDITABLE ' + ref);
     return el;
   }
   function takesValue(el) { return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT'; }
