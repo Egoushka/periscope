@@ -1,0 +1,109 @@
+# periscope: a browser that agents and a person share
+
+Status: design, 2026-12-08. Owner: Yehor. Decided by the lead session under his standing rule (decide, log why).
+
+## Intent
+Yehor wants agents to open pages, research, click and fill forms for him ("cause it's too much"). He also wants to use the same browser himself: "having all engines and possibility to have all things both for agents and human", with an **independent UI**, because "i don't want to use wheelhouse as main tool anymore" (2026-12-08).
+
+Today this fails. browser-me and playwright are separate sidecars inside the wheelhouse stack, both switched off on the devbox (D-278). Every session shares one signed-in Chromium and its tabs. The only live view is wheelhouse's sign-in page. The engine is Chromium headless only. A session asked to fill program applications ended blocked with no browser at all.
+
+## Goals
+1. **One session, two drivers.** An agent drives a browser session over MCP. Yehor watches that same session live in periscope's UI, takes over (2FA, captcha, card), and hands back. The agent then re-reads the page and carries on.
+2. **Any engine per session.** v0 covers Chromium, Firefox and WebKit. v1 adds Camoufox (anti-detect Firefox) and headless fast-read engines (Lightpanda).
+3. **Named persistent profiles.** He signs in once by hand, and later sessions open already signed in. Each session gets its own isolated context, so agents never share tabs.
+4. **Human-first browsing too.** He can open a session in the UI and simply browse.
+5. **Standalone.** Its own service, its own UI and domain, its own MCP endpoint. Wheelhouse, Claude Code sessions or any MCP client consume it. Nothing hosts it.
+
+## Non-goals (v0)
+- Captcha-solving services, residential proxies, stealth beyond Camoufox.
+- Multi-tenant hosting for other people. It stays MIT so that can come later.
+- Driving his Mac's own Safari or Chrome. That may come later as an adapter, e.g. safari-mcp.
+
+## Anti-goals (failure even if it "works")
+- Agents typing his passwords or card numbers.
+- One shared tab soup.
+- Becoming a wheelhouse page.
+- A dev-console UI he has to squint at.
+- Fixed caps: capacity comes from live free memory, not a number.
+
+## Approaches considered
+| | Approach | Verdict |
+|---|---|---|
+| A | Adopt **auto-browser** (MIT, 927★, Python, noVNC take-over, auth profiles, approvals) and put our UI on top | Rejected as the base. It is a 9-month-old single-author project. noVNC is a weaker live view than WebRTC, and the design is Chromium-centred. Kept as a **reference** for profiles and approvals. |
+| B | **Compose:** Neko (Apache-2.0, 22.8k★, WebRTC multi-user live view) as the display. Inside each session container, a Playwright browser server launches the chosen engine on Neko's X display. A .NET control plane connects to it, exposes MCP and serves its own UI. | **Chosen.** It uses mature parts for the hard bits: WebRTC streaming, and Playwright running three engines. The control plane holds only what nobody offers: hand-off, profiles, per-session engines, and the UI. It is his stack (.NET + Angular), so it can become a product. |
+| C | Re-enable browser-me with a per-session opt-in in wheelhouse | Rejected. It keeps him in wheelhouse, keeps the shared tabs, and stays Chromium-only. |
+
+Sources: `~/Projects/context/research/ai-browser-2026-12/report.md` (field scan with miss pass), and the current-setup map in this design's issue (Egoushka/periscope#1).
+
+## Design (B)
+
+### Parts
+- **periscope (control plane):** .NET 10, ASP.NET Core, one container.
+  - Sessions API.
+  - Profile store: Playwright `storageState`, including IndexedDB, encrypted at rest with a key from SOPS.
+  - Engine registry.
+  - MCP server over Streamable HTTP, built on the C# MCP SDK the way feed-eater does it.
+  - Audit log of every agent action.
+  - Hand-off state machine.
+  - Serves the UI.
+  - Starts and stops session containers through a **docker socket proxy** that allows only create, start, stop and remove for the image labelled `periscope.session`.
+- **Session container:** one per session. It is built on Neko's base image (Xorg + WebRTC) plus Node and Playwright.
+  - At start it runs `playwright launchServer({ browserName, headless: false })` on the Neko display. The control plane connects with Playwright .NET `BrowserType.ConnectAsync(wsEndpoint)` and creates a context from the chosen profile's storageState.
+  - Neko's WebRTC stream is what the human sees and controls.
+  - Headless fast-read engines (v1) skip Neko.
+- **UI:** Angular, light theme, layout in blocks (see the `yehor-ui-preferences` memory).
+  - **Sessions:** a grid of live thumbnails showing engine, profile, who drives (agent name or "you") and state.
+  - **Session view:** the Neko WebRTC client embedded large, with **Take over** and **Hand back** buttons, and the agent's action log and current goal beside it.
+  - **Profiles:** "sign in once" opens a session for him to log in by hand, then saves it.
+  - **New session:** pick an engine and a profile, then browse.
+
+### Agent tool surface (MCP)
+- `session_open(engine, profile?, purpose)` → returns a session id and its UI link.
+- `navigate`, `snapshot` (an accessibility tree with element refs, from Playwright `ariaSnapshot`), `click(ref)`, `type(ref, text)`, `select(ref, value)`, `fill_form([{ref, value}])`, `screenshot`, `wait_for(text|ref)`, `tabs`, `back`.
+- `handoff(reason)`:
+  - The session state becomes `needs-you`, he is notified, and the call blocks until he presses Hand back.
+  - It returns what changed (new URL and a fresh snapshot).
+  - When the hand-off reason is a card or a password, the pages he touched are never read back as text.
+- `session_close(save_profile?)`.
+- Page text returned to agents is marked untrusted (D-278).
+
+### Safety rules, enforced in code
+- `type`/`fill_form` refuse password, card-number, CVC and OTP fields: autocomplete hints, input type, or a name pattern. The refusal tells the agent to call `handoff`.
+- Each session carries a policy: `read` (no submit, no form typing) or `act`. Sessions with a profile and `act` need a token that only Yehor's own sessions hold. Reader-tier agents get `read` sessions without profiles.
+- Cookies and storageState never leave the control plane through MCP.
+
+### Capacity
+- At `session_open`, the control plane reads free memory (cgroup or host) and each engine's measured footprint from earlier sessions. When the new session does not fit, it first closes the longest-idle session that has no live viewer. When that still isn't enough, it refuses and says why.
+- There is no fixed session count and no fixed idle timeout.
+
+### Deploy and wiring (homelab)
+- The image `ghcr.io/egoushka/periscope` is built on a `v*` tag, the same way as feed-eater. The session image `ghcr.io/egoushka/periscope-session` is built alongside it.
+- Stack `stacks/periscope` in Egoushka/homelab, with domain `periscope.lab.hrabovskyi.online` behind the lab's existing auth.
+- WebRTC needs a UDP port range or a TURN server. The builder checks what the box allows and picks the option that needs no new public port where possible, e.g. Neko over TCP mux.
+- A Gatus check on `/healthz`.
+- A hand-off notification through the lab's existing notifier.
+- `context/wired/features.d/periscope.toml`, registered in `context/ai-setup/inventory.toml` as an MCP server for the devbox, with the D-278 tier noted.
+- A new decision D-xxx: periscope replaces browser-me and playwright as the agent browser.
+
+## Acceptance checks (machine-run; each can fail)
+1. **Engines.** An e2e test opens a session on each of chromium, firefox and webkit. It fills and submits a local test form through MCP tools, and the test server asserts the submitted values.
+2. **Hand-off.**
+   - The test calls `handoff`. A scripted "human" types into the page through the UI's take-over input path (not MCP) and presses Hand back.
+   - `handoff` returns, and the next `snapshot` shows the human's change.
+3. **Profiles.** The test signs in to a local test app, saves the profile, opens a fresh session with it and asserts that it is signed in.
+4. **Refusal.** `type` into a password field returns a refusal that names `handoff`.
+5. **Isolation.** Two concurrent sessions on one profile do not see each other's tabs.
+6. **Live.** `https://periscope.lab.hrabovskyi.online/healthz` returns 200, the Gatus endpoint is green, and `ws wired periscope` passes.
+7. **First real use.** A devbox agent session opens periscope through MCP and applies to one open-source program from `context/research/free-opportunities-2026-12/round2.md`, stopping at any physical step through `handoff`.
+
+## Left to the builder
+- The exact Neko base image tag, and how Playwright's headed browser lands on its display.
+- The WebRTC transport on the box.
+- The test-app shape.
+- The Angular project layout.
+- The UI is designed under the `ui-design` gate (Fable/Opus), with before/after screenshots.
+
+## Phases
+- **v0:** checks 1–6.
+- **v0.1:** check 7, plus switching agents over (D-xxx, inventory, retire browser-me in a later PR).
+- **v1:** Camoufox, Lightpanda fast reads, and session recording/replay.
