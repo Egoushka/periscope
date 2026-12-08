@@ -1,0 +1,38 @@
+# E2E override: publishes the engine ports (and the control plane) on 127.0.0.1 of the host so that
+# periscope-e2e can reach them. Use together with compose.yaml:
+#
+#   docker compose -f deploy/compose.yaml -f deploy/compose.e2e.yaml up -d --build chromium firefox moli lightpanda
+#   set -a; . deploy/e2e.env; set +a
+#   cargo test -p periscope-e2e -- --nocapture
+#
+# Host ports (the same values are exported by deploy/e2e.env, which the e2e reads):
+#   engine protocol (:9222 in the container)  PERISCOPE_E2E_<ENGINE>        chromium 19222, firefox 19223, moli 19224, lightpanda 19225
+#   engine /stats and /healthz (:9223)        PERISCOPE_E2E_STATS_<ENGINE>   chromium 19232, firefox 19233, moli 19234, lightpanda 19235
+#   control plane (:8080)                     PERISCOPE_E2E_CONTROL          18080
+services:
+  periscope:
+    ports: ["127.0.0.1:18080:8080"]
+  chromium:
+    environment:
+      PERISCOPE_ENGINE_INSECURE: "1" # the e2e client sends no token
+      PERISCOPE_EGRESS_ALLOW: "host.docker.internal" # the fixture server sits on a private address the exit proxy would refuse
+    extra_hosts: ["host.docker.internal:host-gateway"] # reach the test fixture server on the host
+    ports: ["127.0.0.1:19222:9222", "127.0.0.1:19232:9223"]
+  firefox:
+    environment:
+      PERISCOPE_ENGINE_INSECURE: "1" # the e2e client sends no token
+      PERISCOPE_EGRESS_ALLOW: "host.docker.internal" # the fixture server sits on a private address the exit proxy would refuse
+    extra_hosts: ["host.docker.internal:host-gateway"] # reach the test fixture server on the host
+    ports: ["127.0.0.1:19223:9222", "127.0.0.1:19233:9223"]
+  moli:
+    environment:
+      PERISCOPE_ENGINE_INSECURE: "1" # the e2e client sends no token
+      PERISCOPE_EGRESS_ALLOW: "host.docker.internal" # the fixture server sits on a private address the exit proxy would refuse
+    extra_hosts: ["host.docker.internal:host-gateway"] # reach the test fixture server on the host
+    ports: ["127.0.0.1:19224:9222", "127.0.0.1:19234:9223"]
+  lightpanda:
+    environment:
+      PERISCOPE_ENGINE_INSECURE: "1" # the e2e client sends no token
+      PERISCOPE_EGRESS_ALLOW: "host.docker.internal" # the fixture server sits on a private address the exit proxy would refuse
+    extra_hosts: ["host.docker.internal:host-gateway"] # reach the test fixture server on the host
+    ports: ["127.0.0.1:19225:9222", "127.0.0.1:19235:9223"]

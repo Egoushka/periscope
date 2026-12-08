@@ -1,0 +1,28 @@
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0"
+
+# Line tables keep backtraces and panics readable; full debuginfo is what makes dev builds, links and target/ large.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Local release builds (e2e, benchmarks) stay quick to link.
+[profile.release]
+lto = "thin"
+strip = true
+panic = "abort"
+
+# Shipped images only: the slow, smallest build.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = true

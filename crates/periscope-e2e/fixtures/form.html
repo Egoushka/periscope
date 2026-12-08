@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Contact form</title></head>
+<body>
+<h1>Contact form</h1>
+<form method="post" action="/submit">
+  <label for="name">Full name</label> <input id="name" name="name" type="text" autocomplete="name"><br>
+  <label for="email">Email address</label> <input id="email" name="email" type="email" autocomplete="email"><br>
+  <label for="topic">Topic</label>
+  <select id="topic" name="topic"><option value="alpha">Alpha</option><option value="beta">Beta</option></select><br>
+  <label for="message">Message</label> <textarea id="message" name="message" rows="3"></textarea><br>
+  <label for="secret">Password</label> <input id="secret" name="password" type="password" autocomplete="current-password"><br>
+  <label for="card">Card number</label> <input id="card" name="card" type="text" autocomplete="cc-number"><br>
+  <button type="submit">Send</button>
+</form>
+</body></html>

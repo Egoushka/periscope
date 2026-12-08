@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>App</title></head>
+<body><h1>__STATE__</h1>
+<p id="ls">ls: pending</p>
+<script>
+  var before = localStorage.getItem('ps') || 'none';
+  localStorage.setItem('ps', 'kept');
+  document.getElementById('ls').textContent = 'ls: ' + before;
+</script></body></html>

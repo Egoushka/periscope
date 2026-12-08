@@ -1,0 +1,129 @@
+# periscope: the control plane plus one service per engine. The reference for the homelab stack.
+# No docker socket, no published ports (put a reverse proxy in front of `periscope:8080`).
+# UDP from a page is closed inside the engines (WebRTC and HTTP/3 switched off by periscope-engined); compose cannot
+# filter UDP by destination, so blocking private ranges for the engine networks needs host firewall rules.
+# The engine services are one image (periscope-session) started with a different ENGINE.
+#
+#   docker compose -f deploy/compose.yaml up -d
+#
+# Secrets (PERISCOPE_PROFILE_KEY, PERISCOPE_OWNER_TOKEN, PERISCOPE_AGENT_TOKEN) are passed through from the
+# environment of `docker compose`; an unset token means that tier is refused.
+# PERISCOPE_ENGINE_TOKEN is the shared secret for every engine's debugging port: set it, or the engines refuse to start.
+#
+# Engine boundary: each engine sits alone on its own network, so a compromised engine cannot reach another engine's
+# debugging port; only `periscope` joins all of them. Every container has a read-only root; writable scratch is tmpfs.
+# pids_limit and mem_limit are left out on purpose: compose rejects an empty value for them and no number is baked in.
+
+x-engine: &engine
+  image: ${PERISCOPE_SESSION_IMAGE:-ghcr.io/egoushka/periscope-session:latest}
+  build:
+    context: ..
+    dockerfile: session/Dockerfile
+  restart: unless-stopped
+  init: true
+  shm_size: ${PERISCOPE_SHM_SIZE:-512m} # /dev/shm size for browser IPC, not a memory cap
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  read_only: true
+  tmpfs:
+    - /tmp:mode=1777
+    # Browser profile and HOME (session/Dockerfile: HOME=/home/engine, uid 10001).
+    - /home/engine:mode=0700,uid=10001,gid=10001
+  expose: ["9222", "9223"]
+  healthcheck:
+    # No curl in the image: bash opens the socket itself.
+    test:
+      - CMD
+      - bash
+      - -c
+      - 'exec 3<>/dev/tcp/127.0.0.1/9223 && printf "GET /healthz HTTP/1.0\r\n\r\n" >&3 && head -n1 <&3 | grep -q " 200"'
+    interval: 5s
+    timeout: 5s
+    retries: 24
+    start_period: 10s
+
+services:
+  periscope:
+    image: ${PERISCOPE_IMAGE:-ghcr.io/egoushka/periscope:latest}
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+    networks: [front, eng-chromium, eng-firefox, eng-moli, eng-lightpanda]
+    healthcheck:
+      # Distroless image: the binary probes its own /healthz.
+      test: ["CMD", "/usr/local/bin/periscope", "--healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    expose: ["8080"]
+    environment:
+      PERISCOPE_ENGINE_CHROMIUM: http://chromium:9222
+      PERISCOPE_ENGINE_FIREFOX: http://firefox:9222
+      PERISCOPE_ENGINE_MOLI: http://moli:9222
+      PERISCOPE_ENGINE_LIGHTPANDA: http://lightpanda:9222
+      PERISCOPE_DATA_DIR: /data
+      PERISCOPE_LISTEN: 0.0.0.0:8080
+      # Passed through from the host environment; unset stays unset.
+      PERISCOPE_ENGINE_TOKEN:
+      PERISCOPE_PROFILE_KEY:
+      PERISCOPE_OWNER_TOKEN:
+      PERISCOPE_AGENT_TOKEN:
+      PERISCOPE_PROXY_USER_HEADER:
+      PERISCOPE_PROXY_USERS:
+      PERISCOPE_PROXY_SECRET:
+      PERISCOPE_ADMINS:
+      PERISCOPE_LOGIN_SECS:
+      PERISCOPE_NOTIFY_URL:
+      PERISCOPE_PUBLIC_URL:
+    volumes:
+      - periscope-data:/data
+    depends_on:
+      chromium: {condition: service_healthy}
+      firefox: {condition: service_healthy}
+      moli: {condition: service_healthy}
+      lightpanda: {condition: service_healthy}
+
+  chromium:
+    <<: *engine
+    networks: [eng-chromium]
+    environment:
+      ENGINE: chromium
+      PERISCOPE_ENGINE_TOKEN:
+
+  firefox:
+    <<: *engine
+    networks: [eng-firefox]
+    environment:
+      ENGINE: firefox
+      PERISCOPE_ENGINE_TOKEN:
+
+  moli:
+    <<: *engine
+    networks: [eng-moli]
+    environment:
+      ENGINE: moli
+      PERISCOPE_ENGINE_TOKEN:
+
+  lightpanda:
+    <<: *engine
+    networks: [eng-lightpanda]
+    environment:
+      ENGINE: lightpanda
+      PERISCOPE_ENGINE_TOKEN:
+
+networks:
+  front: {}
+  eng-chromium: {}
+  eng-firefox: {}
+  eng-moli: {}
+  eng-lightpanda: {}
+
+volumes:
+  periscope-data:

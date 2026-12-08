@@ -1,0 +1,42 @@
+[package]
+name = "periscope"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Periscope control plane: sessions, MCP, safety, capacity, profiles"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "periscope"
+path = "src/main.rs"
+
+[dependencies]
+periscope-driver = { path = "../periscope-driver" }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "tracing", "ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs", "signal", "io-util"] }
+tower-http = { version = "0.6", features = ["fs"] }
+rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "server", "transport-streamable-http-server"] }
+schemars = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
+age = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-trait = "0.1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+base64 = "0.22"
+sha2 = "0.10"
+rand = "0.8"
+url = "2"
+regex = "1"
+png = "0.17"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+tokio-tungstenite = "0.28"

@@ -1,0 +1,13 @@
+.git
+.github
+.claude
+.gitignore
+**/target
+**/node_modules
+scratch
+docs
+deploy
+ui/dist
+ui/.angular
+*.md
+!LICENSE

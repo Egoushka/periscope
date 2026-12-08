@@ -1,0 +1,29 @@
+//! Thin browser driver: CDP (Chromium, moli, Lightpanda) and WebDriver BiDi (Firefox) behind one API.
+//! No browser automation framework, no Node, no browser download. See `docs/driver-api.md` in the repository.
+
+mod bidi;
+mod browser;
+mod conn;
+mod engine;
+mod error;
+mod http;
+mod input;
+mod page;
+mod snapshot;
+mod types;
+
+#[cfg(test)]
+mod testutil;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_bidi;
+#[cfg(test)]
+mod tests_cdp_gaps;
+
+pub use browser::{connect, connect_with, Browser, Context, ONE_SESSION};
+pub use engine::{Engine, Protocol};
+pub use error::{Error, Result};
+pub use page::{Page, Screencast};
+pub use snapshot::{snapshot_diff, Node, Snapshot};
+pub use types::{ConnectOptions, Cookie, Frame, JsError, LayoutMode, MouseButton, OriginStorage, StorageState};
