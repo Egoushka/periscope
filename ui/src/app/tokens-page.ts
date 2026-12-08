@@ -1,0 +1,164 @@
+import { DatePipe } from '@angular/common';
+import { HttpErrorResponse } from '@angular/common/http';
+import { Component, ElementRef, Injector, OnDestroy, afterNextRender, inject, signal, viewChild } from '@angular/core';
+import { FormsModule } from '@angular/forms';
+import { BehaviorSubject, EMPTY, catchError, switchMap } from 'rxjs';
+import { toSignal } from '@angular/core/rxjs-interop';
+import { ApiService, NewToken } from './api';
+
+@Component({
+  selector: 'app-tokens-page',
+  imports: [FormsModule, DatePipe],
+  template: `
+    <h1>Agent tokens</h1>
+    <p>These tokens let an agent read your sessions, not act in them.</p>
+
+    @if (created(); as t) {
+      <section class="block secret" aria-labelledby="secret-h">
+        <h2 id="secret-h">New token: {{ t.name }}</h2>
+        <p><strong>Copy it now. It will not be shown again.</strong></p>
+        <div class="row">
+          <input class="mono" type="text" readonly aria-label="Token secret" [value]="t.token" (focus)="$any($event.target).select()" />
+          <button type="button" (click)="copy(t.token)">Copy token</button>
+        </div>
+        <p role="status" class="muted">{{ copyNote() }}</p>
+        <button type="button" (click)="dismiss()">I have copied it</button>
+      </section>
+    }
+
+    <section class="block" aria-labelledby="new-h">
+      <h2 id="new-h">Create a token</h2>
+      <form class="form" (ngSubmit)="create()">
+        <label for="tname">Name</label>
+        <input id="tname" #nameInput name="name" [(ngModel)]="name" required maxlength="64" autocomplete="off"
+          aria-describedby="tname-help tname-error" [attr.aria-invalid]="error() ? 'true' : null" />
+        <p id="tname-help" class="muted">Letters, digits, dot, dash and underscore, up to 64.</p>
+        <p id="tname-error" class="error" role="alert">{{ error() }}</p>
+        <button type="submit" [disabled]="busy() || !name.trim()">Create token</button>
+      </form>
+    </section>
+
+    <section class="block" aria-labelledby="list-h">
+      <h2 id="list-h">Your tokens</h2>
+      <p role="status" class="muted">{{ note() }}</p>
+      @if (tokens(); as list) {
+        @for (t of list; track t.name) {
+          <div class="row wrap">
+            <strong>{{ t.name }}</strong>
+            <span class="muted">Created {{ t.created | date: 'medium' }}</span>
+            <span class="muted">{{ t.lastUsed ? 'Last used ' + (t.lastUsed | date: 'medium') : 'Never used' }}</span>
+            @if (confirming() === t.name) {
+              <span id="confirm-text">Revoke "{{ t.name }}"? Any agent using it loses access.</span>
+              <button type="button" #confirmBtn class="danger" (click)="revoke(t.name)" aria-describedby="confirm-text">Yes, revoke "{{ t.name }}"</button>
+              <button type="button" (click)="confirming.set('')">Cancel</button>
+            } @else {
+              <button type="button" class="danger" (click)="ask(t.name)">Revoke {{ t.name }}</button>
+            }
+          </div>
+        } @empty {
+          <p class="muted">No tokens yet.</p>
+        }
+      } @else if (loadFailed()) {
+        <p class="error">Could not load your tokens.</p>
+      } @else {
+        <p class="muted">Loading...</p>
+      }
+    </section>
+  `,
+})
+export class TokensPage implements OnDestroy {
+  private readonly api = inject(ApiService);
+  private readonly injector = inject(Injector);
+  private readonly reload = new BehaviorSubject<void>(undefined);
+  protected readonly loadFailed = signal(false);
+  protected readonly tokens = toSignal(
+    this.reload.pipe(
+      switchMap(() => {
+        this.loadFailed.set(false);
+        return this.api.tokens().pipe(
+          catchError(() => {
+            this.loadFailed.set(true);
+            return EMPTY;
+          }),
+        );
+      }),
+    ),
+  );
+  private readonly nameInput = viewChild<ElementRef<HTMLInputElement>>('nameInput');
+  private readonly confirmBtn = viewChild<ElementRef<HTMLButtonElement>>('confirmBtn');
+  protected name = '';
+  protected readonly busy = signal(false);
+  protected readonly error = signal('');
+  protected readonly note = signal('');
+  protected readonly copyNote = signal('');
+  protected readonly confirming = signal('');
+  /** Held only while this screen is open; the server never returns it again. */
+  protected readonly created = signal<NewToken | null>(null);
+
+  ngOnDestroy() {
+    this.created.set(null);
+  }
+
+  create() {
+    const name = this.name.trim();
+    this.busy.set(true);
+    this.error.set('');
+    this.copyNote.set('');
+    this.api.createToken(name).subscribe({
+      next: (t) => {
+        this.created.set(t);
+        this.name = '';
+        this.busy.set(false);
+        this.reload.next();
+      },
+      error: (e: unknown) => {
+        this.busy.set(false);
+        this.error.set(this.createError(e));
+      },
+    });
+  }
+
+  private createError(e: unknown) {
+    const status = e instanceof HttpErrorResponse ? e.status : 0;
+    if (status === 409) return 'You already have a token with that name. Pick another name.';
+    if (status === 400) return 'That name is not allowed. Use letters, digits, dot, dash and underscore, up to 64.';
+    if (status === 403) return 'Tokens are managed from a browser sign-in. Sign in again here.';
+    return 'Could not create the token. Try again.';
+  }
+
+  async copy(secret: string) {
+    try {
+      await navigator.clipboard.writeText(secret);
+      this.copyNote.set('Copied to the clipboard.');
+    } catch {
+      this.copyNote.set('Copy was blocked. Select the token text and copy it by hand.');
+    }
+  }
+
+  dismiss() {
+    this.created.set(null);
+    this.copyNote.set('');
+    afterNextRender(() => this.nameInput()?.nativeElement.focus(), { injector: this.injector });
+  }
+
+  ask(name: string) {
+    this.confirming.set(name);
+    afterNextRender(() => this.confirmBtn()?.nativeElement.focus(), { injector: this.injector });
+  }
+
+  revoke(name: string) {
+    this.api.revokeToken(name).subscribe({
+      next: () => {
+        this.confirming.set('');
+        this.note.set(`Token "${name}" revoked.`);
+        this.reload.next();
+        afterNextRender(() => this.nameInput()?.nativeElement.focus(), { injector: this.injector });
+      },
+      error: () => {
+        this.confirming.set('');
+        this.note.set(`Could not revoke "${name}". It may already be gone.`);
+        this.reload.next();
+      },
+    });
+  }
+}

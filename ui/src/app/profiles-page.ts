@@ -17,7 +17,7 @@ import { ApiService } from './api';
         @for (e of engines() ?? []; track e) { <option [value]="e">{{ e }}</option> }
       </select>
       <button (click)="signIn()" [disabled]="busy() || !engine">Sign in once</button>
-      @if (error()) { <p class="error">{{ error() }}</p> }
+      <p class="error" role="alert">{{ error() }}</p>
     </section>
     <section class="block">
       <h2>Saved</h2>
@@ -25,7 +25,7 @@ import { ApiService } from './api';
         <div class="row">
           <span>{{ p.name }}</span>
           <span class="muted">{{ p.createdAt }}</span>
-          <button (click)="remove(p.name)">Delete</button>
+          <button type="button" class="danger" (click)="remove(p.name)" [attr.aria-label]="'Delete profile ' + p.name">Delete</button>
         </div>
       } @empty {
         <p class="muted">No profiles saved.</p>

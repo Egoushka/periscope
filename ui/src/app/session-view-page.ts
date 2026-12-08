@@ -2,7 +2,7 @@ import { Component, computed, inject, signal } from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
-import { timer } from 'rxjs';
+import { catchError, of, timer } from 'rxjs';
 import { ApiService, LiveEvent, POLL_MS, Session, poll } from './api';
 import { Screencast } from './screencast';
 
@@ -12,6 +12,7 @@ import { Screencast } from './screencast';
   template: `
     <a routerLink="/">&larr; Sessions</a>
     @if (view(); as s) {
+      <h1>{{ s.purpose }}</h1>
       <div class="view">
         <div class="stage block">
           @switch (s.viewer) {
@@ -24,16 +25,25 @@ import { Screencast } from './screencast';
             }
           }
           @if (s.state === 'agent') {
-            <div class="overlay">The agent is driving. Take over to use the browser.</div>
+            <div class="overlay" role="status">The agent is driving. Take over to use the browser.</div>
           }
         </div>
         <aside class="side">
+          <section class="block text-twin">
+            <h2 id="twin-h">Page text</h2>
+            @if (page(); as pg) {
+              <p class="muted">{{ pg.title || 'Untitled page' }}{{ pg.url ? ' - ' + pg.url : '' }}</p>
+              <div class="twin" role="region" aria-labelledby="twin-h" tabindex="0">{{ pg.text }}</div>
+            } @else {
+              <p class="muted">The page text is not available right now.</p>
+            }
+          </section>
           <section class="block">
             <h2>{{ s.engine }} <small class="muted">{{ s.tier }}</small>@if (s.escalatedFrom) { <small class="muted"> (escalated from {{ s.escalatedFrom }})</small> } <span class="state" [attr.data-state]="s.state">{{ s.state }}</span></h2>
             <p><strong>Purpose:</strong> {{ s.purpose }}</p>
             @if (s.url) { <p class="muted">{{ s.url }}</p> }
             <p class="muted">Context cost: {{ s.contextCostMb }} MB</p>
-            @if (s.handoffReason) { <p class="needs-you"><strong>Needs you:</strong> {{ s.handoffReason }}</p> }
+            @if (s.handoffReason) { <p class="needs-you" role="status"><strong>Needs you:</strong> {{ s.handoffReason }}</p> }
             <div class="row">
               <button (click)="takeover(s.id)" [disabled]="s.state !== 'agent'">Take over</button>
               <button (click)="handback(s.id)" [disabled]="s.state === 'agent' || s.state === 'starting'">Hand back</button>
@@ -57,13 +67,13 @@ import { Screencast } from './screencast';
               <p class="muted">Nothing yet.</p>
             }
           </section>
-          <button class="danger" (click)="close(s.id)">Close session</button>
+          <button type="button" class="danger" (click)="close(s.id)">Close session</button>
         </aside>
       </div>
     } @else {
       <p class="muted">Loading...</p>
     }
-    @if (error()) { <p class="error">{{ error() }}</p> }
+    <p class="error" role="alert">{{ error() }}</p>
   `,
 })
 export class SessionViewPage {
@@ -78,6 +88,8 @@ export class SessionViewPage {
     return s ? { ...s, ...this.live() } : undefined;
   });
   protected readonly actions = toSignal(poll(() => this.api.actions(this.id)));
+  /** The text twin of the picture; a failed poll leaves the last text out rather than breaking the view. */
+  protected readonly page = toSignal(poll(() => this.api.snapshot(this.id).pipe(catchError(() => of(null))), POLL_MS * 2));
   protected readonly tick = toSignal(timer(0, POLL_MS * 2));
   protected readonly error = signal('');
   protected profileName = '';

@@ -57,6 +57,38 @@ export interface NewSession {
   driver: 'agent' | 'human';
 }
 
+export type Role = 'admin' | 'member';
+
+export interface Me {
+  tier: 'owner' | 'agent';
+  person: string;
+  role: Role;
+}
+
+export interface TokenInfo {
+  name: string;
+  created: string;
+  lastUsed: string | null;
+}
+
+/** The secret is in `token` and is sent only in this one response. */
+export interface NewToken {
+  name: string;
+  token: string;
+}
+
+export interface PersonCounts {
+  person: string;
+  sessions: number;
+  tokens: number;
+}
+
+export interface PageSnapshot {
+  url: string | null;
+  title: string | null;
+  text: string;
+}
+
 export type InputMessage =
   | { type: 'click' | 'move' | 'down' | 'up'; x: number; y: number }
   | { type: 'key'; key: string }
@@ -114,6 +146,30 @@ export class ApiService {
   }
   deleteProfile(name: string) {
     return this.http.delete<void>(`/api/profiles/${encodeURIComponent(name)}`);
+  }
+  me() {
+    return this.http.get<Me>('/api/me');
+  }
+  login(token: string) {
+    return this.http.post<void>('/api/login', { token });
+  }
+  logout() {
+    return this.http.post<void>('/api/logout', {});
+  }
+  tokens() {
+    return this.http.get<TokenInfo[]>('/api/tokens');
+  }
+  createToken(name: string) {
+    return this.http.post<NewToken>('/api/tokens', { name });
+  }
+  revokeToken(name: string) {
+    return this.http.delete<void>(`/api/tokens/${encodeURIComponent(name)}`);
+  }
+  people() {
+    return this.http.get<PersonCounts[]>('/api/admin/people');
+  }
+  snapshot(id: string) {
+    return this.http.get<PageSnapshot>(`/api/sessions/${encodeURIComponent(id)}/snapshot`);
   }
   liveUrl(id: string) {
     return wsUrl(`/api/sessions/${encodeURIComponent(id)}/live`);

@@ -39,7 +39,7 @@ import { ApiService, AUTO_ENGINE, AUTO_LABEL } from './api';
       <label>Purpose
         <input name="purpose" [(ngModel)]="purpose" required />
       </label>
-      @if (error()) { <p class="error">{{ error() }}</p> }
+      <p class="error" role="alert">{{ error() }}</p>
       <button type="submit" [disabled]="busy() || !engine">Start</button>
     </form>
   `,
