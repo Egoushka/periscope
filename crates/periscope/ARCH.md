@@ -16,3 +16,8 @@ All modules have unit tests (`cargo test -p periscope`, 55 pass).
 
 Not yet built: MCP server, HTTP/WS routes, session manager, main.rs wiring.
 Dev build on devbox needs a cc wrapper stripping --target= (zig cc) and an `ar` shim.
+
+## Control plane
+- `manager.rs`: sessions, capacity, escalation, handoff; talks to engines only through `Connector`/`ContextHost`/`PageDriver` (`adapter.rs` binds them to `periscope-driver`; fetch tier uses `snapshot_text`, text only).
+- `routes.rs`: REST + `/live` WebSocket. Every `/api/*` call needs a Bearer token (owner or agent) even though the contract says lab auth only; takeover, handback, profiles and close-with-save are owner-only. WS input is honoured only while the person drives.
+- `tests/api.rs`: the above through a fake driver.

@@ -8,6 +8,7 @@ pub mod fetch;
 pub mod handoff;
 pub mod manager;
 pub mod profiles;
+pub mod routes;
 pub mod registry;
 pub mod safety;
 pub mod util;

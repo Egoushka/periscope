@@ -1,0 +1,300 @@
+//! REST and live socket through the fake driver seam.
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use futures_util::{SinkExt, StreamExt};
+use periscope::adapter::Connector;
+use periscope::auth::Auth;
+use periscope::driver_seam::{ContextHost, DriverResult, InputEvent, PageDriver};
+use periscope::manager::Manager;
+use periscope::profiles::{generate_key, ProfileStore};
+use periscope::registry::{CostBook, Engine, Registry};
+use periscope::routes::{router, AppState};
+use periscope_driver::{Node, Snapshot, StorageState};
+use tower::ServiceExt;
+
+const OWNER: &str = "owner-token";
+const AGENT: &str = "agent-token";
+const GIB: u64 = 1024 * 1024 * 1024;
+
+#[derive(Default)]
+struct Shared {
+    log: Mutex<Vec<String>>,
+    snapshot: Mutex<Snapshot>,
+}
+
+struct FakePage(Arc<Shared>);
+
+#[async_trait]
+impl PageDriver for FakePage {
+    async fn goto(&self, url: &str) -> DriverResult<()> {
+        self.0.log.lock().unwrap().push(format!("goto {url}"));
+        self.0.snapshot.lock().unwrap().url = url.into();
+        Ok(())
+    }
+    async fn back(&self) -> DriverResult<()> {
+        Ok(())
+    }
+    async fn url(&self) -> DriverResult<String> {
+        Ok(self.0.snapshot.lock().unwrap().url.clone())
+    }
+    async fn snapshot(&self) -> DriverResult<Snapshot> {
+        Ok(self.0.snapshot.lock().unwrap().clone())
+    }
+    async fn click(&self, _: &str) -> DriverResult<()> {
+        Ok(())
+    }
+    async fn type_text(&self, _: &str, _: &str) -> DriverResult<()> {
+        Ok(())
+    }
+    async fn select(&self, _: &str, _: &str) -> DriverResult<()> {
+        Ok(())
+    }
+    async fn screenshot_png(&self) -> DriverResult<Vec<u8>> {
+        Ok(vec![0x89, b'P', b'N', b'G'])
+    }
+    async fn js_exception_count(&self) -> DriverResult<u32> {
+        Ok(0)
+    }
+    async fn close(&self) -> DriverResult<()> {
+        Ok(())
+    }
+    async fn export_state(&self) -> DriverResult<StorageState> {
+        Ok(StorageState { cookies: vec![], origins: vec![] })
+    }
+    async fn input(&self, e: &InputEvent) -> DriverResult<()> {
+        self.0.log.lock().unwrap().push(format!("input {}", e.kind));
+        Ok(())
+    }
+    async fn next_frame(&self) -> DriverResult<Option<Vec<u8>>> {
+        std::future::pending().await
+    }
+}
+
+struct FakeHost {
+    shared: Arc<Shared>,
+    stats: (Option<u64>, Option<u64>),
+}
+
+#[async_trait]
+impl ContextHost for FakeHost {
+    async fn new_page(&self, _: Option<&StorageState>) -> DriverResult<Box<dyn PageDriver>> {
+        Ok(Box::new(FakePage(self.shared.clone())))
+    }
+    async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)> {
+        Ok(self.stats)
+    }
+}
+
+struct FakeConnector(HashMap<Engine, Arc<FakeHost>>);
+
+#[async_trait]
+impl Connector for FakeConnector {
+    async fn host(&self, e: Engine) -> DriverResult<Arc<dyn ContextHost>> {
+        match self.0.get(&e) {
+            Some(h) => Ok(h.clone() as Arc<dyn ContextHost>),
+            None => Err(periscope_driver::Error::Unsupported(format!("{} not wired", e.name()))),
+        }
+    }
+}
+
+struct Rig {
+    state: AppState,
+    shared: HashMap<Engine, Arc<Shared>>,
+    _dir: tempfile::TempDir,
+}
+
+fn rig(engines: &[(Engine, (Option<u64>, Option<u64>))], costs: &[(Engine, u64)]) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vars = HashMap::new();
+    let mut hosts = HashMap::new();
+    let mut shared = HashMap::new();
+    for (e, stats) in engines {
+        vars.insert(format!("PERISCOPE_ENGINE_{}", e.name().to_ascii_uppercase()), "http://127.0.0.1:1".to_string());
+        let sh = Arc::new(Shared::default());
+        shared.insert(*e, sh.clone());
+        hosts.insert(*e, Arc::new(FakeHost { shared: sh, stats: *stats }));
+    }
+    let mut book = CostBook::in_memory();
+    for (e, b) in costs {
+        book.record(*e, *b);
+    }
+    let manager = Manager::new(Arc::new(Registry::from_vars(&vars)), Arc::new(FakeConnector(hosts)), ProfileStore::new(dir.path(), Some(&generate_key())), book, dir.path().to_path_buf());
+    let state = AppState { manager: Arc::new(manager), auth: Arc::new(Auth::new(Some(OWNER.into()), Some(AGENT.into()))), wwwroot: dir.path().join("www") };
+    Rig { state, shared, _dir: dir }
+}
+
+fn chromium() -> Rig {
+    rig(&[(Engine::Chromium, (Some(200 << 20), Some(4 * GIB)))], &[])
+}
+
+async fn call(st: &AppState, method: &str, uri: &str, token: Option<&str>, body: Option<serde_json::Value>) -> (StatusCode, Vec<u8>) {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        b = b.header("authorization", format!("Bearer {t}"));
+    }
+    let req = match body {
+        Some(v) => b.header("content-type", "application/json").body(Body::from(v.to_string())).unwrap(),
+        None => b.body(Body::empty()).unwrap(),
+    };
+    let resp = router(st.clone()).oneshot(req).await.unwrap();
+    let status = resp.status();
+    (status, axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec())
+}
+
+async fn json(st: &AppState, method: &str, uri: &str, token: Option<&str>, body: Option<serde_json::Value>) -> (StatusCode, serde_json::Value) {
+    let (s, b) = call(st, method, uri, token, body).await;
+    (s, serde_json::from_slice(&b).unwrap_or(serde_json::Value::Null))
+}
+
+fn open_body(policy: &str) -> serde_json::Value {
+    serde_json::json!({"engine": "chromium", "policy": policy, "purpose": "test"})
+}
+
+#[tokio::test]
+async fn healthz_open_and_api_needs_token() {
+    let r = chromium();
+    assert_eq!(call(&r.state, "GET", "/healthz", None, None).await.0, StatusCode::OK);
+    assert_eq!(call(&r.state, "GET", "/api/sessions", None, None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(&r.state, "GET", "/api/sessions", Some("nope"), None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(&r.state, "GET", "/api/sessions", Some(AGENT), None).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn agent_token_tiers() {
+    let r = chromium();
+    assert_eq!(json(&r.state, "POST", "/api/sessions", Some(AGENT), Some(open_body("act"))).await.0, StatusCode::FORBIDDEN);
+    let mut with_profile = open_body("read");
+    with_profile["profile"] = "p".into();
+    assert_eq!(json(&r.state, "POST", "/api/sessions", Some(AGENT), Some(with_profile)).await.0, StatusCode::FORBIDDEN);
+    let (s, v) = json(&r.state, "POST", "/api/sessions", Some(AGENT), Some(open_body("read"))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let id = v["id"].as_str().unwrap().to_string();
+    assert_eq!(json(&r.state, "POST", "/api/sessions", Some(OWNER), Some(open_body("act"))).await.0, StatusCode::CREATED);
+    assert_eq!(call(&r.state, "POST", &format!("/api/sessions/{id}/takeover"), Some(AGENT), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&r.state, "GET", "/api/profiles", Some(AGENT), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&r.state, "GET", "/api/profiles", Some(OWNER), None).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn crud_actions_screenshot_and_profiles() {
+    let r = chromium();
+    let (s, v) = json(&r.state, "POST", "/api/sessions", Some(OWNER), Some(open_body("act"))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let id = v["id"].as_str().unwrap().to_string();
+    assert_eq!(v["engine"], "chromium");
+    assert_eq!(v["policy"], "act");
+
+    assert_eq!(json(&r.state, "GET", "/api/sessions", Some(OWNER), None).await.1.as_array().unwrap().len(), 1);
+    assert_eq!(json(&r.state, "GET", &format!("/api/sessions/{id}"), Some(OWNER), None).await.1["id"], id.as_str());
+    assert_eq!(call(&r.state, "GET", "/api/sessions/nope", Some(OWNER), None).await.0, StatusCode::NOT_FOUND);
+
+    let (s, v) = json(&r.state, "GET", &format!("/api/sessions/{id}/actions"), Some(OWNER), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!v.as_array().unwrap().is_empty());
+
+    let (s, png) = call(&r.state, "GET", &format!("/api/sessions/{id}/screenshot"), Some(OWNER), None).await;
+    assert_eq!((s, png.as_slice()), (StatusCode::OK, &[0x89, b'P', b'N', b'G'][..]));
+
+    assert_eq!(call(&r.state, "POST", &format!("/api/profiles/bank/save-from/{id}"), Some(OWNER), None).await.0, StatusCode::NO_CONTENT);
+    let (_, list) = json(&r.state, "GET", "/api/profiles", Some(OWNER), None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    let mut seeded = open_body("read");
+    seeded["profile"] = "bank".into();
+    let (s, v) = json(&r.state, "POST", "/api/sessions", Some(OWNER), Some(seeded)).await;
+    assert_eq!((s, v["profile"].as_str()), (StatusCode::CREATED, Some("bank")));
+
+    assert_eq!(call(&r.state, "DELETE", "/api/profiles/bank", Some(OWNER), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(json(&r.state, "GET", "/api/profiles", Some(OWNER), None).await.1.as_array().unwrap().len(), 0);
+    assert_eq!(call(&r.state, "DELETE", &format!("/api/sessions/{id}"), Some(OWNER), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(&r.state, "GET", &format!("/api/sessions/{id}"), Some(OWNER), None).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn escalation_keeps_id() {
+    let r = rig(&[(Engine::Moli, (Some(50 << 20), Some(4 * GIB))), (Engine::Chromium, (Some(200 << 20), Some(4 * GIB)))], &[]);
+    let (s, v) = json(&r.state, "POST", "/api/sessions", Some(OWNER), Some(serde_json::json!({"engine": "auto", "policy": "read"}))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(v["engine"], "moli");
+    let id = v["id"].as_str().unwrap().to_string();
+    r.state.manager.page(&id).await.unwrap().goto("https://example.com/app").await.unwrap();
+    let view = r.state.manager.check_break(&id, "agent").await.unwrap().expect("escalated");
+    assert_eq!(view.id, id);
+    assert_eq!(view.engine, "chromium");
+    assert_eq!(view.escalated_from, Some("moli"));
+    let (_, v) = json(&r.state, "GET", &format!("/api/sessions/{id}"), Some(OWNER), None).await;
+    assert_eq!((v["engine"].as_str(), v["escalatedFrom"].as_str()), (Some("chromium"), Some("moli")));
+    assert!(r.shared[&Engine::Chromium].log.lock().unwrap().contains(&"goto https://example.com/app".to_string()));
+}
+
+#[tokio::test]
+async fn capacity_refusal() {
+    let r = rig(&[(Engine::Chromium, (Some(4 * GIB - 1024), Some(4 * GIB)))], &[(Engine::Chromium, 512 << 20)]);
+    let (s, v) = json(&r.state, "POST", "/api/sessions", Some(OWNER), Some(open_body("read"))).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(v["error"].as_str().unwrap().contains("memory"), "{v}");
+}
+
+#[tokio::test]
+async fn input_only_while_person_drives() {
+    use periscope::manager::ManagerError;
+    let r = chromium();
+    let (_, v) = json(&r.state, "POST", "/api/sessions", Some(OWNER), Some(open_body("read"))).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    let ev = InputEvent { kind: "click".into(), x: Some(1.0), y: Some(2.0), ..Default::default() };
+    assert!(matches!(r.state.manager.input(&id, &ev).await, Err(ManagerError::NotDriving)));
+    r.state.manager.takeover(&id, "owner").await.unwrap();
+    r.state.manager.input(&id, &ev).await.unwrap();
+    r.state.manager.handback(&id, "owner").await.unwrap();
+    assert!(matches!(r.state.manager.input(&id, &ev).await, Err(ManagerError::NotDriving)));
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn next_text(ws: &mut Ws) -> serde_json::Value {
+    use tokio_tungstenite::tungstenite::Message;
+    let f = async {
+        loop {
+            if let Message::Text(t) = ws.next().await.unwrap().unwrap() {
+                return serde_json::from_str::<serde_json::Value>(t.as_ref()).unwrap();
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), f).await.expect("no text frame")
+}
+
+#[tokio::test]
+async fn live_socket_rejects_input_until_takeover() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::Message;
+    let r = chromium();
+    let (_, v) = json(&r.state, "POST", "/api/sessions", Some(OWNER), Some(open_body("read"))).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(r.state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut req = format!("ws://{addr}/api/sessions/{id}/live").into_client_request().unwrap();
+    req.headers_mut().insert("authorization", format!("Bearer {OWNER}").parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+    assert_eq!(next_text(&mut ws).await["type"], "state");
+    ws.send(Message::Text(r#"{"type":"click","x":1,"y":2}"#.into())).await.unwrap();
+    assert_eq!(next_text(&mut ws).await["type"], "rejected");
+    assert!(!r.shared[&Engine::Chromium].log.lock().unwrap().iter().any(|l| l.starts_with("input")));
+
+    assert_eq!(call(&r.state, "POST", &format!("/api/sessions/{id}/takeover"), Some(OWNER), None).await.0, StatusCode::OK);
+    // the takeover event arrives first; then input is honoured
+    ws.send(Message::Text(r#"{"type":"click","x":1,"y":2}"#.into())).await.unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !r.shared[&Engine::Chromium].log.lock().unwrap().iter().any(|l| l == "input click") {
+        assert!(std::time::Instant::now() < deadline, "input never reached the page");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let _ = Node::default();
+}
