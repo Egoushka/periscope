@@ -1,6 +1,7 @@
 //! Saved browser state, encrypted at rest with age. Our own envelope, not a third-party storage-state format.
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use age::secrecy::ExposeSecret;
 use age::x25519::Identity;
@@ -40,8 +41,9 @@ struct Envelope {
 const FORMAT: u32 = 1;
 
 pub struct ProfileStore {
+    base: PathBuf,
     dir: PathBuf,
-    identity: Option<Identity>,
+    identity: Option<Arc<Identity>>,
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -52,11 +54,19 @@ impl ProfileStore {
     /// `key` is the `AGE-SECRET-KEY-1...` identity; `None` or an unparsable key leaves the store unusable (fail closed).
     pub fn new(data_dir: impl Into<PathBuf>, key: Option<&str>) -> Self {
         let identity = key.and_then(|k| k.trim().parse::<Identity>().ok());
-        ProfileStore { dir: data_dir.into().join("profiles"), identity }
+        let base = data_dir.into();
+        ProfileStore { dir: base.join("profiles"), base, identity: identity.map(Arc::new) }
     }
 
     pub fn with_identity(data_dir: impl Into<PathBuf>, identity: Identity) -> Self {
-        ProfileStore { dir: data_dir.into().join("profiles"), identity: Some(identity) }
+        let base = data_dir.into();
+        ProfileStore { dir: base.join("profiles"), base, identity: Some(Arc::new(identity)) }
+    }
+
+    /// The store of one person: their own directory under the person's data root, the same key. Every
+    /// caller-facing profile call goes through this, so a name can only ever resolve inside the caller's directory.
+    pub fn scoped(&self, person: &str) -> ProfileStore {
+        ProfileStore { base: self.base.clone(), dir: crate::people::data_root(&self.base, person).join("profiles"), identity: self.identity.clone() }
     }
 
     pub fn is_configured(&self) -> bool {
@@ -72,7 +82,7 @@ impl ProfileStore {
 
     pub fn save(&self, name: &str, state: &StorageState) -> Result<(), ProfileError> {
         let path = self.path(name)?;
-        let id = self.identity.as_ref().ok_or(ProfileError::NoKey)?;
+        let id: &Identity = self.identity.as_deref().ok_or(ProfileError::NoKey)?;
         let plain = serde_json::to_vec(&Envelope { format: FORMAT, name: name.into(), state: state.clone() }).map_err(|e| ProfileError::Io(e.to_string()))?;
         let recipient = id.to_public();
         let enc = age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient)).map_err(|e| ProfileError::Io(e.to_string()))?;
@@ -88,7 +98,7 @@ impl ProfileStore {
 
     pub fn load(&self, name: &str) -> Result<StorageState, ProfileError> {
         let path = self.path(name)?;
-        let id = self.identity.as_ref().ok_or(ProfileError::NoKey)?;
+        let id: &Identity = self.identity.as_deref().ok_or(ProfileError::NoKey)?;
         let bytes = std::fs::read(&path).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { ProfileError::NotFound } else { io(e) })?;
         let dec = age::Decryptor::new(&bytes[..]).map_err(|_| ProfileError::Tampered)?;
         let mut r = dec.decrypt(std::iter::once(id as &dyn age::Identity)).map_err(|_| ProfileError::Tampered)?;

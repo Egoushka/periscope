@@ -25,7 +25,7 @@ use crate::auth::{agent_name, Auth, Role, Tier};
 use crate::driver_seam::{guarded_click, guarded_fill, guarded_select, guarded_type, GuardError};
 use crate::fetch::wrap_untrusted;
 use crate::handoff::{DoneWhen, is_sensitive_reason, origin_path, State as HState, WITHHELD_NOTICE};
-use crate::manager::{Manager, ManagerError, OpenRequest};
+use crate::manager::{Manager, ManagerError, OpenRequest, Who};
 use crate::netpolicy::NetPolicy;
 use crate::registry::Driver;
 use crate::safety::Policy;
@@ -37,6 +37,12 @@ pub struct Caller {
     pub person: String,
     pub role: Role,
     pub actor: String,
+}
+
+impl Caller {
+    fn who(&self) -> Who {
+        Who::new(self.person.clone(), self.tier)
+    }
 }
 
 type Out = Result<Vec<ContentBlock>, String>;
@@ -192,7 +198,7 @@ impl Mcp {
     /// Page text for the agent: URL line outside, content inside the untrusted wrapper.
     /// Diff when the page stayed on the same URL and the diff is shorter than the whole page.
     /// With `scope` (ref, depth) only that subtree is shown and diffed.
-    async fn view(&self, who: Tier, id: &str, full: bool, scope: Option<(&str, Option<u32>)>) -> Out {
+    async fn view(&self, who: &Who, id: &str, full: bool, scope: Option<(&str, Option<u32>)>) -> Out {
         let mut out = self.view_inner(who, id, full, scope).await?;
         if let Ok(Some(note)) = self.m.blocked_note(id).await {
             out.insert(0, ContentBlock::text(note));
@@ -200,10 +206,10 @@ impl Mcp {
         Ok(out)
     }
 
-    async fn view_inner(&self, who: Tier, id: &str, full: bool, scope: Option<(&str, Option<u32>)>) -> Out {
+    async fn view_inner(&self, who: &Who, id: &str, full: bool, scope: Option<(&str, Option<u32>)>) -> Out {
         let page = self.m.page(who, id).await.map_err(mgr)?;
         let url = page.url().await.map_err(|e| e.to_string())?;
-        if self.m.is_blocked(id, &url).await.map_err(mgr)? {
+        if self.m.is_blocked(who, id, &url).await.map_err(mgr)? {
             return Ok(self.metered(id, &url, text(WITHHELD_NOTICE)));
         }
         let next = page.snapshot().await.ok();
@@ -269,7 +275,7 @@ impl Mcp {
         let net = NetPolicy::new(p.allow.as_deref().unwrap_or(&[]), p.deny.as_deref().unwrap_or(&[]))?;
         let v = self
             .m
-            .open(OpenRequest { engine: p.engine.unwrap_or_else(|| "auto".into()), profile: p.profile, purpose: p.purpose, policy, driver: Driver::Agent, actor: c.actor.clone(), net, owner_tier: c.tier })
+            .open(OpenRequest { engine: p.engine.unwrap_or_else(|| "auto".into()), profile: p.profile, purpose: p.purpose, policy, driver: Driver::Agent, actor: c.actor.clone(), net, person: c.person.clone(), owner_tier: c.tier })
             .await
             .map_err(mgr)?;
         let out = text(format!("session: {}\nengine: {}\npolicy: {:?}\nstate: {:?}", v.id, v.engine, v.policy, v.state));
@@ -277,7 +283,7 @@ impl Mcp {
     }
 
     pub async fn navigate(&self, c: &Caller, p: NavigateP) -> Out {
-        let (page, _) = self.m.agent_page(c.tier, &p.session).await.map_err(mgr)?;
+        let (page, _) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
         let r = async {
             self.m.guard_navigate(&p.url).await.map_err(|e| format!("navigation refused: {e}"))?;
             if let Err(e) = page.goto(&p.url).await {
@@ -291,7 +297,7 @@ impl Mcp {
                 }
                 _ => String::new(),
             };
-            let mut out = self.view(c.tier, &p.session, false, None).await?;
+            let mut out = self.view(&c.who(), &p.session, false, None).await?;
             if !note.is_empty() {
                 out.insert(0, ContentBlock::text(note));
             }
@@ -304,51 +310,51 @@ impl Mcp {
 
     pub async fn snapshot(&self, c: &Caller, p: SnapshotP) -> Out {
         let _ = c;
-        self.m.agent_page(c.tier, &p.session).await.map_err(mgr)?;
-        self.view(c.tier, &p.session, p.full.unwrap_or(false), p.reference.as_deref().map(|r| (r, p.depth))).await
+        self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
+        self.view(&c.who(), &p.session, p.full.unwrap_or(false), p.reference.as_deref().map(|r| (r, p.depth))).await
     }
 
     pub async fn click(&self, c: &Caller, p: ClickP) -> Out {
-        let (page, policy) = self.m.agent_page(c.tier, &p.session).await.map_err(mgr)?;
+        let (page, policy) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
         let r = match guarded_click(&*page, policy, &p.reference).await {
-            Ok(()) => self.view(c.tier, &p.session, false, None).await,
+            Ok(()) => self.view(&c.who(), &p.session, false, None).await,
             Err(e) => Err(guard(e)),
         };
         self.after_write(&p.session, c, "click", &p.reference, r).await
     }
 
     pub async fn type_text(&self, c: &Caller, p: TypeP) -> Out {
-        let (page, policy) = self.m.agent_page(c.tier, &p.session).await.map_err(mgr)?;
+        let (page, policy) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
         let r = match guarded_type(&*page, policy, &p.reference, &p.text).await {
-            Ok(()) => self.view(c.tier, &p.session, false, None).await,
+            Ok(()) => self.view(&c.who(), &p.session, false, None).await,
             Err(e) => Err(guard(e)),
         };
         self.after_write(&p.session, c, "type", &summarize_type(&p.reference, &p.text), r).await
     }
 
     pub async fn select(&self, c: &Caller, p: SelectP) -> Out {
-        let (page, policy) = self.m.agent_page(c.tier, &p.session).await.map_err(mgr)?;
+        let (page, policy) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
         let r = match guarded_select(&*page, policy, &p.reference, &p.value).await {
-            Ok(()) => self.view(c.tier, &p.session, false, None).await,
+            Ok(()) => self.view(&c.who(), &p.session, false, None).await,
             Err(e) => Err(guard(e)),
         };
         self.after_write(&p.session, c, "select", &format!("select in {}", p.reference), r).await
     }
 
     pub async fn fill_form(&self, c: &Caller, p: FillP) -> Out {
-        let (page, policy) = self.m.agent_page(c.tier, &p.session).await.map_err(mgr)?;
+        let (page, policy) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
         let fields: Vec<(String, String)> = p.fields.into_iter().map(|f| (f.reference, f.value)).collect();
         let r = match guarded_fill(&*page, policy, &fields).await {
-            Ok(()) => self.view(c.tier, &p.session, false, None).await,
+            Ok(()) => self.view(&c.who(), &p.session, false, None).await,
             Err(e) => Err(guard(e)),
         };
         self.after_write(&p.session, c, "fill_form", &summarize_fill(fields.len()), r).await
     }
 
     pub async fn screenshot(&self, c: &Caller, p: SessionP) -> Out {
-        let (page, _) = self.m.agent_page(c.tier, &p.session).await.map_err(mgr)?;
+        let (page, _) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
         let url = page.url().await.map_err(|e| e.to_string())?;
-        if self.m.is_blocked(&p.session, &url).await.map_err(mgr)? {
+        if self.m.is_blocked(&c.who(), &p.session, &url).await.map_err(mgr)? {
             return Ok(self.metered(&p.session, &url, text(WITHHELD_NOTICE)));
         }
         // A pixel image cannot hide a typed secret, so any filled sensitive field withholds it.
@@ -356,7 +362,7 @@ impl Mcp {
         if snap.nodes.iter().any(|n| n.redacted && n.filled) {
             return Ok(self.metered(&p.session, &url, text("Screenshot withheld: a sensitive field holds a value. Use the snapshot instead.")));
         }
-        let png = downscale_png(self.m.screenshot(c.tier, &p.session).await.map_err(mgr)?);
+        let png = downscale_png(self.m.screenshot(&c.who(), &p.session).await.map_err(mgr)?);
         let _ = self.m.record(&p.session, &c.actor, "screenshot", "screenshot", "ok").await;
         Ok(self.metered(&p.session, &url, vec![ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(png), "image/png")]))
     }
@@ -366,13 +372,13 @@ impl Mcp {
         if p.text.is_none() && p.reference.is_none() {
             return Err("give text or ref to wait for".into());
         }
-        let (page, _) = self.m.agent_page(c.tier, &p.session).await.map_err(mgr)?;
+        let (page, _) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
         let limit = Duration::from_millis(p.timeout_ms.unwrap_or(10_000).min(self.m.limits().wait_max_ms));
         let found = tokio::time::timeout(limit, async {
             loop {
                 // A withheld page must not answer "found" or "timed out": that leaks its text.
                 if let Ok(u) = page.url().await {
-                    if self.m.is_blocked(&p.session, &u).await.unwrap_or(true) {
+                    if self.m.is_blocked(&c.who(), &p.session, &u).await.unwrap_or(true) {
                         break;
                     }
                 }
@@ -391,22 +397,22 @@ impl Mcp {
         if !found {
             return Err("timed out waiting; the page did not show it".into());
         }
-        self.view(c.tier, &p.session, false, None).await
+        self.view(&c.who(), &p.session, false, None).await
     }
 
     /// One tab per session: the engine drivers hold a single page.
     pub async fn tabs(&self, c: &Caller, p: SessionP) -> Out {
         let _ = c;
-        let (page, _) = self.m.agent_page(c.tier, &p.session).await.map_err(mgr)?;
+        let (page, _) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
         let url = page.url().await.map_err(|e| e.to_string())?;
         let title = page.snapshot().await.map(|s| s.title).unwrap_or_default();
         Ok(self.metered(&p.session, &url, text(format!("1 tab (active)\nurl: {url}\n{}", wrap_untrusted(&title)))))
     }
 
     pub async fn back(&self, c: &Caller, p: SessionP) -> Out {
-        let (page, _) = self.m.agent_page(c.tier, &p.session).await.map_err(mgr)?;
+        let (page, _) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
         let r = match page.back().await {
-            Ok(()) => self.view(c.tier, &p.session, false, None).await,
+            Ok(()) => self.view(&c.who(), &p.session, false, None).await,
             Err(e) => Err(e.to_string()),
         };
         self.after_write(&p.session, c, "back", "back", r).await
@@ -418,7 +424,7 @@ impl Mcp {
             Some(d) => DoneWhen::new(d.url_matches.as_deref(), d.text_contains.as_deref())?,
             None => None,
         };
-        self.m.request_handoff(c.tier, &p.session, &p.reason, done, &c.actor).await.map_err(mgr)?;
+        self.m.request_handoff(&c.who(), &p.session, &p.reason, done, &c.actor).await.map_err(mgr)?;
         let mut auto = None;
         self.m.snapshots.lock().await.remove(&p.session);
         tokio::pin!(cancel);
@@ -435,7 +441,7 @@ impl Mcp {
             if auto.is_none() {
                 auto = self.m.check_done(&p.session).await.ok().flatten();
             }
-            let v = self.m.get(c.tier, &p.session).await.map_err(|_| "the session was closed while waiting for the person".to_string())?;
+            let v = self.m.get(&c.who(), &p.session).await.map_err(|_| "the session was closed while waiting for the person".to_string())?;
             if v.state == HState::Agent {
                 break;
             }
@@ -449,13 +455,13 @@ impl Mcp {
                 return Err(format!("hand-off timed out: the person did not respond within {} s; the session is closed", limit.as_secs()));
             }
         }
-        let page = self.m.page(c.tier, &p.session).await.map_err(mgr)?;
+        let page = self.m.page(&c.who(), &p.session).await.map_err(mgr)?;
         let url = page.url().await.map_err(|e| e.to_string())?;
         if is_sensitive_reason(&p.reason) {
             return Ok(self.metered(&p.session, &url, text(format!("{} Page content is withheld because the reason was sensitive.\nurl: {}", back_line(&auto), origin_path(&url)))));
         }
         let mut out = vec![ContentBlock::text(back_line(&auto))];
-        out.extend(self.view(c.tier, &p.session, true, None).await?);
+        out.extend(self.view(&c.who(), &p.session, true, None).await?);
         Ok(out)
     }
 
@@ -463,7 +469,7 @@ impl Mcp {
         if p.save_profile.is_some() && c.tier != Tier::Owner {
             return Err("this token may not use profiles".into());
         }
-        self.m.close(c.tier, &p.session, p.save_profile.as_deref(), &c.actor).await.map_err(mgr)?;
+        self.m.close(&c.who(), &p.session, p.save_profile.as_deref(), &c.actor).await.map_err(mgr)?;
         self.m.snapshots.lock().await.remove(&p.session);
         Ok(text("session closed"))
     }
@@ -718,7 +724,7 @@ mod tests {
             let e = mcp.navigate(&owner(), NavigateP { session: id.clone(), url: url.into() }).await;
             assert!(e.is_err(), "{url}");
         }
-        let page = m.page(Tier::Owner, &id).await.unwrap();
+        let page = m.page(&Who::owner(), &id).await.unwrap();
         assert_eq!(page.url().await.unwrap(), "");
         assert!(page.take_blocked().is_empty(), "the fake driver saw a request");
     }
@@ -809,14 +815,14 @@ mod tests {
             tokio::spawn(async move { mcp.handoff(&owner(), HandoffP { session: id, reason: "solve the captcha".into(), done_when: None }, std::future::pending()).await })
         };
         for _ in 0..100 {
-            if m.get(Tier::Owner, &id).await.unwrap().state == HState::NeedsYou {
+            if m.get(&Who::owner(), &id).await.unwrap().state == HState::NeedsYou {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(m.get(Tier::Owner, &id).await.unwrap().state, HState::NeedsYou);
+        assert_eq!(m.get(&Who::owner(), &id).await.unwrap().state, HState::NeedsYou);
         assert!(!task.is_finished());
-        m.handback(&id, "person").await.unwrap();
+        m.handback(&Who::owner(), &id, "person").await.unwrap();
         let out = first_text(&task.await.unwrap().unwrap());
         assert!(out.contains("handed the session back") && out.contains("<untrusted-page-content>"), "{out}");
     }
@@ -839,7 +845,7 @@ mod tests {
             let err = mcp.navigate(&owner(), nav(&id, url)).await.unwrap_err();
             assert!(format!("{err:?}").contains("blocked"), "{err:?}");
         }
-        let log = m.actions(Tier::Owner, &id).await.unwrap();
+        let log = m.actions(&Who::owner(), &id).await.unwrap();
         assert!(log.iter().filter(|e| e.tool == "blocked_request").count() >= 2, "{log:?}");
     }
 
@@ -848,7 +854,7 @@ mod tests {
         let (m, mcp, _d) = setup();
         let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
         assert!(mcp.navigate(&owner(), nav(&id, "https://anything.test/")).await.is_ok());
-        assert!(!m.actions(Tier::Owner, &id).await.unwrap().iter().any(|e| e.tool == "blocked_request"));
+        assert!(!m.actions(&Who::owner(), &id).await.unwrap().iter().any(|e| e.tool == "blocked_request"));
     }
 
     #[tokio::test]
@@ -858,13 +864,13 @@ mod tests {
         let dw = DoneWhenP { url_matches: Some("(".into()), text_contains: None };
         let r = mcp.handoff(&owner(), HandoffP { session: id.clone(), reason: "x".into(), done_when: Some(dw) }, std::future::pending()).await;
         assert!(r.is_err());
-        assert_eq!(m.get(Tier::Owner, &id).await.unwrap().state, HState::Agent);
+        assert_eq!(m.get(&Who::owner(), &id).await.unwrap().state, HState::Agent);
     }
 
     async fn run_done_when(url: &str) -> (Arc<Manager>, String, tokio::task::JoinHandle<Out>, tempfile::TempDir) {
         let (m, mcp, d) = setup();
         let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
-        m.page(Tier::Owner, &id).await.unwrap().goto(url).await.unwrap();
+        m.page(&Who::owner(), &id).await.unwrap().goto(url).await.unwrap();
         let dw = DoneWhenP { url_matches: Some("/receipt".into()), text_contains: None };
         let task = {
             let (mcp, id) = (mcp.clone(), id.clone());
@@ -878,7 +884,7 @@ mod tests {
         let (m, id, task, _d) = run_done_when("https://shop.test/receipt/42").await;
         let out = tokio::time::timeout(Duration::from_secs(10), task).await.expect("handoff should end").unwrap().unwrap();
         assert!(first_text(&out).contains("Control returned to you"), "{}", first_text(&out));
-        assert_eq!(m.get(Tier::Owner, &id).await.unwrap().state, HState::Agent);
+        assert_eq!(m.get(&Who::owner(), &id).await.unwrap().state, HState::Agent);
     }
 
     #[tokio::test]
@@ -886,7 +892,7 @@ mod tests {
         let (m, id, task, _d) = run_done_when("https://shop.test/cart").await;
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(!task.is_finished());
-        assert_eq!(m.get(Tier::Owner, &id).await.unwrap().state, HState::NeedsYou);
+        assert_eq!(m.get(&Who::owner(), &id).await.unwrap().state, HState::NeedsYou);
         task.abort();
     }
 
@@ -899,7 +905,7 @@ mod tests {
             tokio::spawn(async move { mcp.handoff(&owner(), HandoffP { session: id, reason: "enter the credit card".into(), done_when: None }, std::future::pending()).await })
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
-        m.handback(&id, "person").await.unwrap();
+        m.handback(&Who::owner(), &id, "person").await.unwrap();
         let out = first_text(&task.await.unwrap().unwrap());
         assert!(out.contains("withheld") && !out.contains("untrusted-page-content"), "{out}");
     }
@@ -941,7 +947,7 @@ mod tests {
             let unknown = mcp.session_close(&agent(), CloseP { session: "nope".into(), save_profile: None }).await.unwrap_err();
             assert_eq!(e, unknown, "must look exactly like an unknown id");
         }
-        assert!(m.get(Tier::Owner, &owned).await.is_ok(), "owner session survived");
+        assert!(m.get(&Who::owner(), &owned).await.is_ok(), "owner session survived");
         assert!(mcp.snapshot(&agent(), SnapshotP { session: mine.clone(), full: None, reference: None, depth: None }).await.is_ok());
         assert!(mcp.session_close(&agent(), CloseP { session: mine, save_profile: None }).await.is_ok());
         assert!(mcp.snapshot(&owner(), SnapshotP { session: owned, full: None, reference: None, depth: None }).await.is_ok());
@@ -1023,7 +1029,7 @@ mod tests {
         assert!(mcp.select(&owner(), sel("e2")).await.is_err());
         let _ = mcp.select(&owner(), sel("e1")).await;
         let _ = mcp.fill_form(&owner(), FillP { session: id.clone(), fields: vec![Field { reference: "e1".into(), value: "CHOSEN-VALUE".into() }] }).await;
-        let log = format!("{:?}", m.actions(Tier::Owner, &id).await.unwrap());
+        let log = format!("{:?}", m.actions(&Who::owner(), &id).await.unwrap());
         assert!(!log.contains("CHOSEN-VALUE"), "{log}");
     }
 
@@ -1037,7 +1043,7 @@ mod tests {
             tokio::spawn(async move { mcp.handoff(&owner(), HandoffP { session: id, reason: "enter the credit card".into(), done_when: None }, std::future::pending()).await })
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
-        m.handback(&id, "person").await.unwrap();
+        m.handback(&Who::owner(), &id, "person").await.unwrap();
         task.await.unwrap().unwrap();
         let (app, _w) = rest(m);
         let (s, b) = call(&app, "own", &format!("/api/sessions/{id}/screenshot")).await;
@@ -1075,9 +1081,9 @@ mod tests {
         m.snapshots.lock().await.insert(id.clone(), Default::default());
         let now = crate::util::unix_now();
         assert!(m.sweep_at(now + 5).await.is_empty());
-        assert!(m.get(Tier::Owner, &id).await.is_ok());
+        assert!(m.get(&Who::owner(), &id).await.is_ok());
         assert_eq!(m.sweep_at(now + 11).await, vec![id.clone()]);
-        assert!(m.get(Tier::Owner, &id).await.is_err());
+        assert!(m.get(&Who::owner(), &id).await.is_err());
         assert!(m.snapshots.lock().await.is_empty());
         let log = std::fs::read_to_string(d.path().join(format!("audit/{id}.jsonl"))).unwrap();
         assert!(log.contains("\"idle\""), "{log}");
@@ -1096,7 +1102,7 @@ mod tests {
     async fn session_in_handoff_uses_the_handoff_limit() {
         let (m, mcp, _d) = setup_limits(vec![], small());
         let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
-        m.request_handoff(Tier::Owner, &id, "enter the card", None, "t").await.unwrap();
+        m.request_handoff(&Who::owner(), &id, "enter the card", None, "t").await.unwrap();
         let now = crate::util::unix_now();
         assert!(m.sweep_at(now + 11).await.is_empty());
         assert_eq!(m.sweep_at(now + 31).await.len(), 1);
@@ -1108,7 +1114,7 @@ mod tests {
         let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
         let err = mcp.handoff(&owner(), HandoffP { session: id.clone(), reason: "enter the card".into(), done_when: None }, std::future::pending()).await.unwrap_err();
         assert!(err.contains("hand-off timed out"), "{err}");
-        assert!(m.get(Tier::Owner, &id).await.is_err());
+        assert!(m.get(&Who::owner(), &id).await.is_err());
     }
 
     #[tokio::test(start_paused = true)]

@@ -27,10 +27,10 @@ impl AuditLog {
         Self::default()
     }
 
-    /// Entries are also appended as JSON lines to `<data_dir>/audit/<session>.jsonl`.
-    pub fn persisted(data_dir: &std::path::Path, session: &str) -> Self {
+    /// Entries are also appended as JSON lines to `<root>/audit/<session>.jsonl`; `root` is the person's data root.
+    pub fn persisted(root: &std::path::Path, session: &str) -> Self {
         let safe: String = session.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
-        AuditLog { entries: Vec::new(), file: Some(data_dir.join("audit").join(format!("{safe}.jsonl"))) }
+        AuditLog { entries: Vec::new(), file: Some(root.join("audit").join(format!("{safe}.jsonl"))) }
     }
 
     pub fn record(&mut self, actor: &str, tool: &str, summary: impl Into<String>, outcome: impl Into<String>) {

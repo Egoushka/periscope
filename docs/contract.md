@@ -37,12 +37,16 @@ Proxy and cookie callers are always Owner, and every non-GET request and WebSock
 - Every authenticated request has a person id (1 to 64 of letters, digits, `.` `_` `-` `@`, not starting with a dot) and a role, Admin or Member; `GET /api/me` returns `tier`, `person`, `role`.
 - `PERISCOPE_OWNER_TOKEN`, `PERISCOPE_AGENT_TOKEN` and the cookie login are the built-in person `owner`, role Admin; their data stays where it was (`/data/profiles`, `/data/audit`).
 - A trusted-proxy user is the person named by the header value, which must be one of `PERISCOPE_PROXY_USERS` and a valid id; `owner` and unusable ids in that list are ignored with a warning.
-- Role is Admin when the proxy user is also listed in `PERISCOPE_ADMINS` (comma list), else Member; Admin does not yet open other people's data.
+- Role is Admin when the proxy user is also listed in `PERISCOPE_ADMINS` (comma list), else Member; an Admin manages, and never reads another person's data.
 - `POST /api/tokens {name}` returns the agent token once (201); `GET /api/tokens` lists name, created, lastUsed; `DELETE /api/tokens/{name}` revokes (204, 404 when not the caller's).
 - Token routes need a browser sign-in (cookie or proxy); any bearer token, owner or agent, gets 403, and a person sees and revokes only their own.
 - A per-person token is that person at Agent tier, role Member (read sessions, no profiles); it works on `/api` and `/mcp`; a revoked token gets 401.
 - Tokens are stored as SHA-256 only, in `/data/people/<person>/tokens.json` mode 0600; a file that cannot be read refuses its tokens.
-- Session and profile scoping by person follows in the next slice; until then sessions are still separated by tier only.
+- A session belongs to the person who opened it; every route, the live socket and every MCP tool answer not-found (never forbidden) for another person's session, an Admin included.
+- Session lists show only the caller's sessions.
+- Saved profiles and action logs live under the person's data root (`/data/people/<person>/`); profile names are per person, and list, save, load and delete see only the caller's.
+- Making room for a new session may close only the caller's own idle sessions; when that is not enough the open is refused with the capacity error.
+- `GET /api/admin/people` (Admin, browser sign-in) returns per person the number of sessions and tokens and nothing else; anyone else gets 404.
 
 ## Session ownership
 

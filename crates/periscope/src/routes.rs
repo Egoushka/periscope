@@ -16,7 +16,7 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::auth::{agent_name, Auth, AuthError, Role, Tier, Via};
 use crate::driver_seam::InputEvent;
-use crate::manager::{Manager, ManagerError, OpenRequest};
+use crate::manager::{Manager, ManagerError, OpenRequest, Who};
 use crate::people::TokenError;
 use crate::registry::{Driver, Engine};
 use crate::safety::Policy;
@@ -74,6 +74,10 @@ struct Caller {
 }
 
 impl Caller {
+    fn who(&self) -> Who {
+        Who::new(self.person.clone(), self.tier)
+    }
+
     fn owner(&self) -> Res<()> {
         if self.tier == Tier::Owner {
             Ok(())
@@ -172,11 +176,25 @@ async fn delete_token(State(st): State<AppState>, Extension(c): Extension<Caller
     }
 }
 
+/// Counts per person, never ids, URLs or content. Anyone but an admin signed in from a browser gets NotFound.
+async fn admin_people(State(st): State<AppState>, Extension(c): Extension<Caller>) -> Res<Json<serde_json::Value>> {
+    if !(c.ambient && c.role == Role::Admin && c.tier == Tier::Owner) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not found".into()));
+    }
+    let sessions = st.manager.session_counts().await;
+    let tokens = st.auth.tokens().counts();
+    let mut people: Vec<&String> = sessions.keys().chain(tokens.keys()).collect();
+    people.sort();
+    people.dedup();
+    Ok(Json(json!(people.into_iter().map(|p| json!({"person": p, "sessions": sessions.get(p).copied().unwrap_or(0), "tokens": tokens.get(p).copied().unwrap_or(0)})).collect::<Vec<_>>())))
+}
+
 pub fn router(st: AppState) -> Router {
     let api = Router::new()
         .route("/me", get(me))
         .route("/tokens", get(list_tokens).post(create_token))
         .route("/tokens/{name}", delete(delete_token))
+        .route("/admin/people", get(admin_people))
         .route("/stats", get(stats))
         .route("/engines", get(engines))
         .route("/sessions", get(list_sessions).post(open_session))
@@ -226,11 +244,11 @@ async fn engines(State(st): State<AppState>) -> Json<serde_json::Value> {
 }
 
 async fn list_sessions(State(st): State<AppState>, Extension(c): Extension<Caller>) -> Json<serde_json::Value> {
-    Json(json!(st.manager.list(c.tier).await))
+    Json(json!(st.manager.list(&c.who()).await))
 }
 
 async fn get_session(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Res<Json<serde_json::Value>> {
-    Ok(Json(json!(st.manager.get(c.tier, &id).await?)))
+    Ok(Json(json!(st.manager.get(&c.who(), &id).await?)))
 }
 
 #[derive(Deserialize)]
@@ -262,7 +280,7 @@ async fn open_session(State(st): State<AppState>, Extension(c): Extension<Caller
     if b.engine != "auto" && Engine::parse(&b.engine).is_none() {
         return Err(ApiError(StatusCode::BAD_REQUEST, format!("unknown engine {}", b.engine)));
     }
-    let v = st.manager.open(OpenRequest { engine: b.engine, profile: b.profile, purpose: b.purpose, policy: b.policy, driver, actor: c.actor, net: Default::default(), owner_tier: c.tier }).await?;
+    let v = st.manager.open(OpenRequest { engine: b.engine, profile: b.profile, purpose: b.purpose, policy: b.policy, driver, actor: c.actor, net: Default::default(), person: c.person.clone(), owner_tier: c.tier }).await?;
     Ok((StatusCode::CREATED, Json(json!(v))))
 }
 
@@ -276,22 +294,22 @@ async fn close_session(State(st): State<AppState>, Extension(c): Extension<Calle
     if q.save_profile.is_some() {
         c.owner()?;
     }
-    st.manager.close(c.tier, &id, q.save_profile.as_deref(), &c.actor).await?;
+    st.manager.close(&c.who(), &id, q.save_profile.as_deref(), &c.actor).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn takeover(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Res<Json<serde_json::Value>> {
     c.owner()?;
-    Ok(Json(json!(st.manager.takeover(&id, &c.actor).await?)))
+    Ok(Json(json!(st.manager.takeover(&c.who(), &id, &c.actor).await?)))
 }
 
 async fn handback(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Res<Json<serde_json::Value>> {
     c.owner()?;
-    Ok(Json(json!(st.manager.handback(&id, &c.actor).await?.0)))
+    Ok(Json(json!(st.manager.handback(&c.who(), &id, &c.actor).await?.0)))
 }
 
 async fn actions(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Res<Json<serde_json::Value>> {
-    Ok(Json(json!(st.manager.actions(c.tier, &id).await?)))
+    Ok(Json(json!(st.manager.actions(&c.who(), &id).await?)))
 }
 
 #[derive(Deserialize)]
@@ -303,9 +321,9 @@ struct SnapshotQuery {
 
 /// The page tree, whole or only the subtree under `ref` (to `depth` levels). Never a diff.
 async fn snapshot(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>, Query(q): Query<SnapshotQuery>) -> Res<Json<serde_json::Value>> {
-    let page = st.manager.page(c.tier, &id).await?;
+    let page = st.manager.page(&c.who(), &id).await?;
     let url = page.url().await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
-    if st.manager.is_blocked(&id, &url).await? {
+    if st.manager.is_blocked(&c.who(), &id, &url).await? {
         return Err(ApiError(StatusCode::FORBIDDEN, "the page is withheld from the agent".into()));
     }
     let snap = page.snapshot().await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
@@ -326,43 +344,43 @@ async fn snapshot(State(st): State<AppState>, Extension(c): Extension<Caller>, P
 
 async fn screenshot(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Res<impl IntoResponse> {
     c.owner()?;
-    let page = st.manager.page(c.tier, &id).await?;
+    let page = st.manager.page(&c.who(), &id).await?;
     let url = page.url().await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
-    if st.manager.is_blocked(&id, &url).await? {
+    if st.manager.is_blocked(&c.who(), &id, &url).await? {
         return Err(ApiError(StatusCode::FORBIDDEN, "the page is withheld from the agent".into()));
     }
-    let png = st.manager.screenshot(c.tier, &id).await?;
+    let png = st.manager.screenshot(&c.who(), &id).await?;
     Ok(([(header::CONTENT_TYPE, "image/png")], png))
 }
 
 async fn list_profiles(State(st): State<AppState>, Extension(c): Extension<Caller>) -> Res<Json<serde_json::Value>> {
     c.owner()?;
-    Ok(Json(json!(st.manager.list_profiles()?)))
+    Ok(Json(json!(st.manager.list_profiles(&c.who())?)))
 }
 
 async fn delete_profile(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(name): Path<String>) -> Res<StatusCode> {
     c.owner()?;
-    st.manager.delete_profile(&name)?;
+    st.manager.delete_profile(&c.who(), &name)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn save_profile(State(st): State<AppState>, Extension(c): Extension<Caller>, Path((name, id)): Path<(String, String)>) -> Res<StatusCode> {
     c.owner()?;
-    st.manager.save_profile(&name, &id, &c.actor).await?;
+    st.manager.save_profile(&c.who(), &name, &id, &c.actor).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn live(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>, ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>, _h: HeaderMap) -> Res<Response> {
     // Owner check first: a malformed upgrade must not let an Agent tell "not an upgrade" from "not allowed".
     c.owner()?;
-    st.manager.get(c.tier, &id).await?;
+    st.manager.get(&c.who(), &id).await?;
     let ws = ws.map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(ws.on_upgrade(move |sock| live_socket(st, c, id, sock)))
 }
 
 /// Frames and events out; input in, honoured only while the person drives.
 async fn live_socket(st: AppState, c: Caller, id: String, mut sock: WebSocket) {
-    let Ok((mut events, _guard, page, hello)) = st.manager.subscribe(c.tier, &id).await else { return };
+    let Ok((mut events, _guard, page, hello)) = st.manager.subscribe(&c.who(), &id).await else { return };
     if sock.send(Message::Text(hello.to_string().into())).await.is_err() {
         return;
     }
@@ -386,7 +404,7 @@ async fn live_socket(st: AppState, c: Caller, id: String, mut sock: WebSocket) {
             msg = sock.recv() => match msg {
                 Some(Ok(Message::Text(t))) => {
                     let reply = match serde_json::from_str::<InputEvent>(&t) {
-                        Ok(ev) => st.manager.input(&id, &ev).await.err().map(|e| e.to_string()),
+                        Ok(ev) => st.manager.input(&c.who(), &id, &ev).await.err().map(|e| e.to_string()),
                         Err(e) => Some(format!("bad input: {e}")),
                     };
                     if let Some(r) = reply {

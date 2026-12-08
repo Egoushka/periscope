@@ -16,6 +16,7 @@ use crate::handoff::{self, Blocklist, DoneWhen, Handoff, Readback, State};
 use crate::netpolicy::{NetGuard, NetPolicy};
 use crate::profiles::{ProfileError, ProfileInfo, ProfileStore};
 use crate::auth::Tier as Caller;
+use crate::people;
 use crate::registry::{CostBook, Driver, Engine, EngineInfo, Registry, Tier};
 use crate::safety::Policy;
 use crate::util;
@@ -90,8 +91,27 @@ pub struct OpenRequest {
     pub actor: String,
     /// Sites the session may reach; empty means no restriction.
     pub net: NetPolicy,
-    /// Who opened it; later access is checked against this.
+    /// Who opened it; later access is checked against these two.
+    pub person: String,
     pub owner_tier: Caller,
+}
+
+/// The caller of a manager method: whose data it may reach, and with which tier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Who {
+    pub person: String,
+    pub tier: Caller,
+}
+
+impl Who {
+    pub fn new(person: impl Into<String>, tier: Caller) -> Self {
+        Who { person: person.into(), tier }
+    }
+
+    /// The built-in person at the owner tier.
+    pub fn owner() -> Self {
+        Who::new(people::BUILT_IN, Caller::Owner)
+    }
 }
 
 /// Contract `Session` JSON.
@@ -116,17 +136,22 @@ pub struct SessionView {
     pub context_cost_mb: Option<u64>,
 }
 
-/// The one lookup for caller-facing access: an Agent sees only Agent-opened sessions, and gets NotFound otherwise.
-fn visible<'a>(sessions: &'a HashMap<String, Session>, id: &str, who: Caller) -> Result<&'a Session, ManagerError> {
-    sessions.get(id).filter(|s| who == Caller::Owner || s.owner_tier == Caller::Agent).ok_or(ManagerError::NotFound)
+/// The one lookup for caller-facing access. A session belongs to one person: another person, an admin
+/// included, gets NotFound (never Forbidden, so existence does not leak). Within the person, an Agent sees
+/// only Agent-opened sessions. Every public `Manager` method that takes a session id goes through this;
+/// the id-only helpers (`record`, `check_done`, `check_break`, `escalate`, `expire_handoff`, `wait_handback`,
+/// `blocked_note`, `activity`, `meter`) are called only after a check here in the same handler.
+fn visible<'a>(sessions: &'a HashMap<String, Session>, id: &str, who: &Who) -> Result<&'a Session, ManagerError> {
+    sessions.get(id).filter(|s| s.seen_by(who)).ok_or(ManagerError::NotFound)
 }
 
-fn visible_mut<'a>(sessions: &'a mut HashMap<String, Session>, id: &str, who: Caller) -> Result<&'a mut Session, ManagerError> {
-    sessions.get_mut(id).filter(|s| who == Caller::Owner || s.owner_tier == Caller::Agent).ok_or(ManagerError::NotFound)
+fn visible_mut<'a>(sessions: &'a mut HashMap<String, Session>, id: &str, who: &Who) -> Result<&'a mut Session, ManagerError> {
+    sessions.get_mut(id).filter(|s| s.seen_by(who)).ok_or(ManagerError::NotFound)
 }
 
 struct Session {
     id: String,
+    person: String,
     owner_tier: Caller,
     engine: Engine,
     pinned: bool,
@@ -147,6 +172,17 @@ struct Session {
     viewers: Arc<AtomicUsize>,
     released: Arc<Notify>,
     events: broadcast::Sender<Value>,
+}
+
+impl Session {
+    fn seen_by(&self, who: &Who) -> bool {
+        self.person == who.person && (who.tier == Caller::Owner || self.owner_tier == Caller::Agent)
+    }
+
+    /// The caller identity this session was opened with, for work the control plane does on its behalf.
+    fn opener(&self) -> Who {
+        Who { person: self.person.clone(), tier: self.owner_tier }
+    }
 }
 
 /// Counts a live viewer so capacity will not close its session.
@@ -234,7 +270,7 @@ impl Manager {
 
     // ---- capacity ----
 
-    async fn decision_for(&self, sessions: &HashMap<String, Session>, engine: Engine, exclude: Option<&str>) -> Decision {
+    async fn decision_for(&self, sessions: &HashMap<String, Session>, engine: Engine, exclude: Option<&str>, who: &Who) -> Decision {
         if engine == Engine::Fetch {
             return Decision::Admit;
         }
@@ -247,8 +283,10 @@ impl Manager {
         let free = capacity::free_memory(limit, rss, util::mem_available_bytes());
         let cost = capacity::estimate_cost(self.costs.lock().await.get(engine), rss, same.len());
         let now = util::unix_now();
+        // Only the caller's own sessions may be closed to make room; the count above stays global (it is a cost estimate).
         let cands: Vec<Candidate> = same
             .iter()
+            .filter(|s| s.seen_by(who))
             .map(|s| Candidate {
                 id: s.id.clone(),
                 idle_secs: now.saturating_sub(s.last_activity),
@@ -332,7 +370,7 @@ impl Manager {
             Some(Engine::parse(&req.engine).ok_or_else(|| ManagerError::Invalid(format!("unknown engine {}", req.engine)))?)
         };
         let state = match &req.profile {
-            Some(name) => Some(self.profiles.load(name)?),
+            Some(name) => Some(self.profiles.scoped(&req.person).load(name)?),
             None => None,
         };
         let mut sessions = self.sessions.lock().await;
@@ -363,7 +401,7 @@ impl Manager {
                 refusal.get_or_insert_with(|| format!("{} cannot show a page to a person", e.name()));
                 continue;
             }
-            match self.decision_for(&sessions, e, None).await {
+            match self.decision_for(&sessions, e, None, &Who::new(req.person.clone(), req.owner_tier)).await {
                 Decision::Admit => {
                     chosen = Some((e, vec![]));
                     break;
@@ -410,7 +448,7 @@ impl Manager {
         if req.driver == Driver::Human {
             let _ = handoff.takeover();
         }
-        let mut audit = AuditLog::persisted(&self.data_dir, &id);
+        let mut audit = AuditLog::persisted(&people::data_root(&self.data_dir, &req.person), &id);
         audit.record(&req.actor, "session_open", format!("engine={} policy={:?} purpose={}", engine.name(), req.policy, req.purpose), "ok");
         if !net.is_empty() {
             audit.record(&req.actor, "net_policy", format!("{net:?}"), "enforced");
@@ -421,6 +459,7 @@ impl Manager {
             id.clone(),
             Session {
                 id: id.clone(),
+                person: req.person,
                 owner_tier: req.owner_tier,
                 engine,
                 pinned: pinned_engine.is_some(),
@@ -446,33 +485,33 @@ impl Manager {
         Ok(self.view(sessions.get(&id).unwrap()).await)
     }
 
-    pub async fn close(&self, who: Caller, id: &str, save_profile: Option<&str>, actor: &str) -> Result<(), ManagerError> {
+    pub async fn close(&self, who: &Who, id: &str, save_profile: Option<&str>, actor: &str) -> Result<(), ManagerError> {
         let mut sessions = self.sessions.lock().await;
         let s = visible_mut(&mut sessions, id, who)?;
         if let Some(name) = save_profile {
             let st = s.page.export_state().await.map_err(drv)?;
-            self.profiles.save(name, &st)?;
+            self.profiles.scoped(&s.person).save(name, &st)?;
             s.audit.record(actor, "profile_save", format!("saved as {name}"), "ok");
         }
         self.close_inner(&mut sessions, id, &format!("closed by {actor}")).await;
         Ok(())
     }
 
-    pub async fn save_profile(&self, name: &str, id: &str, actor: &str) -> Result<(), ManagerError> {
+    pub async fn save_profile(&self, who: &Who, name: &str, id: &str, actor: &str) -> Result<(), ManagerError> {
         let mut sessions = self.sessions.lock().await;
-        let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
+        let s = visible_mut(&mut sessions, id, who)?;
         let st = s.page.export_state().await.map_err(drv)?;
-        self.profiles.save(name, &st)?;
+        self.profiles.scoped(&who.person).save(name, &st)?;
         s.audit.record(actor, "profile_save", format!("saved as {name}"), "ok");
         Ok(())
     }
 
-    pub fn list_profiles(&self) -> Result<Vec<ProfileInfo>, ManagerError> {
-        Ok(self.profiles.list()?)
+    pub fn list_profiles(&self, who: &Who) -> Result<Vec<ProfileInfo>, ManagerError> {
+        Ok(self.profiles.scoped(&who.person).list()?)
     }
 
-    pub fn delete_profile(&self, name: &str) -> Result<(), ManagerError> {
-        Ok(self.profiles.delete(name)?)
+    pub fn delete_profile(&self, who: &Who, name: &str) -> Result<(), ManagerError> {
+        Ok(self.profiles.scoped(&who.person).delete(name)?)
     }
 
     // ---- views ----
@@ -499,22 +538,31 @@ impl Manager {
         }
     }
 
-    pub async fn get(&self, who: Caller, id: &str) -> Result<SessionView, ManagerError> {
+    pub async fn get(&self, who: &Who, id: &str) -> Result<SessionView, ManagerError> {
         let sessions = self.sessions.lock().await;
         Ok(self.view(visible(&sessions, id, who)?).await)
     }
 
-    pub async fn list(&self, who: Caller) -> Vec<SessionView> {
+    pub async fn list(&self, who: &Who) -> Vec<SessionView> {
         let sessions = self.sessions.lock().await;
         let mut v = Vec::new();
-        for s in sessions.values().filter(|s| who == Caller::Owner || s.owner_tier == Caller::Agent) {
+        for s in sessions.values().filter(|s| s.seen_by(who)) {
             v.push(self.view(s).await);
         }
         v.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
         v
     }
 
-    pub async fn actions(&self, who: Caller, id: &str) -> Result<Vec<Entry>, ManagerError> {
+    /// Open sessions per person: counts only, for the admin overview.
+    pub async fn session_counts(&self) -> HashMap<String, usize> {
+        let mut m = HashMap::new();
+        for s in self.sessions.lock().await.values() {
+            *m.entry(s.person.clone()).or_insert(0) += 1;
+        }
+        m
+    }
+
+    pub async fn actions(&self, who: &Who, id: &str) -> Result<Vec<Entry>, ManagerError> {
         let sessions = self.sessions.lock().await;
         Ok(visible(&sessions, id, who)?.audit.entries().to_vec())
     }
@@ -527,19 +575,19 @@ impl Manager {
         Ok(())
     }
 
-    pub async fn screenshot(&self, who: Caller, id: &str) -> Result<Vec<u8>, ManagerError> {
+    pub async fn screenshot(&self, who: &Who, id: &str) -> Result<Vec<u8>, ManagerError> {
         let page = self.page(who, id).await?;
         page.screenshot_png().await.map_err(drv)
     }
 
     /// The page handle for tools; callers check `agent_may_act` through `session_gate`.
-    pub async fn page(&self, who: Caller, id: &str) -> Result<Arc<dyn PageDriver>, ManagerError> {
+    pub async fn page(&self, who: &Who, id: &str) -> Result<Arc<dyn PageDriver>, ManagerError> {
         let sessions = self.sessions.lock().await;
         Ok(visible(&sessions, id, who)?.page.clone())
     }
 
     /// For agent tools: the page, the policy, and the blocklist verdict for its current URL.
-    pub async fn agent_page(&self, who: Caller, id: &str) -> Result<(Arc<dyn PageDriver>, Policy), ManagerError> {
+    pub async fn agent_page(&self, who: &Who, id: &str) -> Result<(Arc<dyn PageDriver>, Policy), ManagerError> {
         let mut sessions = self.sessions.lock().await;
         let s = visible_mut(&mut sessions, id, who)?;
         if !s.handoff.agent_may_act() {
@@ -549,24 +597,29 @@ impl Manager {
         Ok((s.page.clone(), s.policy))
     }
 
-    pub async fn is_blocked(&self, id: &str, url: &str) -> Result<bool, ManagerError> {
+    pub async fn is_blocked(&self, who: &Who, id: &str, url: &str) -> Result<bool, ManagerError> {
+        let sessions = self.sessions.lock().await;
+        Ok(visible(&sessions, id, who)?.blocks.is_blocked(url))
+    }
+
+    async fn blocked_by_id(&self, id: &str, url: &str) -> Result<bool, ManagerError> {
         let sessions = self.sessions.lock().await;
         Ok(sessions.get(id).ok_or(ManagerError::NotFound)?.blocks.is_blocked(url))
     }
 
     // ---- hand-off ----
 
-    pub async fn takeover(&self, id: &str, actor: &str) -> Result<SessionView, ManagerError> {
+    pub async fn takeover(&self, who: &Who, id: &str, actor: &str) -> Result<SessionView, ManagerError> {
         {
             let sessions = self.sessions.lock().await;
-            let s = sessions.get(id).ok_or(ManagerError::NotFound)?;
+            let s = visible(&sessions, id, who)?;
             if !s.engine.can_host_input() {
                 drop(sessions);
                 self.escalate(id, Trigger::TakeOver, None, actor).await?;
             }
         }
         let mut sessions = self.sessions.lock().await;
-        let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
+        let s = visible_mut(&mut sessions, id, who)?;
         s.handoff.takeover().map_err(|e| ManagerError::Conflict(e.to_string()))?;
         s.url_at_handoff = s.page.url().await.unwrap_or_default();
         s.last_activity = util::unix_now();
@@ -576,7 +629,7 @@ impl Manager {
     }
 
     /// Agent asks the person to step in.
-    pub async fn request_handoff(&self, who: Caller, id: &str, reason: &str, done_when: Option<DoneWhen>, actor: &str) -> Result<SessionView, ManagerError> {
+    pub async fn request_handoff(&self, who: &Who, id: &str, reason: &str, done_when: Option<DoneWhen>, actor: &str) -> Result<SessionView, ManagerError> {
         let mut sessions = self.sessions.lock().await;
         let s = visible_mut(&mut sessions, id, who)?;
         s.handoff.request(reason).map_err(|e| ManagerError::Conflict(e.to_string()))?;
@@ -599,9 +652,13 @@ impl Manager {
         Ok(view)
     }
 
-    pub async fn handback(&self, id: &str, actor: &str) -> Result<(SessionView, Readback), ManagerError> {
+    pub async fn handback(&self, who: &Who, id: &str, actor: &str) -> Result<(SessionView, Readback), ManagerError> {
         let mut sessions = self.sessions.lock().await;
-        let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
+        let s = visible_mut(&mut sessions, id, who)?;
+        self.handback_in(s, actor).await
+    }
+
+    async fn handback_in(&self, s: &mut Session, actor: &str) -> Result<(SessionView, Readback), ManagerError> {
         let reason = s.handoff.reason().unwrap_or("").to_string();
         s.done_when = None;
         s.handoff.handback().map_err(|e| ManagerError::Conflict(e.to_string()))?;
@@ -627,12 +684,19 @@ impl Manager {
             }
         };
         let url = page.url().await.unwrap_or_default();
-        let text = if cond.needs_text() && !self.is_blocked(id, &url).await? { page.snapshot_text().await.ok() } else { None };
+        let text = if cond.needs_text() && !self.blocked_by_id(id, &url).await? { page.snapshot_text().await.ok() } else { None };
         if !cond.met(&url, text.as_deref()) {
             return Ok(None);
         }
         let what = cond.describe();
-        match self.handback(id, "done_when").await {
+        let handed = {
+            let mut sessions = self.sessions.lock().await;
+            match sessions.get_mut(id) {
+                Some(s) => self.handback_in(s, "done_when").await,
+                None => Err(ManagerError::NotFound),
+            }
+        };
+        match handed {
             Ok(_) => {
                 let _ = self.record(id, "done_when", "handoff", &format!("condition met: {what}"), "ok").await;
                 Ok(Some(what))
@@ -680,7 +744,7 @@ impl Manager {
 
     // ---- live ----
 
-    pub async fn subscribe(&self, who: Caller, id: &str) -> Result<(broadcast::Receiver<Value>, ViewerGuard, Arc<dyn PageDriver>, Value), ManagerError> {
+    pub async fn subscribe(&self, who: &Who, id: &str) -> Result<(broadcast::Receiver<Value>, ViewerGuard, Arc<dyn PageDriver>, Value), ManagerError> {
         let sessions = self.sessions.lock().await;
         let s = visible(&sessions, id, who)?;
         s.viewers.fetch_add(1, Ordering::SeqCst);
@@ -689,10 +753,10 @@ impl Manager {
     }
 
     /// Raw input from the live socket; only while the person drives.
-    pub async fn input(&self, id: &str, ev: &InputEvent) -> Result<(), ManagerError> {
+    pub async fn input(&self, who: &Who, id: &str, ev: &InputEvent) -> Result<(), ManagerError> {
         let page = {
             let mut sessions = self.sessions.lock().await;
-            let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
+            let s = visible_mut(&mut sessions, id, who)?;
             if !s.handoff.input_allowed() {
                 return Err(ManagerError::NotDriving);
             }
@@ -727,13 +791,13 @@ impl Manager {
     /// Moves the session to a full engine keeping its id. `Ok(None)` when it stays.
     pub async fn escalate(&self, id: &str, trigger: Trigger, reason: Option<&str>, actor: &str) -> Result<Option<SessionView>, ManagerError> {
         let mut sessions = self.sessions.lock().await;
-        let (engine, pinned) = {
+        let (engine, pinned, opener) = {
             let s = sessions.get(id).ok_or(ManagerError::NotFound)?;
-            (s.engine, s.pinned)
+            (s.engine, s.pinned, s.opener())
         };
         let mut options = Vec::new();
         for e in self.registry.full_engines() {
-            options.push((e, self.decision_for(&sessions, e, Some(id)).await));
+            options.push((e, self.decision_for(&sessions, e, Some(id), &opener).await));
         }
         match escalation::decide(engine, pinned, trigger, reason, &options) {
             Plan::Stay => Ok(None),

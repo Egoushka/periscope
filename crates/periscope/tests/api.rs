@@ -24,6 +24,8 @@ const GIB: u64 = 1024 * 1024 * 1024;
 struct Shared {
     log: Mutex<Vec<String>>,
     snapshot: Mutex<Snapshot>,
+    /// Makes the host report almost no free memory.
+    tight: std::sync::atomic::AtomicBool,
 }
 
 struct FakePage(Arc<Shared>);
@@ -85,6 +87,9 @@ impl ContextHost for FakeHost {
         Ok(Box::new(FakePage(self.shared.clone())))
     }
     async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)> {
+        if self.shared.tight.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok((Some(4 * GIB - 1024), Some(4 * GIB)));
+        }
         Ok(self.stats)
     }
 }
@@ -239,7 +244,7 @@ async fn escalation_keeps_id() {
     assert_eq!(s, StatusCode::CREATED);
     assert_eq!(v["engine"], "moli");
     let id = v["id"].as_str().unwrap().to_string();
-    r.state.manager.page(periscope::auth::Tier::Owner, &id).await.unwrap().goto("https://example.com/app").await.unwrap();
+    r.state.manager.page(&periscope::manager::Who::owner(), &id).await.unwrap().goto("https://example.com/app").await.unwrap();
     let view = r.state.manager.check_break(&id, "agent").await.unwrap().expect("escalated");
     assert_eq!(view.id, id);
     assert_eq!(view.engine, "chromium");
@@ -264,11 +269,11 @@ async fn input_only_while_person_drives() {
     let (_, v) = json(&r.state, "POST", "/api/sessions", Some(OWNER), Some(open_body("read"))).await;
     let id = v["id"].as_str().unwrap().to_string();
     let ev = InputEvent { kind: "click".into(), x: Some(1.0), y: Some(2.0), ..Default::default() };
-    assert!(matches!(r.state.manager.input(&id, &ev).await, Err(ManagerError::NotDriving)));
-    r.state.manager.takeover(&id, "owner").await.unwrap();
-    r.state.manager.input(&id, &ev).await.unwrap();
-    r.state.manager.handback(&id, "owner").await.unwrap();
-    assert!(matches!(r.state.manager.input(&id, &ev).await, Err(ManagerError::NotDriving)));
+    assert!(matches!(r.state.manager.input(&periscope::manager::Who::owner(), &id, &ev).await, Err(ManagerError::NotDriving)));
+    r.state.manager.takeover(&periscope::manager::Who::owner(), &id, "owner").await.unwrap();
+    r.state.manager.input(&periscope::manager::Who::owner(), &id, &ev).await.unwrap();
+    r.state.manager.handback(&periscope::manager::Who::owner(), &id, "owner").await.unwrap();
+    assert!(matches!(r.state.manager.input(&periscope::manager::Who::owner(), &id, &ev).await, Err(ManagerError::NotDriving)));
 }
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -671,4 +676,170 @@ async fn every_sign_in_yields_a_person_and_role() {
         let st = with_auth(&r, base_auth().with_proxy(proxy));
         assert_eq!(raw(&st, "GET", "/api/me", &[("remote-user", bad), SEC], None).await.0, StatusCode::UNAUTHORIZED);
     }
+}
+
+fn three_people(r: &Rig) -> AppState {
+    let proxy = periscope::auth::ProxyConfig::new("Remote-User", "anna, bob, yehor", "s3cret").map(|p| p.with_admins("yehor"));
+    with_auth(r, base_auth().with_proxy(proxy).with_data_dir(r._dir.path()))
+}
+
+fn ids(v: &serde_json::Value) -> Vec<String> {
+    v.as_array().unwrap().iter().map(|s| s["id"].as_str().or(s["name"].as_str()).unwrap().to_string()).collect()
+}
+
+#[tokio::test]
+async fn another_person_gets_not_found_on_every_session_route() {
+    let r = chromium();
+    let st = three_people(&r);
+    let (s, v) = as_user(&st, "anna", "POST", "/api/sessions", Some(open_body("act"))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let id = v["id"].as_str().unwrap().to_string();
+    // the owner of the session reaches every route (a plain GET to /live is "not an upgrade", past the lookup)
+    for (m, p, ok) in [("GET", "", StatusCode::OK), ("GET", "/actions", StatusCode::OK), ("GET", "/snapshot", StatusCode::OK), ("GET", "/screenshot", StatusCode::OK), ("GET", "/live", StatusCode::BAD_REQUEST)] {
+        assert_eq!(as_user(&st, "anna", m, &format!("/api/sessions/{id}{p}"), None).await.0, ok, "{m} {p}");
+    }
+    assert_eq!(as_user(&st, "anna", "POST", &format!("/api/profiles/mine/save-from/{id}"), None).await.0, StatusCode::NO_CONTENT);
+
+    // a member (bob) and an admin (yehor) are both refused with NotFound, and nothing of anna's changed
+    for who in ["bob", "yehor"] {
+        for (m, p) in [("GET", ""), ("DELETE", ""), ("POST", "/takeover"), ("POST", "/handback"), ("GET", "/actions"), ("GET", "/snapshot"), ("GET", "/screenshot"), ("GET", "/live")] {
+            let (s, body) = as_user(&st, who, m, &format!("/api/sessions/{id}{p}"), None).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{who} {m} {p}");
+            assert!(!body.to_string().contains(&id), "{who} {m} {p} leaks the id");
+        }
+        assert_eq!(as_user(&st, who, "POST", &format!("/api/profiles/theirs/save-from/{id}"), None).await.0, StatusCode::NOT_FOUND, "{who} save-from");
+        assert_eq!(as_user(&st, who, "GET", "/api/sessions", None).await.1.as_array().unwrap().len(), 0, "{who} list");
+    }
+    assert_eq!(ids(&as_user(&st, "anna", "GET", "/api/sessions", None).await.1), vec![id.clone()]);
+    assert_eq!(as_user(&st, "anna", "GET", &format!("/api/sessions/{id}"), None).await.1["state"], "agent");
+    // her action log is under her own root; the built-in person's directory has none of it
+    assert!(r._dir.path().join(format!("people/anna/audit/{id}.jsonl")).exists());
+    assert!(!r._dir.path().join(format!("audit/{id}.jsonl")).exists());
+}
+
+#[tokio::test]
+async fn profiles_are_per_person() {
+    let r = chromium();
+    let st = three_people(&r);
+    let open = |u: &'static str| {
+        let st = st.clone();
+        async move { as_user(&st, u, "POST", "/api/sessions", Some(open_body("act"))).await.1["id"].as_str().unwrap().to_string() }
+    };
+    let (a, b) = (open("anna").await, open("bob").await);
+    assert_eq!(as_user(&st, "anna", "POST", &format!("/api/profiles/bank/save-from/{a}"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(ids(&as_user(&st, "anna", "GET", "/api/profiles", None).await.1), vec!["bank"]);
+    assert!(as_user(&st, "bob", "GET", "/api/profiles", None).await.1.as_array().unwrap().is_empty());
+
+    // bob can neither load nor delete anna's "bank"
+    let mut seeded = open_body("read");
+    seeded["profile"] = "bank".into();
+    assert!(!as_user(&st, "bob", "POST", "/api/sessions", Some(seeded.clone())).await.0.is_success());
+    assert!(!as_user(&st, "bob", "DELETE", "/api/profiles/bank", None).await.0.is_success());
+    assert_eq!(ids(&as_user(&st, "anna", "GET", "/api/profiles", None).await.1), vec!["bank"]);
+    assert_eq!(as_user(&st, "anna", "POST", "/api/sessions", Some(seeded.clone())).await.0, StatusCode::CREATED);
+
+    // bob saves the same name without touching hers; each file sits under its own person
+    assert_eq!(as_user(&st, "bob", "POST", &format!("/api/profiles/bank/save-from/{b}"), None).await.0, StatusCode::NO_CONTENT);
+    let (ha, hb) = (std::fs::read(r._dir.path().join("people/anna/profiles/bank.age")).unwrap(), std::fs::read(r._dir.path().join("people/bob/profiles/bank.age")).unwrap());
+    assert_ne!(ha, hb);
+    assert_eq!(as_user(&st, "bob", "DELETE", "/api/profiles/bank", None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(ids(&as_user(&st, "anna", "GET", "/api/profiles", None).await.1), vec!["bank"]);
+    assert_eq!(std::fs::read(r._dir.path().join("people/anna/profiles/bank.age")).unwrap(), ha);
+}
+
+#[tokio::test]
+async fn mcp_tool_on_another_persons_session_is_not_found() {
+    let r = chromium();
+    let st = three_people(&r);
+    let tok = |u: &'static str| {
+        let st = st.clone();
+        async move { as_user(&st, u, "POST", "/api/tokens", Some(serde_json::json!({"name": "t"}))).await.1["token"].as_str().unwrap().to_string() }
+    };
+    let (ta, tb) = (tok("anna").await, tok("bob").await);
+    let (s, v) = json(&st, "POST", "/api/sessions", Some(&ta), Some(open_body("read"))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let id = v["id"].as_str().unwrap().to_string();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = router(st.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let c = reqwest::Client::new();
+    let post = |t: String, sid: Option<String>, body: serde_json::Value| {
+        let (c, base) = (c.clone(), base.clone());
+        async move {
+            let mut rq = c.post(format!("{base}/mcp")).bearer_auth(t).header("accept", "application/json, text/event-stream").json(&body);
+            if let Some(s) = &sid {
+                rq = rq.header("mcp-session-id", s);
+            }
+            let resp = rq.send().await.unwrap();
+            let sid = resp.headers().get("mcp-session-id").map(|h| h.to_str().unwrap().to_string());
+            let text = resp.text().await.unwrap();
+            let json = text.lines().find_map(|l| serde_json::from_str::<serde_json::Value>(l.strip_prefix("data: ").unwrap_or(l)).ok()).unwrap_or_default();
+            (sid, json)
+        }
+    };
+    let init = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}});
+    let call = |tool: &str| serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": {"session": id}}});
+    let mut results = Vec::new();
+    for t in [&ta, &tb] {
+        let (sid, _) = post(t.clone(), None, init.clone()).await;
+        post(t.clone(), sid.clone(), serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await;
+        results.push(post(t.clone(), sid, call("snapshot")).await.1);
+    }
+    assert_ne!(results[0]["result"]["isError"], true, "{}", results[0]);
+    assert_eq!(results[1]["result"]["isError"], true, "{}", results[1]);
+    assert!(results[1].to_string().contains("no such session"), "{}", results[1]);
+}
+
+#[tokio::test]
+async fn admin_people_route_returns_counts_only() {
+    let r = chromium();
+    let st = three_people(&r);
+    let (_, v) = as_user(&st, "anna", "POST", "/api/sessions", Some(open_body("act"))).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    as_user(&st, "anna", "POST", "/api/tokens", Some(serde_json::json!({"name": "t"}))).await;
+    as_user(&st, "bob", "POST", "/api/tokens", Some(serde_json::json!({"name": "t"}))).await;
+
+    // not a member, not a bearer token (not even the owner's), not signed out
+    assert_eq!(as_user(&st, "anna", "GET", "/api/admin/people", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(json(&st, "GET", "/api/admin/people", Some(OWNER), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(json(&st, "GET", "/api/admin/people", None, None).await.0, StatusCode::UNAUTHORIZED);
+
+    let (s, v) = as_user(&st, "yehor", "GET", "/api/admin/people", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let row = |p: &str| v.as_array().unwrap().iter().find(|r| r["person"] == p).cloned().unwrap_or_default();
+    assert_eq!((row("anna")["sessions"].as_u64(), row("anna")["tokens"].as_u64()), (Some(1), Some(1)));
+    assert_eq!((row("bob")["sessions"].as_u64(), row("bob")["tokens"].as_u64()), (Some(0), Some(1)));
+    for r in v.as_array().unwrap() {
+        let mut keys: Vec<&str> = r.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        keys.sort();
+        assert_eq!(keys, ["person", "sessions", "tokens"]);
+    }
+    assert!(!v.to_string().contains(&id));
+}
+
+#[tokio::test]
+async fn capacity_only_evicts_the_callers_own_sessions() {
+    let r = rig(&[(Engine::Chromium, (Some(200 << 20), Some(4 * GIB)))], &[(Engine::Chromium, 512 << 20)]);
+    let st = three_people(&r);
+    let open = |u: &'static str| {
+        let st = st.clone();
+        async move { as_user(&st, u, "POST", "/api/sessions", Some(open_body("act"))).await }
+    };
+    let a1 = open("anna").await.1["id"].as_str().unwrap().to_string();
+    let b1 = open("bob").await.1["id"].as_str().unwrap().to_string();
+    r.shared[&Engine::Chromium].tight.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    // a person with nothing of their own to close is refused, and nobody else's session is touched
+    let (s, v) = open("yehor").await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(v["error"].as_str().unwrap().contains("memory"), "{v}");
+    assert_eq!(as_user(&st, "anna", "GET", &format!("/api/sessions/{a1}"), None).await.0, StatusCode::OK);
+    assert_eq!(as_user(&st, "bob", "GET", &format!("/api/sessions/{b1}"), None).await.0, StatusCode::OK);
+
+    // anna makes room by closing her own idle session, not bob's
+    assert_eq!(open("anna").await.0, StatusCode::CREATED);
+    assert_eq!(as_user(&st, "anna", "GET", &format!("/api/sessions/{a1}"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(as_user(&st, "bob", "GET", &format!("/api/sessions/{b1}"), None).await.0, StatusCode::OK);
 }
