@@ -160,11 +160,11 @@ impl DoneWhen {
 /// Card and password reasons: the pages touched are never read back as text.
 pub fn is_sensitive_reason(reason: &str) -> bool {
     let r = reason.to_ascii_lowercase();
-    if ["credit", "password", "passcode", "one-time", "one time", "onetime"].iter().any(|k| r.contains(k)) {
+    if ["credit", "password", "passcode", "one-time", "one time", "onetime", "payment", "checkout", "billing", "bank", "passport", "sign in", "signin", "log in", "login", "security code", "verification code", "secret"].iter().any(|k| r.contains(k)) {
         return true;
     }
     // Short words only as whole words ("footprint" contains "otp").
-    r.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "card" | "cards" | "cvc" | "cvv" | "otp" | "totp" | "2fa" | "pin"))
+    r.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "card" | "cards" | "cvc" | "cvv" | "otp" | "totp" | "2fa" | "pin" | "pay" | "iban" | "ssn" | "mfa"))
 }
 
 /// Scheme, host, port and path as an agent, a log or a notification may see them: query and fragment

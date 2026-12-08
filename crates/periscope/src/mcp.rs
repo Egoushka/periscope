@@ -1077,6 +1077,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_handoff_called_during_the_persons_own_takeover_does_not_unhide_their_pages() {
+        let (m, mcp, _d) = setup();
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        let page = m.page(&Who::owner(), &id).await.unwrap();
+        let key = crate::driver_seam::InputEvent { kind: "text".into(), text: Some("4242".into()), ..Default::default() };
+        page.goto("https://shop.test/pay").await.unwrap();
+        m.takeover(&Who::owner(), &id, "person").await.unwrap();
+        let _ = m.input(&Who::owner(), &id, &key).await;
+        let task = {
+            let (mcp, id) = (mcp.clone(), id.clone());
+            tokio::spawn(async move { mcp.handoff(&owner(), HandoffP { session: id, reason: "look at this".into(), done_when: None }, std::future::pending()).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = m.handback(&Who::owner(), &id, "person").await;
+        if let Ok(Ok(out)) = task.await {
+            let out = first_text(&out);
+            assert!(!out.contains("untrusted-page-content"), "{out}");
+        }
+        let out = first_text(&mcp.tabs(&owner(), SessionP { session: id.clone() }).await.unwrap());
+        assert!(out.contains("withheld") && !out.contains("untrusted-page-content"), "{out}");
+    }
+
+    #[tokio::test]
     async fn tabs_shows_origin_and_path_only_and_nothing_while_withheld() {
         let (m, mcp, _d) = setup();
         let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());

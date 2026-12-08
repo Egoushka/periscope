@@ -172,6 +172,8 @@ struct Session {
     /// Pages the person clicked or typed on since they got control; kept from the agent at hand-back
     /// when the hand-off was sensitive, the person asked for it, or the agent never asked for the take-over.
     acted_on: Vec<String>,
+    /// The person took control without the agent asking.
+    unasked: bool,
     viewers: Arc<AtomicUsize>,
     released: Arc<Notify>,
     events: broadcast::Sender<Value>,
@@ -517,6 +519,7 @@ impl Manager {
                 escalated_from: None,
                 url_at_handoff: String::new(),
                 acted_on: Vec::new(),
+                unasked: false,
                 viewers: Arc::new(AtomicUsize::new(0)),
                 released: Arc::new(Notify::new()),
                 events,
@@ -679,7 +682,9 @@ impl Manager {
         let s = visible_mut(&mut sessions, id, who)?;
         s.handoff.takeover().map_err(|e| ManagerError::Conflict(e.to_string()))?;
         s.url_at_handoff = s.page.url().await.unwrap_or_default();
-        s.acted_on.clear();
+        // Sticky until the hand-back: a `handoff` call made while the person already drives must not turn
+        // their own take-over into one the agent asked for.
+        s.unasked |= s.handoff.reason().is_none();
         s.last_activity = util::unix_now();
         s.audit.record(actor, "takeover", "person took over", "ok");
         let _ = s.events.send(json!({"type": "state", "state": s.handoff.state()}));
@@ -694,7 +699,6 @@ impl Manager {
         s.last_activity = util::unix_now();
         s.done_when = done_when;
         s.url_at_handoff = s.page.url().await.unwrap_or_default();
-        s.acted_on.clear();
         let cond = s.done_when.as_ref().map(|d| format!(" (returns when {})", d.describe())).unwrap_or_default();
         s.audit.record(actor, "handoff", format!("{reason}{cond}"), "requested");
         let _ = s.events.send(json!({"type": "state", "state": s.handoff.state()}));
@@ -732,7 +736,8 @@ impl Manager {
         let after = s.page.url().await.unwrap_or_default();
         let before = s.url_at_handoff.clone();
         let acted = std::mem::take(&mut s.acted_on);
-        if private || !asked || handoff::is_sensitive_reason(&reason) {
+        let unasked = std::mem::take(&mut s.unasked);
+        if private || !asked || unasked || handoff::is_sensitive_reason(&reason) {
             for url in &acted {
                 s.blocks.block(url);
             }
