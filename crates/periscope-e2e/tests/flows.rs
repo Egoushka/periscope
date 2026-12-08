@@ -88,7 +88,7 @@ async fn takeover_refuses_agent_actions_until_released() {
     let rig = Rig::start(ENGINE).await;
     let id = rig.open("act").await;
     rig.navigate(&id, "/form.html").await;
-    let name = ref_for(&rig.snapshot_full(&id).await, &["\"Full name\""]);
+    let name = ref_for(&rig.snapshot_full(&id).await, &["textbox", "\"Full name\""]);
 
     let (status, view) = rig.rest_post(&format!("/api/sessions/{id}/takeover")).await;
     assert_eq!(status, 200, "take over was refused: {view}");
