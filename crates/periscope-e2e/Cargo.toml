@@ -1,0 +1,18 @@
+[package]
+name = "periscope-e2e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "End-to-end checks: the control plane over real MCP against the compose engines"
+publish = false
+
+[dependencies]
+periscope = { path = "../periscope" }
+periscope-driver = { path = "../periscope-driver" }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde_json = "1"
+tokio-tungstenite = "0.28"
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+tempfile = "3"
