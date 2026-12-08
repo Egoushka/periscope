@@ -1,3 +1,4 @@
+mod egress;
 mod engine;
 mod proxy;
 mod stats;
@@ -26,6 +27,7 @@ async fn control(
     req: Request<hyper::body::Incoming>,
     pid: watch::Receiver<Option<u32>>,
     token: std::sync::Arc<Option<String>>,
+    egress: Option<std::sync::Arc<egress::Egress>>,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
     Ok(match (req.method(), req.uri().path()) {
         (&Method::GET, "/stats") if !proxy::authorized(req.headers(), token.as_deref()) => {
@@ -34,7 +36,9 @@ async fn control(
         (&Method::GET, "/stats") => {
             let rss = pid.borrow().map(|p| stats::tree_rss(Path::new("/proc"), p)).unwrap_or(0);
             let limit = stats::cgroup_limit().map(|l| l.to_string()).unwrap_or("null".into());
-            json(StatusCode::OK, format!(r#"{{"rssBytes":{rss},"limitBytes":{limit}}}"#))
+            let refused = egress.as_ref().map(|e| e.refused()).unwrap_or(0);
+            let on = egress.is_some();
+            json(StatusCode::OK, format!(r#"{{"rssBytes":{rss},"limitBytes":{limit},"egress":{on},"egressRefused":{refused}}}"#))
         }
         (&Method::GET, "/healthz") => {
             let up = pid.borrow().is_some() && TcpStream::connect(("127.0.0.1", engine::ENGINE_PORT)).await.is_ok();
@@ -84,12 +88,44 @@ async fn main() {
         .ok()
         .or_else(|| std::env::var(format!("{}_BIN", engine_name.to_uppercase())).ok());
     let scratch = std::env::temp_dir().join("periscope-engined");
-    let launch = match engine::launch(&engine_name, bin.as_deref(), &scratch) {
+    let egress_port = match egress::port_from_env(
+        std::env::var("PERISCOPE_EGRESS").ok().as_deref(),
+        std::env::var("PERISCOPE_EGRESS_PORT").ok().as_deref(),
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    let launch = match engine::launch(&engine_name, bin.as_deref(), &scratch, egress_port) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(2);
         }
+    };
+
+    // Bound before the engine starts, so a browser never runs with its proxy missing.
+    let egress = match egress_port {
+        Some(port) => {
+            let listener = match TcpListener::bind(("127.0.0.1", port)).await {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("exit proxy cannot listen on 127.0.0.1:{port}: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let e = std::sync::Arc::new(egress::Egress::from_env(std::env::var("PERISCOPE_EGRESS_ALLOW").ok().as_deref()));
+            let serving = e.clone();
+            tokio::spawn(async move {
+                let r = serving.serve(listener).await;
+                eprintln!("exit proxy stopped: {r:?}");
+                std::process::exit(1);
+            });
+            Some(e)
+        }
+        None => None,
     };
 
     let (pid_tx, pid_rx) = watch::channel(None);
@@ -101,7 +137,7 @@ async fn main() {
     let p = pid_rx;
     let ctl_token = token.clone();
     tokio::spawn(async move {
-        let r = serve("0.0.0.0:9223", move |req| control(req, p.clone(), ctl_token.clone())).await;
+        let r = serve("0.0.0.0:9223", move |req| control(req, p.clone(), ctl_token.clone(), egress.clone())).await;
         eprintln!("control server stopped: {r:?}");
         std::process::exit(1);
     });
@@ -124,9 +160,12 @@ async fn main() {
         if let Some(dir) = &launch.profile_dir {
             let _ = std::fs::remove_dir_all(dir);
             std::fs::create_dir_all(dir)?;
+            if let Some(js) = &launch.user_js {
+                std::fs::write(Path::new(dir).join("user.js"), js)?;
+            }
         }
         let mut c = Command::new(&launch.program);
-        c.args(&launch.args);
+        c.args(&launch.args).envs(launch.env.iter().map(|(k, v)| (k, v)));
         Ok(c)
     };
     if let Err(e) = supervisor::run(make, pid_tx, sd_rx, restart_rx, Duration::from_millis(500)).await {

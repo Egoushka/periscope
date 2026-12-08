@@ -1,0 +1,558 @@
+//! Exit proxy: the only route out of a browser engine. It sees every TCP connection the engine
+//! opens (HTTP, CONNECT tunnels, WebSocket upgrades), which the control plane's CDP `Fetch` filter
+//! and Firefox's lack of one cannot.
+
+use bytes::Bytes;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::header::{HeaderName, HeaderValue, CONTENT_LENGTH, HOST, UPGRADE};
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode, Uri};
+use hyper_util::rt::TokioIo;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::net::{TcpListener, TcpStream};
+
+pub const DEFAULT_PORT: u16 = 9225;
+
+type Body = BoxBody<Bytes, hyper::Error>;
+type ResolveFn =
+    Box<dyn Fn(String, u16) -> Pin<Box<dyn Future<Output = io::Result<Vec<IpAddr>>> + Send>> + Send + Sync>;
+
+/// Where an engine's traffic must go, or `None` when the owner switched the proxy off.
+pub fn port_from_env(egress: Option<&str>, port: Option<&str>) -> Result<Option<u16>, String> {
+    if egress.is_some_and(|v| v.eq_ignore_ascii_case("off")) {
+        eprintln!("warning: PERISCOPE_EGRESS=off, engines can reach loopback, private and metadata addresses");
+        return Ok(None);
+    }
+    match port {
+        None | Some("") => Ok(Some(DEFAULT_PORT)),
+        Some(p) => p.parse().map(Some).map_err(|_| "PERISCOPE_EGRESS_PORT is not a port number".to_string()),
+    }
+}
+
+fn v4_forbidden(a: Ipv4Addr) -> bool {
+    let [o0, o1, o2, _] = a.octets();
+    a.is_unspecified()
+        || a.is_loopback()
+        || a.is_private()
+        || a.is_link_local()
+        || a.is_multicast()
+        || a.is_broadcast()
+        || a.is_documentation()
+        || o0 == 0
+        || o0 >= 240
+        || (o0 == 100 && (o1 & 0xc0) == 64)
+        || (o0 == 192 && o1 == 0 && o2 == 0)
+        || (o0 == 198 && (o1 & 0xfe) == 18)
+}
+
+/// True when connecting to this address is refused. IPv6 forms that embed an IPv4 address are
+/// judged by the address inside.
+pub fn ip_forbidden(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => v4_forbidden(a),
+        IpAddr::V6(a) => v6_forbidden(a),
+    }
+}
+
+fn v6_forbidden(a: Ipv6Addr) -> bool {
+    let s = a.segments();
+    let embedded = |hi: u16, lo: u16| Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
+    if let Some(v4) = a.to_ipv4_mapped() {
+        return v4_forbidden(v4);
+    }
+    if s[..6] == [0; 6] {
+        return v4_forbidden(embedded(s[6], s[7]));
+    }
+    if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0; 4] {
+        return v4_forbidden(embedded(s[6], s[7]));
+    }
+    if s[0] == 0x2002 {
+        return v4_forbidden(embedded(s[1], s[2]));
+    }
+    a.is_unspecified()
+        || a.is_loopback()
+        || a.is_multicast()
+        || (s[0] & 0xfe00) == 0xfc00
+        || (s[0] & 0xffc0) == 0xfe80
+        || (s[0] & 0xffc0) == 0xfec0
+        || (s[0] == 0x2001 && s[1] == 0x0db8)
+}
+
+/// Names that never leave this host's trust zone: single labels (sibling service names) and
+/// the reserved local suffixes.
+pub fn name_forbidden(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    h.is_empty()
+        || !h.contains('.')
+        || h == "localhost"
+        || [".localhost", ".internal", ".local"].iter().any(|s| h.ends_with(s))
+}
+
+/// An IP literal in any notation a resolver accepts: dotted, IPv6, or the inet_aton forms
+/// (decimal, hex, octal, fewer than four parts).
+pub fn parse_ip_literal(host: &str) -> Option<IpAddr> {
+    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    let parts: Vec<&str> = bare.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut nums = Vec::new();
+    for p in &parts {
+        let n = if let Some(h) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            u64::from_str_radix(h, 16).ok()?
+        } else if p.len() > 1 && p.starts_with('0') {
+            u64::from_str_radix(&p[1..], 8).ok()?
+        } else if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            p.parse().ok()?
+        } else {
+            return None;
+        };
+        nums.push(n);
+    }
+    let (last, head) = nums.split_last()?;
+    if head.iter().any(|&n| n > 255) || *last >= 1u64 << (8 * (4 - head.len())) {
+        return None;
+    }
+    let mut v = *last;
+    for (i, n) in head.iter().enumerate() {
+        v |= n << (8 * (3 - i));
+    }
+    Some(IpAddr::V4(Ipv4Addr::from(v as u32)))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Forbidden,
+    Unresolvable,
+    Unreachable,
+}
+
+struct AllowEntry {
+    host: String,
+    port: Option<u16>,
+}
+
+pub struct Egress {
+    allow: Vec<AllowEntry>,
+    resolve: ResolveFn,
+    refused: AtomicU64,
+}
+
+impl Egress {
+    pub fn new(allow: &str, resolve: ResolveFn) -> Self {
+        let allow = allow
+            .split(',')
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(|e| match e.rsplit_once(':').and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?))) {
+                Some((h, p)) => AllowEntry { host: h.to_ascii_lowercase(), port: Some(p) },
+                None => AllowEntry { host: e.to_ascii_lowercase(), port: None },
+            })
+            .collect();
+        Egress { allow, resolve, refused: AtomicU64::new(0) }
+    }
+
+    pub fn from_env(allow: Option<&str>) -> Self {
+        Self::new(
+            allow.unwrap_or(""),
+            Box::new(|host, port| {
+                Box::pin(async move {
+                    Ok(tokio::net::lookup_host((host.as_str(), port)).await?.map(|a| a.ip()).collect())
+                })
+            }),
+        )
+    }
+
+    pub fn refused(&self) -> u64 {
+        self.refused.load(Ordering::Relaxed)
+    }
+
+    fn allowed(&self, host: &str, port: u16) -> bool {
+        self.allow.iter().any(|e| e.host == host && e.port.is_none_or(|p| p == port))
+    }
+
+    /// Resolve once, judge every address, and connect to one of the addresses judged.
+    pub async fn dial(&self, host: &str, port: u16) -> Result<TcpStream, Refusal> {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let exempt = self.allowed(&host, port);
+        let ips = match parse_ip_literal(&host) {
+            Some(ip) => vec![ip],
+            None if !exempt && name_forbidden(&host) => return Err(self.refuse(&host, port)),
+            None => (self.resolve)(host.clone(), port).await.map_err(|_| Refusal::Unresolvable)?,
+        };
+        if ips.is_empty() {
+            return Err(Refusal::Unresolvable);
+        }
+        if !exempt && ips.iter().any(|&ip| ip_forbidden(ip)) {
+            return Err(self.refuse(&host, port));
+        }
+        for ip in ips {
+            if let Ok(s) = TcpStream::connect(SocketAddr::new(ip, port)).await {
+                return Ok(s);
+            }
+        }
+        Err(Refusal::Unreachable)
+    }
+
+    fn refuse(&self, host: &str, port: u16) -> Refusal {
+        self.refused.fetch_add(1, Ordering::Relaxed);
+        // Host and port only: the path and query of a URL can carry secrets.
+        eprintln!("egress refused host={host:?} port={port}");
+        Refusal::Forbidden
+    }
+
+    pub async fn serve(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
+        loop {
+            let (sock, _) = listener.accept().await?;
+            let me = self.clone();
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(sock), service_fn(move |r| me.clone().handle(r)))
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    }
+
+    async fn handle(self: Arc<Self>, mut req: Request<Incoming>) -> Result<Response<Body>, hyper::Error> {
+        if req.method() == Method::CONNECT {
+            let Some((host, port)) = authority(req.uri(), 443) else { return Ok(reply(StatusCode::BAD_REQUEST, "bad target")) };
+            let upstream = match self.dial(&host, port).await {
+                Ok(s) => s,
+                Err(r) => return Ok(refusal(r)),
+            };
+            tokio::spawn(async move {
+                if let Ok(client) = hyper::upgrade::on(&mut req).await {
+                    let (mut c, mut u) = (TokioIo::new(client), upstream);
+                    let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
+                }
+            });
+            return Ok(reply(StatusCode::OK, ""));
+        }
+
+        if req.uri().scheme_str() != Some("http") {
+            return Ok(reply(StatusCode::BAD_REQUEST, "this is a proxy: send absolute http:// URIs or CONNECT"));
+        }
+        let Some((host, port)) = authority(req.uri(), 80) else { return Ok(reply(StatusCode::BAD_REQUEST, "bad target")) };
+        let upstream = match self.dial(&host, port).await {
+            Ok(s) => s,
+            Err(r) => return Ok(refusal(r)),
+        };
+        let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(upstream)).await {
+            Ok(x) => x,
+            Err(_) => return Ok(refusal(Refusal::Unreachable)),
+        };
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+
+        let upgrade = req.headers().contains_key(UPGRADE);
+        let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
+        let (mut parts, body) = req.into_parts();
+        let host_header = parts.uri.authority().map(|a| a.as_str().to_string()).unwrap_or_default();
+        parts.uri = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/").parse::<Uri>().unwrap_or_default();
+        for h in ["proxy-connection", "proxy-authorization", "proxy-authenticate"] {
+            parts.headers.remove(HeaderName::from_static(h));
+        }
+        if let Ok(v) = HeaderValue::from_str(&host_header) {
+            parts.headers.insert(HOST, v);
+        }
+        let mut out = match sender.send_request(Request::from_parts(parts, body)).await {
+            Ok(r) => r,
+            Err(_) => return Ok(refusal(Refusal::Unreachable)),
+        };
+        if upgrade && out.status() == StatusCode::SWITCHING_PROTOCOLS {
+            let server_upgrade = hyper::upgrade::on(&mut out);
+            let (mut parts, _) = out.into_parts();
+            parts.headers.remove(CONTENT_LENGTH);
+            tokio::spawn(async move {
+                if let (Ok(c), Ok(s)) = (client_upgrade.unwrap().await, server_upgrade.await) {
+                    let (mut c, mut s) = (TokioIo::new(c), TokioIo::new(s));
+                    let _ = tokio::io::copy_bidirectional(&mut c, &mut s).await;
+                }
+            });
+            return Ok(Response::from_parts(parts, empty()));
+        }
+        Ok(out.map(|b| b.boxed()))
+    }
+}
+
+fn authority(uri: &Uri, default_port: u16) -> Option<(String, u16)> {
+    let a = uri.authority()?;
+    Some((a.host().to_string(), a.port_u16().unwrap_or(default_port)))
+}
+
+fn empty() -> Body {
+    Full::new(Bytes::new()).map_err(|n| match n {}).boxed()
+}
+
+fn reply(code: StatusCode, msg: &'static str) -> Response<Body> {
+    let mut r = Response::new(Full::new(Bytes::from(msg)).map_err(|n| match n {}).boxed());
+    *r.status_mut() = code;
+    r
+}
+
+fn refusal(r: Refusal) -> Response<Body> {
+    match r {
+        Refusal::Forbidden => reply(StatusCode::FORBIDDEN, "egress refused"),
+        Refusal::Unresolvable | Refusal::Unreachable => reply(StatusCode::BAD_GATEWAY, "egress could not connect"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn forbids_every_non_public_class() {
+        for a in [
+            "127.0.0.1", "127.9.9.9", "0.0.0.0", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1",
+            "169.254.169.254", "169.254.0.1", "100.64.0.1", "100.127.255.255", "224.0.0.1", "255.255.255.255",
+            "192.0.2.1", "198.18.0.1", "240.0.0.1", "0.1.2.3", "::1", "::", "fc00::1", "fd12::1", "fe80::1",
+            "ff02::1", "2001:db8::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:169.254.169.254",
+            "::ffff:7f00:1", "::127.0.0.1", "64:ff9b::a00:1", "2002:7f00:1::",
+        ] {
+            assert!(ip_forbidden(ip(a)), "{a} must be refused");
+        }
+    }
+
+    #[test]
+    fn allows_public_addresses() {
+        for a in [
+            "8.8.8.8", "1.1.1.1", "93.184.216.34", "172.32.0.1", "100.128.0.1", "100.63.255.255",
+            "2606:4700:4700::1111", "::ffff:8.8.8.8", "64:ff9b::808:808",
+        ] {
+            assert!(!ip_forbidden(ip(a)), "{a} must pass");
+        }
+    }
+
+    #[test]
+    fn legacy_notations_resolve_to_the_address_they_mean() {
+        for (h, want) in [
+            ("2130706433", "127.0.0.1"),
+            ("0x7f000001", "127.0.0.1"),
+            ("0x7f.1", "127.0.0.1"),
+            ("0177.0.0.1", "127.0.0.1"),
+            ("127.1", "127.0.0.1"),
+            ("[::1]", "::1"),
+            ("0xa9fea9fe", "169.254.169.254"),
+            ("3232235777", "192.168.1.1"),
+        ] {
+            let got = parse_ip_literal(h).unwrap_or_else(|| panic!("{h}"));
+            assert_eq!(got, ip(want), "{h}");
+            assert!(ip_forbidden(got), "{h}");
+        }
+        assert_eq!(parse_ip_literal("example.com"), None);
+        assert_eq!(parse_ip_literal("1.2.3.4.5"), None);
+        assert_eq!(parse_ip_literal("256.1.1.1"), None);
+        assert_eq!(parse_ip_literal("0x1ffffffff"), None);
+    }
+
+    #[test]
+    fn names_that_stay_inside_are_refused() {
+        for n in ["chromium", "lightpanda", "localhost", "a.localhost", "db.internal", "printer.local", "x.", "", "LOCALHOST."] {
+            assert!(name_forbidden(n), "{n:?}");
+        }
+        for n in ["example.com", "a.b.example.org", "localhost.example.com"] {
+            assert!(!name_forbidden(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn port_and_switch() {
+        assert_eq!(port_from_env(None, None), Ok(Some(DEFAULT_PORT)));
+        assert_eq!(port_from_env(None, Some("9300")), Ok(Some(9300)));
+        assert!(port_from_env(None, Some("x")).is_err());
+        assert_eq!(port_from_env(Some("off"), Some("x")), Ok(None));
+        assert!(![9222, 9223, 9224].contains(&DEFAULT_PORT));
+    }
+
+    /// Resolver that answers from a table and counts lookups.
+    fn table(entries: &[(&str, &str)]) -> (ResolveFn, Arc<Mutex<u32>>) {
+        let map: HashMap<String, Vec<IpAddr>> = entries
+            .iter()
+            .fold(HashMap::new(), |mut m, (h, a)| {
+                m.entry(h.to_string()).or_default().push(ip(a));
+                m
+            });
+        let calls = Arc::new(Mutex::new(0));
+        let c = calls.clone();
+        let f: ResolveFn = Box::new(move |h, _| {
+            *c.lock().unwrap() += 1;
+            let r = map.get(&h).cloned().ok_or_else(|| io::Error::other("nx"));
+            Box::pin(async move { r })
+        });
+        (f, calls)
+    }
+
+    async fn proxy(allow: &str, resolve: ResolveFn) -> (Arc<Egress>, SocketAddr) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let e = Arc::new(Egress::new(allow, resolve));
+        tokio::spawn(e.clone().serve(l));
+        (e, addr)
+    }
+
+    async fn head(s: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        while !buf.ends_with(b"\r\n\r\n") {
+            let mut b = [0u8; 1];
+            if s.read(&mut b).await.unwrap() == 0 {
+                break;
+            }
+            buf.push(b[0]);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    async fn echo_listener() -> (TcpListener, u16) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p = l.local_addr().unwrap().port();
+        (l, p)
+    }
+
+    #[tokio::test]
+    async fn connect_to_loopback_is_refused_and_never_dialled() {
+        let (target, port) = echo_listener().await;
+        let (e, addr) = proxy("", table(&[]).0).await;
+        for host in ["127.0.0.1", "localhost", "2130706433", "[::1]"] {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            c.write_all(format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").as_bytes()).await.unwrap();
+            let h = head(&mut c).await;
+            assert!(h.starts_with("HTTP/1.1 403"), "{host}: {h}");
+        }
+        assert_eq!(e.refused(), 4);
+        let dialled = tokio::time::timeout(std::time::Duration::from_millis(200), target.accept()).await;
+        assert!(dialled.is_err(), "the proxy opened a connection to a refused target");
+    }
+
+    #[tokio::test]
+    async fn refusal_body_names_no_address() {
+        let (_e, addr) = proxy("", table(&[]).0).await;
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"CONNECT 169.254.169.254:80 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut all = String::new();
+        c.read_to_string(&mut all).await.ok();
+        assert!(all.starts_with("HTTP/1.1 403") && !all.contains("169.254"), "{all}");
+    }
+
+    #[tokio::test]
+    async fn names_resolving_to_private_addresses_are_refused() {
+        let (resolve, calls) = table(&[
+            ("rebind.test", "10.0.0.5"),
+            ("meta.test", "169.254.169.254"),
+            ("mixed.test", "93.184.216.34"),
+            ("mixed.test", "192.168.1.9"),
+            ("mapped.test", "::ffff:127.0.0.1"),
+        ]);
+        let (e, addr) = proxy("", resolve).await;
+        for host in ["rebind.test", "meta.test", "mixed.test", "mapped.test"] {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            c.write_all(format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n").as_bytes()).await.unwrap();
+            assert!(head(&mut c).await.starts_with("HTTP/1.1 403"), "{host}");
+        }
+        assert_eq!(e.refused(), 4);
+        assert_eq!(*calls.lock().unwrap(), 4, "one lookup per request");
+    }
+
+    #[tokio::test]
+    async fn allow_listed_name_is_tunnelled_end_to_end_with_one_lookup() {
+        let (target, port) = echo_listener().await;
+        tokio::spawn(async move {
+            let (mut s, _) = target.accept().await.unwrap();
+            let mut b = [0u8; 5];
+            s.read_exact(&mut b).await.unwrap();
+            s.write_all(&b).await.unwrap();
+        });
+        let (resolve, calls) = table(&[("fixture.test", "127.0.0.1")]);
+        let (e, addr) = proxy(&format!("fixture.test:{port}"), resolve).await;
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(format!("CONNECT fixture.test:{port} HTTP/1.1\r\nHost: fixture.test:{port}\r\n\r\n").as_bytes()).await.unwrap();
+        assert!(head(&mut c).await.starts_with("HTTP/1.1 200"));
+        c.write_all(b"hello").await.unwrap();
+        let mut b = [0u8; 5];
+        c.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"hello");
+        assert_eq!(e.refused(), 0);
+        assert_eq!(*calls.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn allow_list_is_exact_on_name_and_port() {
+        let (resolve, _) = table(&[("fixture.test", "127.0.0.1"), ("other.test", "127.0.0.1"), ("sub.fixture.test", "127.0.0.1")]);
+        let (e, addr) = proxy("fixture.test:8080", resolve).await;
+        for target in ["fixture.test:9999", "other.test:8080", "sub.fixture.test:8080"] {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            c.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes()).await.unwrap();
+            assert!(head(&mut c).await.starts_with("HTTP/1.1 403"), "{target}");
+        }
+        assert_eq!(e.refused(), 3);
+    }
+
+    #[tokio::test]
+    async fn plain_http_is_rewritten_and_websocket_upgrade_is_spliced() {
+        let (target, port) = echo_listener().await;
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = target.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let h = head(&mut s).await;
+                    if h.starts_with("GET /ws ") {
+                        assert!(h.contains(&format!("host: fixture.test:{}", s.local_addr().unwrap().port())) || h.to_lowercase().contains("host: fixture.test"), "{h}");
+                        s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
+                        let mut b = [0u8; 4];
+                        s.read_exact(&mut b).await.unwrap();
+                        s.write_all(&b).await.unwrap();
+                    } else {
+                        assert!(h.starts_with("GET /x?y=1 HTTP/1.1"), "{h}");
+                        assert!(!h.to_lowercase().contains("proxy-connection"), "{h}");
+                        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
+                    }
+                });
+            }
+        });
+        let (resolve, _) = table(&[("fixture.test", "127.0.0.1")]);
+        let (_e, addr) = proxy("fixture.test", resolve).await;
+
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(format!("GET http://fixture.test:{port}/x?y=1 HTTP/1.1\r\nHost: fixture.test:{port}\r\nProxy-Connection: keep-alive\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut all = String::new();
+        c.read_to_string(&mut all).await.unwrap();
+        assert!(all.starts_with("HTTP/1.1 200") && all.ends_with("ok"), "{all}");
+
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(format!("GET http://fixture.test:{port}/ws HTTP/1.1\r\nHost: fixture.test:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").as_bytes()).await.unwrap();
+        assert!(head(&mut c).await.starts_with("HTTP/1.1 101"));
+        c.write_all(b"ping").await.unwrap();
+        let mut b = [0u8; 4];
+        c.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"ping");
+    }
+
+    #[tokio::test]
+    async fn plain_http_to_a_private_name_is_refused() {
+        let (resolve, _) = table(&[("intranet.test", "10.0.0.1")]);
+        let (e, addr) = proxy("", resolve).await;
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"GET http://intranet.test/ HTTP/1.1\r\nHost: intranet.test\r\n\r\n").await.unwrap();
+        assert!(head(&mut c).await.starts_with("HTTP/1.1 403"));
+        assert_eq!(e.refused(), 1);
+    }
+}

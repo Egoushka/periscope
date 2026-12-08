@@ -77,6 +77,16 @@ No agent-supplied or page-initiated request may reach a non-public address or a 
 - Local development and tests only: `PERISCOPE_ALLOW_PRIVATE_HOSTS` is a comma list of `host[:port]` exempt from these rules. Default empty.
 - The page filter refuses `localhost`, `*.localhost`, loopback literals in every notation, and the engine service names; on Chromium-family engines it does not see WebSocket upgrades, and Firefox has no page filter (the egress proxy closes both).
 
+## Exit proxy
+
+`periscope-engined` runs a forward HTTP proxy on `127.0.0.1:${PERISCOPE_EGRESS_PORT}` (default 9225) and starts the engine so every TCP connection it makes goes through it: plain http (WebSocket upgrades included) and `CONNECT` tunnels for https and wss. Chromium gets `--proxy-server` and `--proxy-bypass-list=<-loopback>`, Firefox `network.proxy.*` prefs in the profile's `user.js` (including `allow_hijacking_localhost`), Lightpanda `--http-proxy`, moli the `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` variables. The proxy binds before the engine starts; if it cannot bind, the container exits.
+
+- Per request the proxy resolves the host itself, refuses if any resolved address is non-public (same classes as Network boundary, IP literals in decimal, hex and octal notation included), and connects to an address it checked: one lookup, so DNS rebinding cannot swap the target. Names without a dot and `localhost`, `*.localhost`, `*.internal`, `*.local` are refused before resolution.
+- A refusal is `403` with a body that names no address. Only host and port are logged, never a URL. `GET /stats` on :9223 adds `egress` (bool) and `egressRefused` (count since start).
+- `PERISCOPE_EGRESS_ALLOW`: comma list of `host` or `host:port`, exact match, exempt from the address and name checks (tests reach the fixture as `host.docker.internal`; self-hosters list their own services). Default empty.
+- `PERISCOPE_EGRESS=off` disables the proxy and starts engines unproxied, with a warning in the log.
+- Scope: TCP only. UDP (WebRTC, QUIC) does not pass through an HTTP proxy, so the container's network policy must still block it. moli and lightpanda take `--http-proxy` (checked on the pinned binaries); whether each sends every connection through it is proven only by the real-engine tests.
+
 ## Engine boundary
 
 - Token: `PERISCOPE_ENGINE_TOKEN` is set on the control plane and every engine. `periscope-engined` requires `Authorization: Bearer <token>` on :9222 (discovery and WebSocket upgrade, after the Origin/Host checks) and on `/stats`; the header is not forwarded to the browser. `/healthz` on :9223 stays open. Without a token the engine refuses to start unless `PERISCOPE_ENGINE_INSECURE=1` (local and e2e only).

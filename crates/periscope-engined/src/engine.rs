@@ -8,6 +8,42 @@ pub struct Launch {
     pub args: Vec<String>,
     /// Directory that must be empty and exist before launch.
     pub profile_dir: Option<String>,
+    /// Written to `user.js` in the profile after it is created (Firefox reads its proxy prefs there).
+    pub user_js: Option<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// Every browser connection goes to the exit proxy, loopback included. Chromium's implicit
+/// bypass of loopback is subtracted with `<-loopback>`, Firefox needs `allow_hijacking_localhost`.
+fn proxy_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
+fn firefox_prefs(port: u16) -> String {
+    let mut s = String::new();
+    for (k, v) in [
+        ("network.proxy.type", "1".to_string()),
+        ("network.proxy.http", "\"127.0.0.1\"".into()),
+        ("network.proxy.http_port", port.to_string()),
+        ("network.proxy.ssl", "\"127.0.0.1\"".into()),
+        ("network.proxy.ssl_port", port.to_string()),
+        ("network.proxy.no_proxies_on", "\"\"".into()),
+        ("network.proxy.allow_hijacking_localhost", "true".into()),
+        ("network.proxy.failover_direct", "false".into()),
+    ] {
+        s.push_str(&format!("user_pref(\"{k}\", {v});\n"));
+    }
+    s
+}
+
+/// The engines that take no flag get the conventional variables, which libcurl-style clients read.
+fn proxy_env(port: u16) -> Vec<(String, String)> {
+    let u = proxy_url(port);
+    ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]
+        .into_iter()
+        .map(|k| (k.to_string(), u.clone()))
+        .chain([("NO_PROXY".to_string(), String::new()), ("no_proxy".to_string(), String::new())])
+        .collect()
 }
 
 /// Engines that speak WebDriver BiDi allow a single session, and a client that vanishes without
@@ -17,7 +53,7 @@ pub fn restart_after_client_loss(engine: &str) -> bool {
     matches!(engine, "firefox")
 }
 
-pub fn launch(engine: &str, bin: Option<&str>, scratch: &Path) -> Result<Launch, String> {
+pub fn launch(engine: &str, bin: Option<&str>, scratch: &Path, egress: Option<u16>) -> Result<Launch, String> {
     let port = ENGINE_PORT.to_string();
     let profile = |name: &str| scratch.join(name).to_string_lossy().into_owned();
     Ok(match engine {
@@ -33,9 +69,16 @@ pub fn launch(engine: &str, bin: Option<&str>, scratch: &Path) -> Result<Launch,
                     "--disable-gpu".into(),
                     "--disable-dev-shm-usage".into(),
                     format!("--user-data-dir={dir}"),
-                    "about:blank".into(),
-                ],
+                ]
+                .into_iter()
+                .chain(egress.into_iter().flat_map(|p| {
+                    [format!("--proxy-server={}", proxy_url(p)), "--proxy-bypass-list=<-loopback>".to_string()]
+                }))
+                .chain(["about:blank".to_string()])
+                .collect(),
                 profile_dir: Some(dir),
+                user_js: None,
+                env: vec![],
             }
         }
         "firefox" => {
@@ -55,6 +98,8 @@ pub fn launch(engine: &str, bin: Option<&str>, scratch: &Path) -> Result<Launch,
                     "*".into(),
                 ],
                 profile_dir: Some(dir),
+                user_js: egress.map(firefox_prefs),
+                env: vec![],
             }
         }
         "moli" => Launch {
@@ -63,8 +108,11 @@ pub fn launch(engine: &str, bin: Option<&str>, scratch: &Path) -> Result<Launch,
                 .map(String::from)
                 .into_iter()
                 .chain([port])
+                .chain(egress.into_iter().flat_map(|p| ["--http-proxy".to_string(), proxy_url(p)]))
                 .collect(),
             profile_dir: None,
+            user_js: None,
+            env: egress.map(proxy_env).unwrap_or_default(),
         },
         "lightpanda" => Launch {
             program: bin.unwrap_or("lightpanda").into(),
@@ -72,8 +120,11 @@ pub fn launch(engine: &str, bin: Option<&str>, scratch: &Path) -> Result<Launch,
                 .map(String::from)
                 .into_iter()
                 .chain([port])
+                .chain(egress.into_iter().flat_map(|p| ["--http-proxy".to_string(), proxy_url(p)]))
                 .collect(),
             profile_dir: None,
+            user_js: None,
+            env: egress.map(proxy_env).unwrap_or_default(),
         },
         other => return Err(format!("unknown ENGINE {other:?} (chromium|firefox|moli|lightpanda)")),
     })
@@ -86,7 +137,7 @@ mod tests {
     #[test]
     fn each_engine_binds_loopback_9224() {
         for e in ["chromium", "firefox", "moli", "lightpanda"] {
-            let l = launch(e, None, Path::new("/tmp/x")).unwrap();
+            let l = launch(e, None, Path::new("/tmp/x"), None).unwrap();
             assert!(l.args.iter().any(|a| a.contains("9224")), "{e}");
         }
     }
@@ -101,11 +152,38 @@ mod tests {
 
     #[test]
     fn bin_override_and_profile() {
-        let l = launch("chromium", Some("/opt/hs"), Path::new("/s")).unwrap();
+        let l = launch("chromium", Some("/opt/hs"), Path::new("/s"), None).unwrap();
         assert_eq!(l.program, "/opt/hs");
         assert_eq!(l.profile_dir.as_deref(), Some("/s/chromium-profile"));
         assert!(l.args.contains(&"--user-data-dir=/s/chromium-profile".to_string()));
-        assert!(launch("lightpanda", None, Path::new("/s")).unwrap().args.starts_with(&["serve".into()]));
-        assert!(launch("netscape", None, Path::new("/s")).is_err());
+        assert!(launch("lightpanda", None, Path::new("/s"), None).unwrap().args.starts_with(&["serve".into()]));
+        assert!(launch("netscape", None, Path::new("/s"), None).is_err());
+    }
+
+    #[test]
+    fn every_engine_is_pointed_at_the_exit_proxy_and_off_means_untouched() {
+        let s = Path::new("/s");
+        let c = launch("chromium", None, s, Some(9225)).unwrap();
+        assert!(c.args.contains(&"--proxy-server=http://127.0.0.1:9225".to_string()));
+        assert!(c.args.contains(&"--proxy-bypass-list=<-loopback>".to_string()));
+        assert_eq!(c.args.last().map(String::as_str), Some("about:blank"));
+        let f = launch("firefox", None, s, Some(9225)).unwrap().user_js.unwrap();
+        for want in [
+            "user_pref(\"network.proxy.type\", 1);",
+            "user_pref(\"network.proxy.http_port\", 9225);",
+            "user_pref(\"network.proxy.ssl_port\", 9225);",
+            "user_pref(\"network.proxy.allow_hijacking_localhost\", true);",
+            "user_pref(\"network.proxy.no_proxies_on\", \"\");",
+        ] {
+            assert!(f.contains(want), "{want}");
+        }
+        let l = launch("lightpanda", None, s, Some(9225)).unwrap();
+        assert!(l.args.windows(2).any(|w| w == ["--http-proxy", "http://127.0.0.1:9225"]));
+        assert!(launch("moli", None, s, Some(9225)).unwrap().env.contains(&("HTTPS_PROXY".into(), "http://127.0.0.1:9225".into())));
+        for e in ["chromium", "firefox", "moli", "lightpanda"] {
+            let l = launch(e, None, s, None).unwrap();
+            assert!(l.user_js.is_none() && l.env.is_empty(), "{e}");
+            assert!(!l.args.iter().any(|a| a.contains("proxy")), "{e}");
+        }
     }
 }
