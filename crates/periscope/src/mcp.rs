@@ -80,6 +80,11 @@ pub struct SnapshotP {
     pub session: String,
     /// Return the whole page instead of a diff.
     pub full: Option<bool>,
+    /// Read only the subtree under this element ref (for example `e12`) instead of the whole page.
+    #[serde(rename = "ref")]
+    pub reference: Option<String>,
+    /// With `ref`: how many levels below it to include (0 = the element alone). Default: all.
+    pub depth: Option<u32>,
 }
 #[derive(Deserialize, JsonSchema)]
 pub struct ClickP {
@@ -162,29 +167,73 @@ impl Mcp {
         Self::tool_router().list_all().into_iter().map(|t| t.name.to_string()).collect()
     }
 
+    /// Adds the token estimate for this result and the running total for the page. The estimate
+    /// is bytes/4 of the text and image data, excluding this line; it is not a tokenizer count.
+    fn metered(&self, id: &str, url: &str, mut blocks: Vec<ContentBlock>) -> Vec<ContentBlock> {
+        let bytes: usize = serde_json::to_value(&blocks)
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .map(|a| a.iter().map(|b| ["text", "data"].iter().filter_map(|k| b.get(k).and_then(|x| x.as_str())).map(str::len).sum::<usize>()).sum())
+            .unwrap_or(0);
+        let (t, page) = self.m.meter(id, url, bytes);
+        blocks.push(ContentBlock::text(format!("tokens: ~{t} (estimate, bytes/4); page total: ~{page}")));
+        blocks
+    }
+
     /// Page text for the agent: URL line outside, content inside the untrusted wrapper.
     /// Diff when the page stayed on the same URL and the diff is shorter than the whole page.
-    async fn view(&self, id: &str, full: bool) -> Out {
+    /// With `scope` (ref, depth) only that subtree is shown and diffed.
+    async fn view(&self, id: &str, full: bool, scope: Option<(&str, Option<u32>)>) -> Out {
         let page = self.m.page(id).await.map_err(mgr)?;
         let url = page.url().await.map_err(|e| e.to_string())?;
         if self.m.is_blocked(id, &url).await.map_err(mgr)? {
-            return Ok(text(WITHHELD_NOTICE));
+            return Ok(self.metered(id, &url, text(WITHHELD_NOTICE)));
         }
-        let whole = page.snapshot_text().await.map_err(|e| e.to_string())?;
         let next = page.snapshot().await.ok();
+        let whole = match scope {
+            None => page.snapshot_text().await.map_err(|e| e.to_string())?,
+            Some((r, d)) => next
+                .as_ref()
+                .and_then(|n| n.subtree(r, d))
+                .ok_or_else(|| format!("unknown ref {r}: it is not on the page now; take a full snapshot for current refs"))?
+                .text(),
+        };
         let mut prev = self.prev.lock().await;
         let body = match (full, prev.get(id), &next) {
             (false, Some(p), Some(n)) if p.url == n.url => {
-                let d = snapshot_diff(p, n);
-                if d.len() < whole.len() { format!("changes since the last snapshot:\n{d}") } else { whole }
+                let d = match scope {
+                    None => Some(snapshot_diff(p, n)),
+                    Some((r, dp)) => match (p.subtree(r, dp), n.subtree(r, dp)) {
+                        (Some(ps), Some(ns)) => Some(snapshot_diff(&ps, &ns)),
+                        _ => None,
+                    },
+                };
+                match d {
+                    Some(d) if d.len() < whole.len() => format!("changes since the last snapshot:\n{d}"),
+                    _ => whole,
+                }
             }
             _ => whole,
         };
-        match next {
-            Some(n) => prev.insert(id.to_string(), n),
-            None => prev.remove(id),
-        };
-        Ok(text(format!("url: {url}\n{}", wrap_untrusted(&body))))
+        match (scope, next) {
+            (None, Some(n)) => {
+                prev.insert(id.to_string(), n);
+            }
+            (None, None) => {
+                prev.remove(id);
+            }
+            // Splice the fresh subtree into the stored page so later full diffs stay correct.
+            (Some((r, _)), Some(n)) => {
+                if let (Some(p), Some(sub)) = (prev.get_mut(id).filter(|p| p.url == n.url), n.subtree(r, None)) {
+                    if let Some(range) = p.subtree_range(r) {
+                        let base = p.nodes[range.start].depth;
+                        p.nodes.splice(range, sub.nodes.into_iter().map(|x| periscope_driver::Node { depth: x.depth + base, ..x }));
+                    }
+                }
+            }
+            (Some(_), None) => {}
+        }
+        Ok(self.metered(id, &url, text(format!("url: {url}\n{}", wrap_untrusted(&body)))))
     }
 
     async fn after_write(&self, id: &str, c: &Caller, tool: &str, summary: &str, r: Out) -> Out {
@@ -205,7 +254,8 @@ impl Mcp {
             .open(OpenRequest { engine: p.engine.unwrap_or_else(|| "auto".into()), profile: p.profile, purpose: p.purpose, policy, driver: Driver::Agent, actor: c.actor.clone() })
             .await
             .map_err(mgr)?;
-        Ok(text(format!("session: {}\nengine: {}\npolicy: {:?}\nstate: {:?}", v.id, v.engine, v.policy, v.state)))
+        let out = text(format!("session: {}\nengine: {}\npolicy: {:?}\nstate: {:?}", v.id, v.engine, v.policy, v.state));
+        Ok(self.metered(&v.id, "", out))
     }
 
     pub async fn navigate(&self, c: &Caller, p: NavigateP) -> Out {
@@ -219,7 +269,7 @@ impl Mcp {
                 }
                 _ => String::new(),
             };
-            let mut out = self.view(&p.session, false).await?;
+            let mut out = self.view(&p.session, false, None).await?;
             if !note.is_empty() {
                 out.insert(0, ContentBlock::text(note));
             }
@@ -232,13 +282,13 @@ impl Mcp {
     pub async fn snapshot(&self, c: &Caller, p: SnapshotP) -> Out {
         let _ = c;
         self.m.agent_page(&p.session).await.map_err(mgr)?;
-        self.view(&p.session, p.full.unwrap_or(false)).await
+        self.view(&p.session, p.full.unwrap_or(false), p.reference.as_deref().map(|r| (r, p.depth))).await
     }
 
     pub async fn click(&self, c: &Caller, p: ClickP) -> Out {
         let (page, policy) = self.m.agent_page(&p.session).await.map_err(mgr)?;
         let r = match guarded_click(&*page, policy, &p.reference).await {
-            Ok(()) => self.view(&p.session, false).await,
+            Ok(()) => self.view(&p.session, false, None).await,
             Err(e) => Err(guard(e)),
         };
         self.after_write(&p.session, c, "click", &p.reference, r).await
@@ -247,7 +297,7 @@ impl Mcp {
     pub async fn type_text(&self, c: &Caller, p: TypeP) -> Out {
         let (page, policy) = self.m.agent_page(&p.session).await.map_err(mgr)?;
         let r = match guarded_type(&*page, policy, &p.reference, &p.text).await {
-            Ok(()) => self.view(&p.session, false).await,
+            Ok(()) => self.view(&p.session, false, None).await,
             Err(e) => Err(guard(e)),
         };
         self.after_write(&p.session, c, "type", &summarize_type(&p.reference, &p.text), r).await
@@ -256,7 +306,7 @@ impl Mcp {
     pub async fn select(&self, c: &Caller, p: SelectP) -> Out {
         let (page, policy) = self.m.agent_page(&p.session).await.map_err(mgr)?;
         let r = match guarded_select(&*page, policy, &p.reference, &p.value).await {
-            Ok(()) => self.view(&p.session, false).await,
+            Ok(()) => self.view(&p.session, false, None).await,
             Err(e) => Err(guard(e)),
         };
         self.after_write(&p.session, c, "select", &format!("select in {}", p.reference), r).await
@@ -266,7 +316,7 @@ impl Mcp {
         let (page, policy) = self.m.agent_page(&p.session).await.map_err(mgr)?;
         let fields: Vec<(String, String)> = p.fields.into_iter().map(|f| (f.reference, f.value)).collect();
         let r = match guarded_fill(&*page, policy, &fields).await {
-            Ok(()) => self.view(&p.session, false).await,
+            Ok(()) => self.view(&p.session, false, None).await,
             Err(e) => Err(guard(e)),
         };
         self.after_write(&p.session, c, "fill_form", &summarize_fill(fields.len()), r).await
@@ -276,11 +326,11 @@ impl Mcp {
         let (page, _) = self.m.agent_page(&p.session).await.map_err(mgr)?;
         let url = page.url().await.map_err(|e| e.to_string())?;
         if self.m.is_blocked(&p.session, &url).await.map_err(mgr)? {
-            return Ok(text(WITHHELD_NOTICE));
+            return Ok(self.metered(&p.session, &url, text(WITHHELD_NOTICE)));
         }
         let png = downscale_png(self.m.screenshot(&p.session).await.map_err(mgr)?);
         let _ = self.m.record(&p.session, &c.actor, "screenshot", "screenshot", "ok").await;
-        Ok(vec![ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(png), "image/png")])
+        Ok(self.metered(&p.session, &url, vec![ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(png), "image/png")]))
     }
 
     pub async fn wait_for(&self, c: &Caller, p: WaitP) -> Out {
@@ -307,7 +357,7 @@ impl Mcp {
         if !found {
             return Err("timed out waiting; the page did not show it".into());
         }
-        self.view(&p.session, false).await
+        self.view(&p.session, false, None).await
     }
 
     /// One tab per session: the engine drivers hold a single page.
@@ -316,13 +366,13 @@ impl Mcp {
         let (page, _) = self.m.agent_page(&p.session).await.map_err(mgr)?;
         let url = page.url().await.map_err(|e| e.to_string())?;
         let title = page.snapshot().await.map(|s| s.title).unwrap_or_default();
-        Ok(text(format!("1 tab (active)\nurl: {url}\n{}", wrap_untrusted(&title))))
+        Ok(self.metered(&p.session, &url, text(format!("1 tab (active)\nurl: {url}\n{}", wrap_untrusted(&title)))))
     }
 
     pub async fn back(&self, c: &Caller, p: SessionP) -> Out {
         let (page, _) = self.m.agent_page(&p.session).await.map_err(mgr)?;
         let r = match page.back().await {
-            Ok(()) => self.view(&p.session, false).await,
+            Ok(()) => self.view(&p.session, false, None).await,
             Err(e) => Err(e.to_string()),
         };
         self.after_write(&p.session, c, "back", "back", r).await
@@ -348,10 +398,10 @@ impl Mcp {
         let page = self.m.page(&p.session).await.map_err(mgr)?;
         let url = page.url().await.map_err(|e| e.to_string())?;
         if is_sensitive_reason(&p.reason) {
-            return Ok(text(format!("The person handed the session back. Page content is withheld because the reason was sensitive.\nurl: {}", origin_path(&url))));
+            return Ok(self.metered(&p.session, &url, text(format!("The person handed the session back. Page content is withheld because the reason was sensitive.\nurl: {}", origin_path(&url)))));
         }
         let mut out = vec![ContentBlock::text("The person handed the session back.")];
-        out.extend(self.view(&p.session, true).await?);
+        out.extend(self.view(&p.session, true, None).await?);
         Ok(out)
     }
 
@@ -382,7 +432,7 @@ impl Mcp {
     async fn t_navigate(&self, Parameters(p): Parameters<NavigateP>, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
         Ok(done(Mcp::navigate(self, &caller(&ctx)?, p).await))
     }
-    #[tool(name = "snapshot", description = "The page as a tree with element refs. By default only what changed since the last snapshot; full=true returns everything.")]
+    #[tool(name = "snapshot", description = "The page as a tree with element refs. By default only what changed since the last snapshot; full=true returns everything. ref (with optional depth) returns only that element's subtree: cheaper than the whole page.")]
     async fn t_snapshot(&self, Parameters(p): Parameters<SnapshotP>, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, ErrorData> {
         Ok(done(Mcp::snapshot(self, &caller(&ctx)?, p).await))
     }
@@ -513,29 +563,33 @@ mod tests {
     use crate::profiles::ProfileStore;
     use crate::registry::{CostBook, Engine, Registry};
 
-    struct Host;
+    struct Host(Vec<Node>);
     #[async_trait]
     impl ContextHost for Host {
         async fn new_page(&self, _s: Option<&periscope_driver::StorageState>) -> DriverResult<Box<dyn PageDriver>> {
-            let input = |r: &str, ty: &str| Node { reference: Some(r.into()), tag: "input".into(), input_type: Some(ty.into()), role: "textbox".into(), ..Default::default() };
-            Ok(Box::new(page_with(vec![input("e1", "text"), input("e2", "password")])))
+            Ok(Box::new(page_with(self.0.clone())))
         }
         async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)> {
             Ok((None, None))
         }
     }
-    struct Conn;
+    struct Conn(Vec<Node>);
     #[async_trait]
     impl Connector for Conn {
         async fn host(&self, _e: Engine) -> DriverResult<Arc<dyn ContextHost>> {
-            Ok(Arc::new(Host))
+            Ok(Arc::new(Host(self.0.clone())))
         }
     }
 
     fn setup() -> (Arc<Manager>, Mcp, tempfile::TempDir) {
+        let input = |r: &str, ty: &str| Node { reference: Some(r.into()), tag: "input".into(), input_type: Some(ty.into()), role: "textbox".into(), ..Default::default() };
+        setup_with(vec![input("e1", "text"), input("e2", "password")])
+    }
+
+    fn setup_with(nodes: Vec<Node>) -> (Arc<Manager>, Mcp, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let vars = HashMap::from([("PERISCOPE_ENGINE_CHROMIUM".to_string(), "http://chromium:9222".to_string())]);
-        let m = Arc::new(Manager::new(Arc::new(Registry::from_vars(&vars)), Arc::new(Conn), ProfileStore::new(dir.path(), None), CostBook::in_memory(), PathBuf::from(dir.path())));
+        let m = Arc::new(Manager::new(Arc::new(Registry::from_vars(&vars)), Arc::new(Conn(nodes)), ProfileStore::new(dir.path(), None), CostBook::in_memory(), PathBuf::from(dir.path())));
         (m.clone(), Mcp::new(m), dir)
     }
 
@@ -585,10 +639,69 @@ mod tests {
         let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
         let out = first_text(&mcp.navigate(&owner(), NavigateP { session: id.clone(), url: "https://a.test/".into() }).await.unwrap());
         assert!(out.contains("<untrusted-page-content>") && out.contains("e1"));
-        let again = first_text(&mcp.snapshot(&owner(), SnapshotP { session: id.clone(), full: None }).await.unwrap());
+        let again = first_text(&mcp.snapshot(&owner(), SnapshotP { session: id.clone(), full: None, reference: None, depth: None }).await.unwrap());
         assert!(again.contains("no changes") || again.contains("changes since"), "{again}");
-        let full = first_text(&mcp.snapshot(&owner(), SnapshotP { session: id, full: Some(true) }).await.unwrap());
+        let full = first_text(&mcp.snapshot(&owner(), SnapshotP { session: id, full: Some(true), reference: None, depth: None }).await.unwrap());
         assert!(full.contains("e1"));
+    }
+
+    fn tree() -> Vec<Node> {
+        let n = |r: &str, role: &str, depth: u32| Node { reference: Some(r.into()), role: role.into(), name: r.into(), depth, ..Default::default() };
+        vec![n("e1", "main", 0), n("e2", "table", 1), n("e3", "row", 2), n("e4", "cell", 3), n("e5", "row", 2), n("e6", "nav", 1), n("e7", "link", 2)]
+    }
+
+    async fn snap(mcp: &Mcp, id: &str, reference: Option<&str>, depth: Option<u32>, full: bool) -> Out {
+        mcp.snapshot(&owner(), SnapshotP { session: id.into(), full: Some(full), reference: reference.map(Into::into), depth }).await
+    }
+
+    #[tokio::test]
+    async fn scoped_snapshot_returns_only_the_subtree() {
+        let (_m, mcp, _d) = setup_with(tree());
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        let full = first_text(&snap(&mcp, &id, None, None, true).await.unwrap());
+        let scoped = first_text(&snap(&mcp, &id, Some("e2"), None, true).await.unwrap());
+        let count = |t: &str| (1..=7).filter(|i| t.contains(&format!("[ref=e{i}]"))).count();
+        assert_eq!(count(&full), 7);
+        assert_eq!(count(&scoped), 4, "{scoped}");
+        assert!(scoped.contains("[ref=e2]") && scoped.contains("[ref=e5]") && !scoped.contains("[ref=e1]") && !scoped.contains("[ref=e6]"), "{scoped}");
+        assert!(scoped.len() < full.len());
+        let shallow = first_text(&snap(&mcp, &id, Some("e2"), Some(1), true).await.unwrap());
+        assert_eq!(count(&shallow), 3, "{shallow}");
+        assert!(!shallow.contains("[ref=e4]"));
+    }
+
+    #[tokio::test]
+    async fn scoped_snapshot_unknown_ref_errors() {
+        let (_m, mcp, _d) = setup_with(tree());
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        let err = snap(&mcp, &id, Some("e99"), None, false).await.unwrap_err();
+        assert!(err.contains("unknown ref e99"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn scoped_diff_is_against_the_same_subtree() {
+        let (_m, mcp, _d) = setup_with(tree());
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        snap(&mcp, &id, None, None, false).await.unwrap();
+        let again = first_text(&snap(&mcp, &id, Some("e6"), None, false).await.unwrap());
+        assert!(again.contains("no changes") || again.contains("[ref=e6]"), "{again}");
+        // a full call afterwards must not report the untouched rest as removed
+        let after = first_text(&snap(&mcp, &id, None, None, false).await.unwrap());
+        assert!(!after.contains("- row"), "{after}");
+    }
+
+    #[tokio::test]
+    async fn every_result_carries_a_token_estimate_and_the_page_total_grows() {
+        let (_m, mcp, _d) = setup();
+        let opened = mcp.session_open(&owner(), open("act")).await.unwrap();
+        assert!(first_text(&opened).contains("tokens: ~"));
+        let id = session_id(&opened);
+        let nav = first_text(&mcp.navigate(&owner(), NavigateP { session: id.clone(), url: "https://a.test/".into() }).await.unwrap());
+        let total = |t: &str| -> u64 { let i = t.find("page total: ~").unwrap() + 13; t[i..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap() };
+        assert!(nav.contains("tokens: ~") && nav.contains("estimate"), "{nav}");
+        let first = total(&nav);
+        let second = total(&first_text(&mcp.snapshot(&owner(), SnapshotP { session: id, full: Some(true), reference: None, depth: None }).await.unwrap()));
+        assert!(first > 0 && second > first, "{first} then {second}");
     }
 
     #[tokio::test]

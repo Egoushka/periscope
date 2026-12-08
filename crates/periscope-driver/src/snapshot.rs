@@ -53,6 +53,28 @@ impl Snapshot {
         self.nodes.iter().find(|n| n.reference.as_deref() == Some(reference))
     }
 
+    /// Index range of the node with this ref and all its descendants. Nodes are a pre-order list,
+    /// so descendants are the following nodes that sit deeper.
+    pub fn subtree_range(&self, reference: &str) -> Option<std::ops::Range<usize>> {
+        let start = self.nodes.iter().position(|n| n.reference.as_deref() == Some(reference))?;
+        let d = self.nodes[start].depth;
+        let len = self.nodes[start + 1..].iter().take_while(|n| n.depth > d).count();
+        Some(start..start + 1 + len)
+    }
+
+    /// Only the subtree under `reference`, at most `depth` levels below it (`None` = all), with
+    /// the root at depth 0. Refs are unchanged. `None` when the ref is not in the snapshot.
+    pub fn subtree(&self, reference: &str, depth: Option<u32>) -> Option<Snapshot> {
+        let r = self.subtree_range(reference)?;
+        let base = self.nodes[r.start].depth;
+        let nodes = self.nodes[r]
+            .iter()
+            .filter(|n| depth.is_none_or(|d| n.depth - base <= d))
+            .map(|n| Node { depth: n.depth - base, ..n.clone() })
+            .collect();
+        Some(Snapshot { url: self.url.clone(), title: self.title.clone(), nodes })
+    }
+
     /// Compact tree: `- role "name" [ref=e1] [type=email] ...`, two spaces per depth level.
     pub fn text(&self) -> String {
         let mut out = String::new();

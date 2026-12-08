@@ -123,11 +123,31 @@ pub struct Manager {
     notify_url: Option<String>,
     public_url: Option<String>,
     sessions: Mutex<HashMap<String, Session>>,
+    /// Per session: the page URL the running token total belongs to, and the total.
+    tokens: std::sync::Mutex<HashMap<String, (String, u64)>>,
+}
+
+/// Rough token estimate: bytes / 4, rounded up. An estimate, not the model's tokenizer.
+pub fn estimate_tokens(bytes: usize) -> u64 {
+    bytes.div_ceil(4) as u64
 }
 
 impl Manager {
     pub fn new(registry: Arc<Registry>, connector: Arc<dyn Connector>, profiles: ProfileStore, costs: CostBook, data_dir: std::path::PathBuf) -> Self {
-        Self { registry, connector, profiles, costs: Mutex::new(costs), data_dir, notify_url: None, public_url: None, sessions: Mutex::new(HashMap::new()) }
+        Self { registry, connector, profiles, costs: Mutex::new(costs), data_dir, notify_url: None, public_url: None, sessions: Mutex::new(HashMap::new()), tokens: Default::default() }
+    }
+
+    /// Adds `bytes` to the session's running total for the page at `url` (a new URL starts a new
+    /// page). Returns (tokens for this result, total for this page), both estimates.
+    pub fn meter(&self, id: &str, url: &str, bytes: usize) -> (u64, u64) {
+        let t = estimate_tokens(bytes);
+        let mut m = self.tokens.lock().unwrap();
+        let e = m.entry(id.to_string()).or_default();
+        if e.0 != url {
+            *e = (url.to_string(), 0);
+        }
+        e.1 += t;
+        (t, e.1)
     }
 
     pub fn with_notify(mut self, notify_url: Option<String>, public_url: Option<String>) -> Self {
@@ -296,6 +316,7 @@ impl Manager {
             s.audit.record(actor, "profile_save", format!("saved as {name}"), "ok");
         }
         self.close_inner(&mut sessions, id, &format!("closed by {actor}")).await;
+        self.tokens.lock().unwrap().remove(id);
         Ok(())
     }
 

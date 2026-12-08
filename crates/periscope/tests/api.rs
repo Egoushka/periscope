@@ -346,3 +346,21 @@ async fn mcp_over_http_initialize_lists_tools_and_refuses_password_type() {
     assert!(v.to_string().contains("handoff"), "{v}");
     assert!(!r.shared[&Engine::Chromium].log.lock().unwrap().iter().any(|l| l.contains("type")));
 }
+
+#[tokio::test]
+async fn rest_snapshot_scopes_to_a_ref_and_meters_tokens() {
+    let r = chromium();
+    let n = |re: &str, depth: u32| Node { reference: Some(re.into()), role: "group".into(), name: re.into(), depth, ..Default::default() };
+    r.shared[&Engine::Chromium].snapshot.lock().unwrap().nodes = vec![n("e1", 0), n("e2", 1), n("e3", 2), n("e4", 1)];
+    let (_, v) = json(&r.state, "POST", "/api/sessions", Some(OWNER), Some(open_body("read"))).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    let uri = format!("/api/sessions/{id}/snapshot");
+    let (s, whole) = json(&r.state, "GET", &uri, Some(OWNER), None).await;
+    assert_eq!((s, whole["nodes"].as_u64()), (StatusCode::OK, Some(4)));
+    let (_, sub) = json(&r.state, "GET", &format!("{uri}?ref=e2"), Some(OWNER), None).await;
+    assert_eq!(sub["nodes"], 2);
+    assert!(sub["pageTokens"].as_u64().unwrap() > whole["pageTokens"].as_u64().unwrap());
+    let (_, shallow) = json(&r.state, "GET", &format!("{uri}?ref=e2&depth=0"), Some(OWNER), None).await;
+    assert_eq!(shallow["nodes"], 1);
+    assert_eq!(json(&r.state, "GET", &format!("{uri}?ref=nope"), Some(OWNER), None).await.0, StatusCode::NOT_FOUND);
+}

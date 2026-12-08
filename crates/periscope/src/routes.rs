@@ -95,6 +95,7 @@ pub fn router(st: AppState) -> Router {
         .route("/sessions/{id}/takeover", post(takeover))
         .route("/sessions/{id}/handback", post(handback))
         .route("/sessions/{id}/actions", get(actions))
+        .route("/sessions/{id}/snapshot", get(snapshot))
         .route("/sessions/{id}/screenshot", get(screenshot))
         .route("/sessions/{id}/live", get(live))
         .route("/profiles", get(list_profiles))
@@ -181,6 +182,36 @@ async fn handback(State(st): State<AppState>, Extension(c): Extension<Caller>, P
 
 async fn actions(State(st): State<AppState>, Path(id): Path<String>) -> Res<Json<serde_json::Value>> {
     Ok(Json(json!(st.manager.actions(&id).await?)))
+}
+
+#[derive(Deserialize)]
+struct SnapshotQuery {
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+    depth: Option<u32>,
+}
+
+/// The page tree, whole or only the subtree under `ref` (to `depth` levels). Never a diff.
+async fn snapshot(State(st): State<AppState>, Path(id): Path<String>, Query(q): Query<SnapshotQuery>) -> Res<Json<serde_json::Value>> {
+    let page = st.manager.page(&id).await?;
+    let url = page.url().await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    if st.manager.is_blocked(&id, &url).await? {
+        return Err(ApiError(StatusCode::FORBIDDEN, "the page is withheld from the agent".into()));
+    }
+    let snap = page.snapshot().await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let (snap, text) = match q.reference.as_deref() {
+        None => {
+            let t = page.snapshot_text().await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+            (snap, t)
+        }
+        Some(r) => {
+            let sub = snap.subtree(r, q.depth).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown ref {r}")))?;
+            let t = sub.text();
+            (sub, t)
+        }
+    };
+    let (tokens, page_tokens) = st.manager.meter(&id, &url, text.len());
+    Ok(Json(json!({"url": url, "title": snap.title, "nodes": snap.node_count(), "text": text, "tokens": tokens, "pageTokens": page_tokens})))
 }
 
 async fn screenshot(State(st): State<AppState>, Path(id): Path<String>) -> Res<impl IntoResponse> {
