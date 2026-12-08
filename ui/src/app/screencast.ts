@@ -1,7 +1,7 @@
-import { Component, ElementRef, OnDestroy, effect, inject, input, viewChild } from '@angular/core';
-import { ApiService, InputMessage } from './api';
+import { Component, ElementRef, OnDestroy, effect, inject, input, output, viewChild } from '@angular/core';
+import { ApiService, InputMessage, LiveEvent } from './api';
 
-/** Light-tier viewer: draws CDP screencast jpegs on a canvas and, while the human drives, forwards input. */
+/** Live viewer: one /live socket. Binary frames are drawn on a canvas, text frames are events; input goes out only while the human drives. */
 @Component({
   selector: 'app-screencast',
   template: `<canvas #cv tabindex="0" (pointerdown)="click($event)" (wheel)="scroll($event)" (keydown)="key($event)"></canvas>`,
@@ -11,39 +11,46 @@ export class Screencast implements OnDestroy {
   private readonly api = inject(ApiService);
   readonly sessionId = input.required<string>();
   readonly interactive = input(false);
+  readonly live = output<LiveEvent>();
   private readonly canvas = viewChild.required<ElementRef<HTMLCanvasElement>>('cv');
-  private frames?: WebSocket;
-  private inputs?: WebSocket;
+  private socket?: WebSocket;
 
   constructor() {
     effect(() => {
       const id = this.sessionId();
-      this.frames?.close();
-      const ws = new WebSocket(this.api.screencastUrl(id));
+      this.socket?.close();
+      const ws = new WebSocket(this.api.liveUrl(id));
       ws.binaryType = 'blob';
-      ws.onmessage = async (ev) => {
-        const bmp = await createImageBitmap(ev.data as Blob);
-        const cv = this.canvas().nativeElement;
-        cv.width = bmp.width;
-        cv.height = bmp.height;
-        cv.getContext('2d')?.drawImage(bmp, 0, 0);
-      };
-      this.frames = ws;
-    });
-    effect(() => {
-      this.inputs?.close();
-      this.inputs = this.interactive() ? new WebSocket(this.api.inputUrl(this.sessionId())) : undefined;
+      ws.onmessage = (ev) => this.receive(ev.data);
+      this.socket = ws;
     });
   }
 
   ngOnDestroy() {
-    this.frames?.close();
-    this.inputs?.close();
+    this.socket?.close();
+  }
+
+  private async receive(data: unknown) {
+    if (typeof data === 'string') {
+      try {
+        this.live.emit(JSON.parse(data) as LiveEvent);
+      } catch {
+        // ignore malformed event
+      }
+      return;
+    }
+    const bmp = await createImageBitmap(data as Blob);
+    const cv = this.canvas().nativeElement;
+    cv.width = bmp.width;
+    cv.height = bmp.height;
+    cv.getContext('2d')?.drawImage(bmp, 0, 0);
+    bmp.close();
   }
 
   private send(m: InputMessage) {
-    if (this.inputs?.readyState === WebSocket.OPEN) this.inputs.send(JSON.stringify(m));
+    if (this.interactive() && this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(m));
   }
+  /** Maps a pointer position on the scaled canvas to frame pixels. */
   private point(ev: MouseEvent) {
     const cv = this.canvas().nativeElement;
     const r = cv.getBoundingClientRect();

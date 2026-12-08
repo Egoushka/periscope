@@ -1,10 +1,9 @@
 import { Component, computed, inject, signal } from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
-import { DomSanitizer } from '@angular/platform-browser';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { timer } from 'rxjs';
-import { ApiService, POLL_MS, poll } from './api';
+import { ApiService, LiveEvent, POLL_MS, Session, poll } from './api';
 import { Screencast } from './screencast';
 
 @Component({
@@ -12,15 +11,12 @@ import { Screencast } from './screencast';
   imports: [FormsModule, RouterLink, Screencast],
   template: `
     <a routerLink="/">&larr; Sessions</a>
-    @if (session(); as s) {
+    @if (view(); as s) {
       <div class="view">
         <div class="stage block">
           @switch (s.viewer) {
-            @case ('neko') {
-              <iframe [src]="viewerSrc()" title="Session view" allow="clipboard-read; clipboard-write; autoplay"></iframe>
-            }
             @case ('screencast') {
-              <app-screencast [sessionId]="s.id" [interactive]="s.state === 'human'" />
+              <app-screencast [sessionId]="s.id" [interactive]="s.state === 'human' || s.state === 'needs-you'" (live)="onLive($event)" />
             }
             @default {
               <img class="readonly" [src]="api.screenshotUrl(s.id, tick() ?? 0)" alt="Last page screenshot" />
@@ -33,8 +29,10 @@ import { Screencast } from './screencast';
         </div>
         <aside class="side">
           <section class="block">
-            <h2>{{ s.engine }}@if (s.escalatedFrom) { <small class="muted"> (escalated from {{ s.escalatedFrom }})</small> } <span class="state" [attr.data-state]="s.state">{{ s.state }}</span></h2>
+            <h2>{{ s.engine }} <small class="muted">{{ s.tier }}</small>@if (s.escalatedFrom) { <small class="muted"> (escalated from {{ s.escalatedFrom }})</small> } <span class="state" [attr.data-state]="s.state">{{ s.state }}</span></h2>
             <p><strong>Purpose:</strong> {{ s.purpose }}</p>
+            @if (s.url) { <p class="muted">{{ s.url }}</p> }
+            <p class="muted">Context cost: {{ s.contextCostMb }} MB</p>
             @if (s.handoffReason) { <p class="needs-you"><strong>Needs you:</strong> {{ s.handoffReason }}</p> }
             <div class="row">
               <button (click)="takeover(s.id)" [disabled]="s.state !== 'agent'">Take over</button>
@@ -71,19 +69,23 @@ import { Screencast } from './screencast';
 export class SessionViewPage {
   protected readonly api = inject(ApiService);
   private readonly router = inject(Router);
-  private readonly sanitizer = inject(DomSanitizer);
   private readonly id = inject(ActivatedRoute).snapshot.paramMap.get('id')!;
-  protected readonly session = toSignal(poll(() => this.api.session(this.id)));
+  private readonly polled = toSignal(poll(() => this.api.session(this.id)));
+  private readonly live = signal<Partial<Session>>({});
+  /** Polled session with the newest live socket events laid over it. */
+  protected readonly view = computed(() => {
+    const s = this.polled();
+    return s ? { ...s, ...this.live() } : undefined;
+  });
   protected readonly actions = toSignal(poll(() => this.api.actions(this.id)));
   protected readonly tick = toSignal(timer(0, POLL_MS * 2));
   protected readonly error = signal('');
   protected profileName = '';
 
-  // Only the control plane's own /neko path is ever framed, so trusting it is safe.
-  protected readonly viewerSrc = computed(() => {
-    const s = this.session();
-    return this.sanitizer.bypassSecurityTrustResourceUrl(s?.viewerUrl ?? 'about:blank');
-  });
+  protected onLive(ev: LiveEvent) {
+    const { type, ...rest } = ev;
+    this.live.update((l) => ({ ...l, ...rest }));
+  }
 
   takeover(id: string) {
     this.api.takeover(id).subscribe({ error: () => this.error.set('Take over failed.') });

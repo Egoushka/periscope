@@ -7,7 +7,7 @@ import { SessionsPage } from './sessions-page';
 
 const session = (id: string, state: string) => ({
   id, engine: 'chromium', profile: null, policy: 'read', purpose: 'p', state, driver: 'agent',
-  url: null, viewer: 'neko', viewerUrl: `/neko/${id}/`, handoffReason: null, createdAt: '', lastActivityAt: '', containerMemoryMb: 0,
+  url: null, tier: 'full', viewer: 'screencast', handoffReason: null, createdAt: '', lastActivityAt: '', contextCostMb: 0,
 });
 
 describe('SessionsPage', () => {
@@ -20,7 +20,7 @@ describe('SessionsPage', () => {
     fixture.detectChanges();
     vi.advanceTimersByTime(0);
     const http = TestBed.inject(HttpTestingController);
-    http.expectOne('/api/engines').flush([{ name: 'chromium', tier: 'full', protocol: 'cdp', footprintMb: 600 }]);
+    http.expectOne('/api/engines').flush([{ name: 'chromium', tier: 'full', protocol: 'cdp', available: true, footprintMb: 600 }]);
     http.expectOne('/api/sessions')
       .flush([{ ...session('a', 'needs-you'), escalatedFrom: 'moli' }, session('b', 'agent'), session('c', 'closed')]);
     fixture.detectChanges();

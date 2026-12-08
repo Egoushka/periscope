@@ -42,11 +42,10 @@ describe('ApiService', () => {
     req.flush({});
   });
 
-  it('builds screencast and input websocket urls', () => {
+  it('builds the single live websocket url', () => {
     expect(wsUrl('/x', { protocol: 'https:', host: 'h' })).toBe('wss://h/x');
     expect(wsUrl('/x', { protocol: 'http:', host: 'h' })).toBe('ws://h/x');
-    expect(api.screencastUrl('a b')).toContain('/api/sessions/a%20b/screencast');
-    expect(api.inputUrl('a')).toContain('/api/sessions/a/input');
+    expect(api.liveUrl('a b')).toContain('/api/sessions/a%20b/live');
   });
 
   it('builds a cache-busting screenshot url', () => {

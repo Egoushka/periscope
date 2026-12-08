@@ -14,7 +14,7 @@ import { ApiService, AUTO_ENGINE, AUTO_LABEL } from './api';
         <select name="engine" [(ngModel)]="engine" required>
           <option [value]="auto">{{ autoLabel }}</option>
           @for (e of engines() ?? []; track e.name) {
-            @if (e.name !== auto) { <option [value]="e.name">{{ e.name }} ({{ e.tier }}, {{ e.protocol }})</option> }
+            @if (e.name !== auto) { <option [value]="e.name" [disabled]="!e.available">{{ e.name }} ({{ e.tier }}, {{ e.protocol }}){{ e.available ? '' : ' - unavailable' }}</option> }
           }
         </select>
       </label>

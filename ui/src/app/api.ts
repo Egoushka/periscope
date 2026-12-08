@@ -5,13 +5,14 @@ import { Observable, switchMap, timer } from 'rxjs';
 export type SessionState = 'starting' | 'agent' | 'human' | 'needs-you' | 'closed';
 
 export type Tier = 'fetch' | 'light' | 'full';
-export type Viewer = 'neko' | 'screencast' | 'none';
+export type Viewer = 'screencast' | 'none';
 
 export interface Engine {
   name: string;
   tier: Tier;
   protocol: string;
-  footprintMb: number;
+  available: boolean;
+  footprintMb: number | null;
 }
 
 export const AUTO_ENGINE = 'auto';
@@ -20,6 +21,7 @@ export const AUTO_LABEL = 'Auto: light first, escalate on need';
 export interface Session {
   id: string;
   engine: string;
+  tier: Tier;
   profile: string | null;
   policy: 'read' | 'act';
   purpose: string;
@@ -27,12 +29,11 @@ export interface Session {
   driver: 'agent' | 'human';
   url: string | null;
   viewer: Viewer;
-  viewerUrl: string;
   escalatedFrom?: string;
   handoffReason: string | null;
   createdAt: string;
   lastActivityAt: string;
-  containerMemoryMb: number;
+  contextCostMb: number;
 }
 
 export interface ActionEntry {
@@ -57,10 +58,16 @@ export interface NewSession {
 }
 
 export type InputMessage =
-  | { type: 'click' | 'move'; x: number; y: number }
+  | { type: 'click' | 'move' | 'down' | 'up'; x: number; y: number }
   | { type: 'key'; key: string }
   | { type: 'text'; text: string }
   | { type: 'scroll'; x?: number; y?: number; dy: number };
+
+/** Text events the /live socket sends besides binary jpeg frames. */
+export type LiveEvent =
+  | { type: 'state'; state: SessionState; driver?: 'agent' | 'human'; handoffReason?: string | null }
+  | { type: 'url'; url: string | null }
+  | { type: 'escalated'; engine?: string; tier?: Tier; escalatedFrom?: string };
 
 export function wsUrl(path: string, loc: { protocol: string; host: string } = location) {
   return `${loc.protocol === 'https:' ? 'wss' : 'ws'}://${loc.host}${path}`;
@@ -108,11 +115,8 @@ export class ApiService {
   deleteProfile(name: string) {
     return this.http.delete<void>(`/api/profiles/${encodeURIComponent(name)}`);
   }
-  screencastUrl(id: string) {
-    return wsUrl(`/api/sessions/${encodeURIComponent(id)}/screencast`);
-  }
-  inputUrl(id: string) {
-    return wsUrl(`/api/sessions/${encodeURIComponent(id)}/input`);
+  liveUrl(id: string) {
+    return wsUrl(`/api/sessions/${encodeURIComponent(id)}/live`);
   }
   screenshotUrl(id: string, tick: number) {
     return `/api/sessions/${encodeURIComponent(id)}/screenshot?t=${tick}`;
