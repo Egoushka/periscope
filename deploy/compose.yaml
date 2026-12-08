@@ -1,5 +1,7 @@
 # periscope: the control plane plus one service per engine. The reference for the homelab stack.
-# No docker socket, no UDP, no published ports (put a reverse proxy in front of `periscope:8080`).
+# No docker socket, no published ports (put a reverse proxy in front of `periscope:8080`).
+# UDP from a page is closed inside the engines (WebRTC and HTTP/3 switched off by periscope-engined); compose cannot
+# filter UDP by destination, so blocking private ranges for the engine networks needs host firewall rules.
 # The engine services are one image (periscope-session) started with a different ENGINE.
 #
 #   docker compose -f deploy/compose.yaml up -d

@@ -91,6 +91,7 @@ async fn main() {
     let egress_port = match egress::port_from_env(
         std::env::var("PERISCOPE_EGRESS").ok().as_deref(),
         std::env::var("PERISCOPE_EGRESS_PORT").ok().as_deref(),
+        std::env::var("PERISCOPE_ENGINE_INSECURE").ok().as_deref(),
     ) {
         Ok(p) => p,
         Err(e) => {

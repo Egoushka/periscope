@@ -9,14 +9,16 @@ use hyper::body::Incoming;
 use hyper::header::{HeaderName, HeaderValue, CONTENT_LENGTH, HOST, UPGRADE};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub const DEFAULT_PORT: u16 = 9225;
 
@@ -24,9 +26,13 @@ type Body = BoxBody<Bytes, hyper::Error>;
 type ResolveFn =
     Box<dyn Fn(String, u16) -> Pin<Box<dyn Future<Output = io::Result<Vec<IpAddr>>> + Send>> + Send + Sync>;
 
-/// Where an engine's traffic must go, or `None` when the owner switched the proxy off.
-pub fn port_from_env(egress: Option<&str>, port: Option<&str>) -> Result<Option<u16>, String> {
+/// Where an engine's traffic must go, or `None` when the owner switched the proxy off. Off reopens the
+/// engine's debugging port to every page, so it is refused unless the engine is explicitly insecure.
+pub fn port_from_env(egress: Option<&str>, port: Option<&str>, insecure: Option<&str>) -> Result<Option<u16>, String> {
     if egress.is_some_and(|v| v.eq_ignore_ascii_case("off")) {
+        if insecure != Some("1") {
+            return Err("PERISCOPE_EGRESS=off is refused unless PERISCOPE_ENGINE_INSECURE=1 is also set".to_string());
+        }
         eprintln!("warning: PERISCOPE_EGRESS=off, engines can reach loopback, private and metadata addresses");
         return Ok(None);
     }
@@ -142,10 +148,46 @@ struct AllowEntry {
     port: Option<u16>,
 }
 
+/// `host`, `host:port`, `[v6]`, `[v6]:port` or a bare IPv6 address (which has no port: its colons are
+/// part of the address).
+fn parse_allow_entry(e: &str) -> AllowEntry {
+    let e = e.to_ascii_lowercase();
+    if let Some(rest) = e.strip_prefix('[') {
+        if let Some((h, tail)) = rest.split_once(']') {
+            let port = tail.strip_prefix(':').and_then(|p| p.parse().ok());
+            return AllowEntry { host: h.to_string(), port };
+        }
+    }
+    if e.parse::<Ipv6Addr>().is_ok() {
+        return AllowEntry { host: e, port: None };
+    }
+    match e.rsplit_once(':').and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?))) {
+        Some((h, p)) => AllowEntry { host: h.to_string(), port: Some(p) },
+        None => AllowEntry { host: e, port: None },
+    }
+}
+
+/// Open connections the exit proxy accepts at once. Each tunnel holds two descriptors (the engine's side
+/// and the upstream side); the rest of the limit is left to the control proxy, `/stats` and the engine's pipes.
+pub fn max_connections(nofile: Option<u64>) -> usize {
+    const LINUX_DEFAULT_SOFT_LIMIT: u64 = 1024;
+    (nofile.unwrap_or(LINUX_DEFAULT_SOFT_LIMIT) / 4).clamp(1, Semaphore::MAX_PERMITS as u64) as usize
+}
+
+pub fn fd_limit() -> Option<u64> {
+    let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `l` is a valid, writable rlimit for the duration of the call.
+    (unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) } == 0).then_some(l.rlim_cur as u64)
+}
+
+type AcceptFut = Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send>>;
+
 pub struct Egress {
     allow: Vec<AllowEntry>,
     resolve: ResolveFn,
     refused: AtomicU64,
+    dial_timeout: Duration,
+    header_timeout: Duration,
 }
 
 impl Egress {
@@ -154,12 +196,23 @@ impl Egress {
             .split(',')
             .map(str::trim)
             .filter(|e| !e.is_empty())
-            .map(|e| match e.rsplit_once(':').and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?))) {
-                Some((h, p)) => AllowEntry { host: h.to_ascii_lowercase(), port: Some(p) },
-                None => AllowEntry { host: e.to_ascii_lowercase(), port: None },
-            })
+            .map(parse_allow_entry)
             .collect();
-        Egress { allow, resolve, refused: AtomicU64::new(0) }
+        Egress {
+            allow,
+            resolve,
+            refused: AtomicU64::new(0),
+            dial_timeout: Duration::from_secs(10),
+            header_timeout: Duration::from_secs(15),
+        }
+    }
+
+    /// How long a dial (lookup and connect together) and a request head may take before the connection is dropped.
+    #[cfg(test)]
+    pub fn with_timeouts(mut self, dial: Duration, header: Duration) -> Self {
+        self.dial_timeout = dial;
+        self.header_timeout = header;
+        self
     }
 
     pub fn from_env(allow: Option<&str>) -> Self {
@@ -178,12 +231,23 @@ impl Egress {
     }
 
     fn allowed(&self, host: &str, port: u16) -> bool {
-        self.allow.iter().any(|e| e.host == host && e.port.is_none_or(|p| p == port))
+        let v6 = host.parse::<Ipv6Addr>().ok();
+        self.allow.iter().any(|e| {
+            let same = e.host == host || v6.is_some_and(|a| e.host.parse::<Ipv6Addr>().is_ok_and(|b| a == b));
+            same && e.port.is_none_or(|p| p == port)
+        })
     }
 
     /// Resolve once, judge every address, and connect to one of the addresses judged.
     pub async fn dial(&self, host: &str, port: u16) -> Result<TcpStream, Refusal> {
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        // A page that makes the upstream hang would otherwise hold a connection slot for good.
+        tokio::time::timeout(self.dial_timeout, self.dial_untimed(host, port))
+            .await
+            .unwrap_or(Err(Refusal::Unreachable))
+    }
+
+    async fn dial_untimed(&self, host: &str, port: u16) -> Result<TcpStream, Refusal> {
+        let host = host.trim_end_matches('.').trim_matches(['[', ']']).to_ascii_lowercase();
         let exempt = self.allowed(&host, port);
         let ips = match parse_ip_literal(&host) {
             Some(ip) => vec![ip],
@@ -212,19 +276,54 @@ impl Egress {
     }
 
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
+        let listener = Arc::new(listener);
+        let accept = move || -> AcceptFut {
+            let l = listener.clone();
+            Box::pin(async move { l.accept().await.map(|(s, _)| s) })
+        };
+        self.serve_with(accept, max_connections(fd_limit())).await
+    }
+
+    /// An accept error (descriptor exhaustion, a connection reset before accept) must not end the proxy
+    /// every page shares: wait, then accept again. Past `max` open connections new ones are closed at once.
+    pub async fn serve_with(
+        self: Arc<Self>,
+        mut accept: impl FnMut() -> AcceptFut,
+        max: usize,
+    ) -> io::Result<()> {
+        const FIRST_BACKOFF: Duration = Duration::from_millis(10);
+        let slots = Arc::new(Semaphore::new(max));
+        let mut backoff = FIRST_BACKOFF;
         loop {
-            let (sock, _) = listener.accept().await?;
+            let sock = match accept().await {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("exit proxy accept failed, retrying: {e}");
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(self.dial_timeout.max(FIRST_BACKOFF));
+                    continue;
+                }
+            };
+            backoff = FIRST_BACKOFF;
+            let Ok(slot) = slots.clone().try_acquire_owned() else {
+                drop(sock);
+                continue;
+            };
+            let slot = Arc::new(slot);
             let me = self.clone();
             tokio::spawn(async move {
+                let header_timeout = me.header_timeout;
                 let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(sock), service_fn(move |r| me.clone().handle(r)))
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(header_timeout)
+                    .serve_connection(TokioIo::new(sock), service_fn(move |r| me.clone().handle(r, slot.clone())))
                     .with_upgrades()
                     .await;
             });
         }
     }
 
-    async fn handle(self: Arc<Self>, mut req: Request<Incoming>) -> Result<Response<Body>, hyper::Error> {
+    async fn handle(self: Arc<Self>, mut req: Request<Incoming>, slot: Arc<OwnedSemaphorePermit>) -> Result<Response<Body>, hyper::Error> {
         if req.method() == Method::CONNECT {
             let Some((host, port)) = authority(req.uri(), 443) else { return Ok(reply(StatusCode::BAD_REQUEST, "bad target")) };
             let upstream = match self.dial(&host, port).await {
@@ -232,6 +331,7 @@ impl Egress {
                 Err(r) => return Ok(refusal(r)),
             };
             tokio::spawn(async move {
+                let _slot = slot;
                 if let Ok(client) = hyper::upgrade::on(&mut req).await {
                     let (mut c, mut u) = (TokioIo::new(client), upstream);
                     let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
@@ -276,6 +376,7 @@ impl Egress {
             let (mut parts, _) = out.into_parts();
             parts.headers.remove(CONTENT_LENGTH);
             tokio::spawn(async move {
+                let _slot = slot;
                 if let (Ok(c), Ok(s)) = (client_upgrade.unwrap().await, server_upgrade.await) {
                     let (mut c, mut s) = (TokioIo::new(c), TokioIo::new(s));
                     let _ = tokio::io::copy_bidirectional(&mut c, &mut s).await;
@@ -377,11 +478,153 @@ mod tests {
 
     #[test]
     fn port_and_switch() {
-        assert_eq!(port_from_env(None, None), Ok(Some(DEFAULT_PORT)));
-        assert_eq!(port_from_env(None, Some("9300")), Ok(Some(9300)));
-        assert!(port_from_env(None, Some("x")).is_err());
-        assert_eq!(port_from_env(Some("off"), Some("x")), Ok(None));
+        assert_eq!(port_from_env(None, None, None), Ok(Some(DEFAULT_PORT)));
+        assert_eq!(port_from_env(None, Some("9300"), None), Ok(Some(9300)));
+        assert!(port_from_env(None, Some("x"), None).is_err());
+        assert_eq!(port_from_env(Some("off"), Some("x"), Some("1")), Ok(None));
         assert!(![9222, 9223, 9224].contains(&DEFAULT_PORT));
+    }
+
+    #[test]
+    fn proxy_off_is_refused_without_the_insecure_flag() {
+        for insecure in [None, Some(""), Some("0"), Some("true")] {
+            assert!(port_from_env(Some("off"), None, insecure).is_err(), "{insecure:?}");
+            assert!(port_from_env(Some("OFF"), None, insecure).is_err(), "{insecure:?}");
+        }
+        assert_eq!(port_from_env(Some("off"), None, Some("1")), Ok(None));
+        assert_eq!(port_from_env(None, None, Some("1")), Ok(Some(DEFAULT_PORT)));
+    }
+
+    #[test]
+    fn allow_entries_parse_bracketed_and_bare_ipv6() {
+        let cases = [
+            ("example.test", "example.test", None),
+            ("Example.test:8080", "example.test", Some(8080)),
+            ("::1", "::1", None),
+            ("[::1]", "::1", None),
+            ("[::1]:8080", "::1", Some(8080)),
+            ("fd00::5", "fd00::5", None),
+            ("2001:db8::1", "2001:db8::1", None),
+        ];
+        for (input, host, port) in cases {
+            let e = parse_allow_entry(input);
+            assert_eq!((e.host.as_str(), e.port), (host, port), "{input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_allow_entry_exempts_exactly_that_address() {
+        let l = TcpListener::bind("[::1]:0").await;
+        let Ok(l) = l else { return }; // a box without IPv6 loopback cannot dial it at all
+        let port = l.local_addr().unwrap().port();
+        let (e, addr) = proxy("::1", table(&[]).0).await;
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(format!("CONNECT [::1]:{port} HTTP/1.1\r\nHost: [::1]:{port}\r\n\r\n").as_bytes()).await.unwrap();
+        assert!(head(&mut c).await.starts_with("HTTP/1.1 200"));
+        assert_eq!(e.refused(), 0);
+        assert!(l.accept().await.is_ok());
+        let (e2, addr2) = proxy("::2", table(&[]).0).await;
+        let mut c = TcpStream::connect(addr2).await.unwrap();
+        c.write_all(format!("CONNECT [::1]:{port} HTTP/1.1\r\nHost: [::1]:{port}\r\n\r\n").as_bytes()).await.unwrap();
+        assert!(head(&mut c).await.starts_with("HTTP/1.1 403"));
+        assert_eq!(e2.refused(), 1);
+    }
+
+    #[test]
+    fn the_connection_cap_comes_from_the_descriptor_limit() {
+        assert_eq!(max_connections(Some(1024)), 256);
+        assert_eq!(max_connections(Some(65536)), 16384);
+        assert_eq!(max_connections(Some(0)), 1);
+        assert_eq!(max_connections(Some(u64::MAX)), Semaphore::MAX_PERMITS);
+        assert_eq!(max_connections(None), 256);
+        assert!(fd_limit().is_some_and(|n| n > 0));
+    }
+
+    #[tokio::test]
+    async fn a_hanging_lookup_times_out_instead_of_holding_the_slot() {
+        let hang: ResolveFn = Box::new(|_, _| Box::pin(std::future::pending()));
+        let e = Egress::new("", hang).with_timeouts(Duration::from_millis(50), Duration::from_secs(5));
+        let t = std::time::Instant::now();
+        assert_eq!(e.dial("slow.example.test", 443).await.err(), Some(Refusal::Unreachable));
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn a_client_that_never_finishes_its_request_head_is_dropped() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let e = Arc::new(Egress::new("", table(&[]).0).with_timeouts(Duration::from_secs(5), Duration::from_millis(100)));
+        tokio::spawn(e.serve(l));
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"CONNECT example.test:443 HTTP/1.1\r\n").await.unwrap();
+        let mut sink = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(3), c.read_to_end(&mut sink)).await;
+        assert!(closed.is_ok(), "the half-sent request head held the connection open");
+    }
+
+    /// Accepts from a real listener but fails the first `fail` calls, counting every call.
+    fn flaky_accept(l: TcpListener, fail: usize) -> (impl FnMut() -> AcceptFut, Arc<std::sync::atomic::AtomicUsize>) {
+        let l = Arc::new(l);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = calls.clone();
+        let f = move || -> AcceptFut {
+            let n = c.fetch_add(1, Ordering::SeqCst);
+            let l = l.clone();
+            Box::pin(async move {
+                if n < fail {
+                    return Err(io::Error::from_raw_os_error(24)); // EMFILE
+                }
+                l.accept().await.map(|(s, _)| s)
+            })
+        };
+        (f, calls)
+    }
+
+    #[tokio::test]
+    async fn the_accept_loop_survives_accept_errors() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (accept, calls) = flaky_accept(l, 3);
+        let e = Arc::new(Egress::new("", table(&[]).0).with_timeouts(Duration::from_millis(40), Duration::from_secs(5)));
+        let task = tokio::spawn(e.serve_with(accept, 8));
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+        assert!(head(&mut c).await.starts_with("HTTP/1.1 403"));
+        assert!(calls.load(Ordering::SeqCst) >= 4);
+        assert!(!task.is_finished(), "an accept error ended the serve loop");
+    }
+
+    #[tokio::test]
+    async fn connections_past_the_cap_are_closed_and_slots_come_back() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (accept, _) = flaky_accept(l, 0);
+        let e = Arc::new(Egress::new("", table(&[]).0).with_timeouts(Duration::from_secs(5), Duration::from_secs(30)));
+        tokio::spawn(e.serve_with(accept, 2));
+        let held = [TcpStream::connect(addr).await.unwrap(), TcpStream::connect(addr).await.unwrap()];
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut over = TcpStream::connect(addr).await.unwrap();
+        let _ = over.write_all(b"CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        let mut sink = Vec::new();
+        let r = tokio::time::timeout(Duration::from_secs(2), over.read_to_end(&mut sink)).await;
+        assert!(r.is_ok(), "a connection past the cap was kept open");
+        assert!(!String::from_utf8_lossy(&sink).starts_with("HTTP/1.1 403"), "a connection past the cap was served");
+
+        drop(held);
+        let mut served = false;
+        for _ in 0..40 {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            let _ = c.write_all(b"CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: x\r\n\r\n").await;
+            let mut sink = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(2), c.read_to_end(&mut sink)).await;
+            if String::from_utf8_lossy(&sink).starts_with("HTTP/1.1 403") {
+                served = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(served, "slots were not released after the held connections closed");
     }
 
     /// Resolver that answers from a table and counts lookups.

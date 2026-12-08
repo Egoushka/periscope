@@ -30,10 +30,21 @@ fn firefox_prefs(port: u16) -> String {
         ("network.proxy.no_proxies_on", "\"\"".into()),
         ("network.proxy.allow_hijacking_localhost", "true".into()),
         ("network.proxy.failover_direct", "false".into()),
+        // Everything below is traffic an HTTP proxy cannot carry or that resolves names outside it: UDP
+        // (WebRTC, HTTP/3), DNS over HTTPS and speculative DNS.
+        ("media.peerconnection.enabled", "false".into()),
+        ("network.http.http3.enable", "false".into()),
+        ("network.dns.disablePrefetch", "true".into()),
+        ("network.trr.mode", "5".into()),
     ] {
         s.push_str(&format!("user_pref(\"{k}\", {v});\n"));
     }
     s
+}
+
+/// An inherited NO_PROXY would let a name skip the exit proxy, so every engine starts with it empty.
+fn no_proxy_env() -> impl Iterator<Item = (String, String)> {
+    ["NO_PROXY", "no_proxy"].into_iter().map(|k| (k.to_string(), String::new()))
 }
 
 /// The engines that take no flag get the conventional variables, which libcurl-style clients read.
@@ -42,7 +53,7 @@ fn proxy_env(port: u16) -> Vec<(String, String)> {
     ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]
         .into_iter()
         .map(|k| (k.to_string(), u.clone()))
-        .chain([("NO_PROXY".to_string(), String::new()), ("no_proxy".to_string(), String::new())])
+        .chain(no_proxy_env())
         .collect()
 }
 
@@ -53,6 +64,8 @@ pub fn restart_after_client_loss(engine: &str) -> bool {
     matches!(engine, "firefox")
 }
 
+/// No engine gets `--remote-allow-origins`: `proxy::refusal` rejects any request that carries an Origin, so
+/// the engine never receives one, and without the flag the browser itself refuses a page's WebSocket.
 pub fn launch(engine: &str, bin: Option<&str>, scratch: &Path, egress: Option<u16>) -> Result<Launch, String> {
     let port = ENGINE_PORT.to_string();
     let profile = |name: &str| scratch.join(name).to_string_lossy().into_owned();
@@ -64,7 +77,6 @@ pub fn launch(engine: &str, bin: Option<&str>, scratch: &Path, egress: Option<u1
                 args: vec![
                     format!("--remote-debugging-port={port}"),
                     "--remote-debugging-address=127.0.0.1".into(),
-                    "--remote-allow-origins=*".into(),
                     "--no-sandbox".into(),
                     "--disable-gpu".into(),
                     "--disable-dev-shm-usage".into(),
@@ -72,13 +84,19 @@ pub fn launch(engine: &str, bin: Option<&str>, scratch: &Path, egress: Option<u1
                 ]
                 .into_iter()
                 .chain(egress.into_iter().flat_map(|p| {
-                    [format!("--proxy-server={}", proxy_url(p)), "--proxy-bypass-list=<-loopback>".to_string()]
+                    [
+                        format!("--proxy-server={}", proxy_url(p)),
+                        "--proxy-bypass-list=<-loopback>".to_string(),
+                        // UDP does not pass an HTTP proxy: no WebRTC sockets outside it, no QUIC.
+                        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
+                        "--disable-quic".to_string(),
+                    ]
                 }))
                 .chain(["about:blank".to_string()])
                 .collect(),
                 profile_dir: Some(dir),
                 user_js: None,
-                env: vec![],
+                env: egress.map(|_| no_proxy_env().collect()).unwrap_or_default(),
             }
         }
         "firefox" => {
@@ -94,12 +112,10 @@ pub fn launch(engine: &str, bin: Option<&str>, scratch: &Path, egress: Option<u1
                     port,
                     "--remote-allow-hosts".into(),
                     "localhost,127.0.0.1".into(),
-                    "--remote-allow-origins".into(),
-                    "*".into(),
                 ],
                 profile_dir: Some(dir),
                 user_js: egress.map(firefox_prefs),
-                env: vec![],
+                env: egress.map(|_| no_proxy_env().collect()).unwrap_or_default(),
             }
         }
         "moli" => Launch {
@@ -184,6 +200,41 @@ mod tests {
             let l = launch(e, None, s, None).unwrap();
             assert!(l.user_js.is_none() && l.env.is_empty(), "{e}");
             assert!(!l.args.iter().any(|a| a.contains("proxy")), "{e}");
+        }
+    }
+
+    #[test]
+    fn udp_and_quic_are_closed_where_the_engine_has_a_switch() {
+        let s = Path::new("/s");
+        let c = launch("chromium", None, s, Some(9225)).unwrap();
+        assert!(c.args.contains(&"--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()));
+        assert!(c.args.contains(&"--disable-quic".to_string()));
+        let f = launch("firefox", None, s, Some(9225)).unwrap().user_js.unwrap();
+        for want in [
+            "user_pref(\"media.peerconnection.enabled\", false);",
+            "user_pref(\"network.http.http3.enable\", false);",
+            "user_pref(\"network.dns.disablePrefetch\", true);",
+            "user_pref(\"network.trr.mode\", 5);",
+        ] {
+            assert!(f.contains(want), "{want}");
+        }
+    }
+
+    #[test]
+    fn no_engine_inherits_a_proxy_bypass() {
+        for e in ["chromium", "firefox", "moli", "lightpanda"] {
+            let l = launch(e, None, Path::new("/s"), Some(9225)).unwrap();
+            for k in ["NO_PROXY", "no_proxy"] {
+                assert!(l.env.contains(&(k.to_string(), String::new())), "{e} {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_debugging_port_does_not_allow_any_origin() {
+        for e in ["chromium", "firefox"] {
+            let l = launch(e, None, Path::new("/s"), Some(9225)).unwrap();
+            assert!(!l.args.iter().any(|a| a.contains("remote-allow-origins")), "{e}");
         }
     }
 }
