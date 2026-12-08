@@ -42,9 +42,20 @@ jobs:
           rustup default "$RUST_VERSION"
           rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # rust-cache alone, no sccache: it already restores the dependency build, and a second compiler cache on top
+      # would only duplicate those bytes in the cache quota.
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: nextest
+      # Fast tier first: a type error fails in seconds, before any test binary is linked.
+      - name: cargo check
+        run: cargo check --workspace --all-targets --locked
       # Clippy is not run: its lint set moves with the toolchain, and a warning is not a failing test.
-      - name: Rust tests (the e2e crate needs the engines and runs in its own job)
-        run: cargo test --workspace --exclude periscope-e2e --locked
+      # The e2e crate needs the engines and runs in its own job. nextest does not run doctests, so they run separately.
+      - name: Rust tests
+        run: |
+          cargo nextest run --workspace --exclude periscope-e2e --locked
+          cargo test --doc --workspace --exclude periscope-e2e --locked
       - name: UI build, bundle size (check 15), tests
         working-directory: ui
         run: |
@@ -195,6 +206,8 @@ jobs:
           push: true
           platforms: linux/amd64
           build-args: VERSION=${{ steps.v.outputs.version }}
+          cache-from: type=gha,scope=periscope
+          cache-to: type=gha,scope=periscope,mode=max
           tags: |
             ghcr.io/egoushka/periscope:${{ steps.v.outputs.version }}
             ghcr.io/egoushka/periscope:latest
@@ -206,6 +219,8 @@ jobs:
           push: true
           platforms: linux/amd64
           build-args: VERSION=${{ steps.v.outputs.version }}
+          cache-from: type=gha,scope=periscope-session
+          cache-to: type=gha,scope=periscope-session,mode=max
           tags: |
             ghcr.io/egoushka/periscope-session:${{ steps.v.outputs.version }}
             ghcr.io/egoushka/periscope-session:latest

@@ -13,18 +13,27 @@ RUN npm run build \
  && ui-bundle-size.sh dist/periscope/browser
 
 # ---------- control plane ----------
-FROM rust:1.100.1-bookworm AS rust
+# cargo-chef splits the build in two: the dependency layer only changes with Cargo.toml/Cargo.lock, so source edits skip it.
+# Same rustc as the CI toolchain (RUST_VERSION in ci.yml).
+FROM lukemathwalker/cargo-chef:0.1.78-rust-1.100.1-bookworm AS chef
 RUN apt-get update \
  && apt-get install -y --no-install-recommends cmake pkg-config \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
+
+FROM chef AS planner
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/src/target,id=periscope-target \
-    cargo build --release --locked -p periscope \
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS rust
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --profile dist --locked -p periscope --recipe-path recipe.json
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --profile dist --locked -p periscope \
  && mkdir -p /out/data \
- && cp target/release/periscope /out/periscope
+ && cp target/dist/periscope /out/periscope
 # The runtime image has no OpenSSL: fail here, with a clear message, if the binary wants it (use rustls).
 RUN ldd /out/periscope; \
     if ldd /out/periscope | grep -E 'libssl|libcrypto|not found'; then echo "periscope must not link OpenSSL (use rustls)" >&2; exit 1; fi
