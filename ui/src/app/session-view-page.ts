@@ -87,7 +87,7 @@ import { Screencast } from './screencast';
             }
           </section>
           <section class="part" aria-labelledby="see-h">
-            <h2 id="see-h">What the agent can see</h2>
+            <h2 id="see-h">Hidden from the agent</h2>
             <ul class="rules">
               @for (r of rules(mine, s.policy); track r.text) {
                 <li [class.no]="!r.ok">
