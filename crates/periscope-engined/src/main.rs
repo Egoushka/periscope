@@ -1,0 +1,111 @@
+mod engine;
+mod proxy;
+mod stats;
+mod supervisor;
+
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::watch;
+
+fn json(code: StatusCode, body: String) -> Response<Full<Bytes>> {
+    let mut r = Response::new(Full::new(Bytes::from(body)));
+    *r.status_mut() = code;
+    r.headers_mut().insert("content-type", "application/json".parse().unwrap());
+    r
+}
+
+async fn control(req: Request<hyper::body::Incoming>, pid: watch::Receiver<Option<u32>>) -> Result<Response<Full<Bytes>>, hyper::Error> {
+    Ok(match (req.method(), req.uri().path()) {
+        (&Method::GET, "/stats") => {
+            let rss = pid.borrow().map(|p| stats::tree_rss(Path::new("/proc"), p)).unwrap_or(0);
+            let limit = stats::cgroup_limit().map(|l| l.to_string()).unwrap_or("null".into());
+            json(StatusCode::OK, format!(r#"{{"rssBytes":{rss},"limitBytes":{limit}}}"#))
+        }
+        (&Method::GET, "/healthz") => {
+            let up = pid.borrow().is_some() && TcpStream::connect(("127.0.0.1", engine::ENGINE_PORT)).await.is_ok();
+            if up {
+                json(StatusCode::OK, r#"{"ok":true}"#.into())
+            } else {
+                json(StatusCode::SERVICE_UNAVAILABLE, r#"{"ok":false}"#.into())
+            }
+        }
+        _ => json(StatusCode::NOT_FOUND, r#"{"error":"not found"}"#.into()),
+    })
+}
+
+async fn serve<F, Fut>(addr: &str, handler: F) -> std::io::Result<()>
+where
+    F: Fn(Request<hyper::body::Incoming>) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = Result<Response<Full<Bytes>>, hyper::Error>> + Send + 'static,
+{
+    let listener = TcpListener::bind(addr).await?;
+    loop {
+        let (sock, _) = listener.accept().await?;
+        let h = handler.clone();
+        tokio::spawn(async move {
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(sock), service_fn(h))
+                .with_upgrades()
+                .await;
+        });
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let engine_name = std::env::var("ENGINE").unwrap_or_default();
+    let bin = std::env::var("ENGINE_BIN").ok();
+    let scratch = std::env::temp_dir().join("periscope-engined");
+    let launch = match engine::launch(&engine_name, bin.as_deref(), &scratch) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+
+    let (pid_tx, pid_rx) = watch::channel(None);
+    let (sd_tx, sd_rx) = watch::channel(false);
+
+    let p = pid_rx;
+    tokio::spawn(async move {
+        let r = serve("0.0.0.0:9223", move |req| control(req, p.clone())).await;
+        eprintln!("control server stopped: {r:?}");
+        std::process::exit(1);
+    });
+    tokio::spawn(async move {
+        let r = serve("0.0.0.0:9222", |req| proxy::handle(req, engine::ENGINE_PORT)).await;
+        eprintln!("proxy stopped: {r:?}");
+        std::process::exit(1);
+    });
+
+    tokio::spawn(async move {
+        let mut term = signal(SignalKind::terminate()).unwrap();
+        let mut int = signal(SignalKind::interrupt()).unwrap();
+        tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
+        let _ = sd_tx.send(true);
+    });
+
+    let make = move || {
+        // Fresh profile per start so a crash loop cannot inherit a corrupt one.
+        if let Some(dir) = &launch.profile_dir {
+            let _ = std::fs::remove_dir_all(dir);
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut c = Command::new(&launch.program);
+        c.args(&launch.args);
+        Ok(c)
+    };
+    if let Err(e) = supervisor::run(make, pid_tx, sd_rx, Duration::from_millis(500)).await {
+        eprintln!("supervisor: {e}");
+        std::process::exit(1);
+    }
+}
