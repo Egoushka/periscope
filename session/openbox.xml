@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Every window maximized and undecorated: the live view shows only the page. -->
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <applications>
+    <application name="*">
+      <decor>no</decor>
+      <maximized>true</maximized>
+    </application>
+  </applications>
+</openbox_config>

@@ -1,0 +1,5 @@
+{
+  "name": "periscope-session",
+  "private": true,
+  "description": "Playwright browser server for a periscope session container"
+}

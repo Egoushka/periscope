@@ -1,0 +1,116 @@
+name: ci
+
+# Every pull request runs unit and e2e; a release tag runs them again and gates the image job.
+# All jobs run on GitHub-hosted runners: e2e and image need docker, which the nickel pool lacks.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: dotnet format Periscope.slnx --verify-no-changes
+      - run: dotnet test tests/Periscope.Tests -c Release
+      - name: ui
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+          npm test -- --watch=false
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build the session image
+        run: docker build -t periscope-session:ci session
+      - name: Smoke the session image (all three engines + Neko)
+        run: SKIP_BUILD=1 session/smoke.sh
+      - name: E2E (spec checks 1-5)
+        env:
+          PERISCOPE_E2E: '1'
+          PERISCOPE_SESSION_IMAGE: periscope-session:ci
+        run: dotnet test tests/Periscope.E2E -c Release --logger "trx;LogFileName=e2e.trx" --results-directory "$RUNNER_TEMP/e2e"
+      # A suite that ran nothing, or skipped anything, must not pass.
+      - name: Every e2e test ran and passed
+        run: |
+          python3 -I - "$RUNNER_TEMP/e2e" <<'PY'
+          import glob, sys, xml.etree.ElementTree as ET
+          files = glob.glob(sys.argv[1] + "/**/*.trx", recursive=True)
+          if not files:
+              sys.exit("no trx file: the e2e suite did not run")
+          total = executed = passed = 0
+          for f in files:
+              c = ET.parse(f).getroot().find(".//{*}ResultSummary/{*}Counters")
+              total += int(c.get("total")); executed += int(c.get("executed")); passed += int(c.get("passed"))
+          print(f"e2e total={total} executed={executed} passed={passed}")
+          if total == 0 or executed != total or passed != total:
+              sys.exit("e2e: zero tests ran, or some were skipped or failed")
+          PY
+
+  # Release tags only: pushes the control plane and the session image, amd64.
+  image:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [unit, e2e]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: v
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          build-args: VERSION=${{ steps.v.outputs.version }}
+          tags: |
+            ghcr.io/egoushka/periscope:${{ steps.v.outputs.version }}
+            ghcr.io/egoushka/periscope:latest
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: session
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ghcr.io/egoushka/periscope-session:${{ steps.v.outputs.version }}
+            ghcr.io/egoushka/periscope-session:latest
+          labels: org.opencontainers.image.revision=${{ github.sha }}

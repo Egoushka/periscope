@@ -1,0 +1,12 @@
+**/bin/
+**/obj/
+**/node_modules/
+ui/dist/
+ui/.angular/
+tests/
+docs/
+.git/
+.github/
+.claude/
+session/
+*.md
