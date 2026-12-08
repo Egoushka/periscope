@@ -167,8 +167,21 @@ pub fn is_sensitive_reason(reason: &str) -> bool {
     r.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "card" | "cards" | "cvc" | "cvv" | "otp" | "totp" | "2fa" | "pin"))
 }
 
-/// Scheme, host, port and path; query and fragment can hold tokens.
+/// Scheme, host, port and path as an agent, a log or a notification may see them: query and fragment
+/// can hold tokens, and so can the path (a reset or invite link), which goes through `redact_path`.
 pub fn origin_path(url: &str) -> String {
+    match Url::parse(url) {
+        Ok(mut u) => {
+            let shown = crate::safety::redact_path(u.path());
+            u.set_path(&shown);
+            origin_path_raw(u.as_str())
+        }
+        Err(_) => String::new(),
+    }
+}
+
+/// The same without path redaction, for comparing two addresses; never shown.
+fn origin_path_raw(url: &str) -> String {
     match Url::parse(url) {
         Ok(u) => {
             let mut s = format!("{}://{}", u.scheme(), u.host_str().unwrap_or(""));
@@ -208,14 +221,14 @@ pub struct Blocklist {
 
 impl Blocklist {
     pub fn block(&mut self, url: &str) {
-        let k = origin_path(url);
+        let k = origin_path_raw(url);
         if !k.is_empty() {
             self.urls.insert(k);
         }
     }
 
     pub fn is_blocked(&self, url: &str) -> bool {
-        !self.urls.is_empty() && self.urls.contains(&origin_path(url))
+        !self.urls.is_empty() && self.urls.contains(&origin_path_raw(url))
     }
 
     /// Call with the session's current URL after every navigation: leaving the blocked pages lifts the block.

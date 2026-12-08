@@ -63,8 +63,8 @@ fn name_is_sensitive(s: &str) -> bool {
 
 // Names that carry a credential in a URL query. These are not applied to form fields: a field named
 // `code` or `key` is ordinary, a query parameter of that name is usually not.
-const URL_EXACT_TOKENS: &[&str] = &["token", "code", "key", "secret", "sig", "signature", "session", "sid", "auth", "oauth", "jwt", "bearer", "apikey"];
-const URL_CONTAINS: &[&str] = &["token", "secret", "apikey", "signature", "authorization", "session", "sessid", "auth", "passw", "credential"];
+const URL_EXACT_TOKENS: &[&str] = &["token", "code", "key", "secret", "sig", "signature", "session", "sid", "auth", "oauth", "jwt", "bearer", "apikey", "pw", "ticket", "assertion", "nonce"];
+const URL_CONTAINS: &[&str] = &["token", "secret", "apikey", "signature", "authorization", "session", "sessid", "auth", "pass", "credential", "otp", "smscode", "saml", "ticket", "assertion"];
 pub const URL_MARK: &str = "REDACTED";
 
 fn query_name_is_sensitive(name: &str) -> bool {
@@ -75,10 +75,55 @@ fn query_name_is_sensitive(name: &str) -> bool {
     toks.iter().any(|t| URL_EXACT_TOKENS.contains(&t.as_str())) || URL_CONTAINS.iter().any(|p| toks.concat().contains(p))
 }
 
+// Path words after which the next segments are usually a one-use credential (reset, invite and magic links).
+const PATH_CREDENTIAL_WORDS: &[&str] = &["reset", "verify", "verification", "confirm", "confirmation", "activate", "activation", "invite", "invitation", "token", "magic", "unsubscribe", "recover", "recovery", "password", "otp", "secret", "share", "auth", "login", "signin", "sso", "callback", "key"];
+
+/// One run of letters and digits long enough to be a bearer secret: 16 characters of the URL-safe
+/// base64 alphabet hold 96 bits, and shorter runs with both letters and digits are ordinary ids and dates.
+fn chunk_is_opaque(chunk: &str) -> bool {
+    let (mut digit, mut lower, mut upper) = (false, false, false);
+    for c in chunk.chars() {
+        digit |= c.is_ascii_digit();
+        lower |= c.is_ascii_lowercase();
+        upper |= c.is_ascii_uppercase();
+    }
+    let n = chunk.chars().count();
+    (n >= 16 && digit && (lower || upper)) || (n >= 20 && lower && upper)
+}
+
+fn segment_is_opaque(seg: &str) -> bool {
+    let plain = percent_decode(seg);
+    plain.starts_with("eyJ") || plain.split(|c: char| !c.is_ascii_alphanumeric()).any(chunk_is_opaque) || {
+        // A UUID or a long hex run split by hyphens is one value, not several short chunks.
+        let hex: String = plain.chars().filter(|c| *c != '-').collect();
+        hex.len() >= 32 && hex.chars().all(|c| c.is_ascii_hexdigit())
+    }
+}
+
+fn percent_decode(seg: &str) -> String {
+    url::form_urlencoded::parse(seg.replace('+', "%2B").as_bytes()).next().map(|(k, _)| k.into_owned()).unwrap_or_default()
+}
+
+/// A URL path with what looks like a credential replaced by the mark: path parameters (`;jsessionid=`)
+/// are dropped, a segment that looks like a random token is replaced anywhere, and after a word such as
+/// `reset` or `invite` every later segment that holds a digit is replaced too.
+pub fn redact_path(path: &str) -> String {
+    let mut after_word = false;
+    path.split('/')
+        .map(|part| {
+            let seg = part.split(';').next().unwrap_or("");
+            let hide = segment_is_opaque(seg) || (after_word && seg.chars().any(|c| c.is_ascii_digit()));
+            after_word |= tokens(&percent_decode(seg)).iter().any(|t| PATH_CREDENTIAL_WORDS.contains(&t.as_str()));
+            if hide { URL_MARK.to_string() } else { seg.to_string() }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// A URL that is safe to show an agent: no fragment, no user info, and the value of every query
 /// parameter whose name looks like a credential replaced by a fixed mark. `state` counts as one
-/// when a `code` parameter comes with it, and so does a query segment that has no name. A path that
-/// embeds a token is not recognised.
+/// when a `code` parameter comes with it, and so does a query segment that has no name. The path goes
+/// through `redact_path`; a query value that is itself a URL is redacted the same way.
 pub fn redact_url(url: &str) -> String {
     let Ok(mut u) = url::Url::parse(url) else {
         return url.split(['#', '?']).next().unwrap_or("").to_string();
@@ -86,6 +131,8 @@ pub fn redact_url(url: &str) -> String {
     u.set_fragment(None);
     let _ = u.set_username("");
     let _ = u.set_password(None);
+    let path = redact_path(u.path());
+    u.set_path(&path);
     let Some(q) = u.query().map(str::to_string) else { return u.to_string() };
     let name_of = |seg: &str| url::form_urlencoded::parse(seg.split('=').next().unwrap_or("").as_bytes()).next().map(|(k, _)| k.into_owned()).unwrap_or_default();
     // `;` separates pairs on some servers; a segment with no `=` has no name to judge, so it is treated as a value.
@@ -101,7 +148,14 @@ pub fn redact_url(url: &str) -> String {
                     if query_name_is_sensitive(&name) || (has_code && name.eq_ignore_ascii_case("state")) {
                         format!("{raw}={URL_MARK}")
                     } else {
-                        seg.to_string()
+                        // A value that is itself a URL (`continue=`, `next=`, `redirect_uri=`) carries its own query.
+                        let value = url::form_urlencoded::parse(seg.as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default();
+                        if value.starts_with("http://") || value.starts_with("https://") {
+                            let inner: String = url::form_urlencoded::byte_serialize(redact_url(&value).as_bytes()).collect();
+                            format!("{raw}={inner}")
+                        } else {
+                            seg.to_string()
+                        }
                     }
                 }
                 None if seg.is_empty() => String::new(),
@@ -233,6 +287,14 @@ mod tests {
             ("https://a.example/?sessionid=a&authcode=b&PHPSESSID=c&author=d&passwd=e", "https://a.example/?sessionid=REDACTED&authcode=REDACTED&PHPSESSID=REDACTED&author=REDACTED&passwd=REDACTED"),
             ("https://a.example/?a=1;token=b;c=2&sid=d", "https://a.example/?a=1;token=REDACTED;c=2&sid=REDACTED"),
             ("https://a.example/cb?eyJhbGciOi", "https://a.example/cb?REDACTED"),
+            ("https://a.example/?ticket=a&pass=b&pw=c&otpcode=d&smscode=e&SAMLResponse=f&assertion=g", "https://a.example/?ticket=REDACTED&pass=REDACTED&pw=REDACTED&otpcode=REDACTED&smscode=REDACTED&SAMLResponse=REDACTED&assertion=REDACTED"),
+            ("https://a.example/go?continue=https%3A%2F%2Fb.example%2Fcb%3Fcode%3Dabc%26page%3D2", "https://a.example/go?continue=https%3A%2F%2Fb.example%2Fcb%3Fcode%3DREDACTED%26page%3D2"),
+            ("https://a.example/reset/MQ/c5k-6f2a9b0c1d2e3f4a5b6c7d8e9f0a1b2c/", "https://a.example/reset/MQ/REDACTED/"),
+            ("https://a.example/invite/482913", "https://a.example/invite/REDACTED"),
+            ("https://a.example/shop;jsessionid=ABC123/cart", "https://a.example/shop/cart"),
+            ("https://a.example/d/3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b/view", "https://a.example/d/REDACTED/view"),
+            ("https://a.example/blog/2026-12-08-a-long-article-title/page/2", "https://a.example/blog/2026-12-08-a-long-article-title/page/2"),
+            ("https://a.example/checkout/complete", "https://a.example/checkout/complete"),
             ("https://a.example/?tok%65n=a&flag&q=b%20c", "https://a.example/?tok%65n=REDACTED&REDACTED&q=b%20c"),
             ("https://user:pw@a.example/x?y=1#frag", "https://a.example/x?y=1"),
             ("about:blank", "about:blank"),

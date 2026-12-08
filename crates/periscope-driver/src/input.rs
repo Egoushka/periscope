@@ -141,7 +141,7 @@ pub(crate) fn cdp_key(name: &str) -> CdpKey {
 /// A chord the engine itself maps to copy, cut or paste. The engine has one clipboard for every session on it, so these keys are never sent.
 pub(crate) fn uses_clipboard(mods: Mods, key: &str) -> bool {
     match key.to_ascii_lowercase().as_str() {
-        "c" | "x" | "v" => mods.ctrl || mods.meta,
+        "c" | "x" | "v" | "keyc" | "keyx" | "keyv" => mods.ctrl || mods.meta,
         "insert" => mods.ctrl || mods.shift,
         "delete" => mods.shift,
         "copy" | "cut" | "paste" => true,
