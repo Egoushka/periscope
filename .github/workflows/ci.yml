@@ -152,6 +152,8 @@ jobs:
           done
       - name: Control plane image, idle RSS (check 12), image sizes, printed only
         run: |
+          # The stats route needs a signed-in caller; a throwaway token keeps this step from depending on a stored secret.
+          export PERISCOPE_OWNER_TOKEN="$(openssl rand -hex 24)"
           $COMPOSE up -d --build periscope
           until curl -fsS http://127.0.0.1:18080/healthz >/dev/null 2>&1; do
             id="$($COMPOSE ps -q periscope)"
@@ -161,7 +163,7 @@ jobs:
             sleep 2
           done
           sleep 5
-          echo -n "idle RSS: "; curl -fsS http://127.0.0.1:18080/api/stats; echo
+          echo -n "idle RSS: "; curl -fsS -H "Authorization: Bearer $PERISCOPE_OWNER_TOKEN" http://127.0.0.1:18080/api/stats; echo
           docker image ls --format 'table {{.Repository}}\t{{.Tag}}\t{{.Size}}' | grep -E 'REPOSITORY|periscope' | tee image-sizes.txt
       - name: Logs
         if: always()
