@@ -14,9 +14,10 @@ use serde::Deserialize;
 use serde_json::json;
 use tower_http::services::{ServeDir, ServeFile};
 
-use crate::auth::{agent_name, Auth, AuthError, Tier, Via};
+use crate::auth::{agent_name, Auth, AuthError, Role, Tier, Via};
 use crate::driver_seam::InputEvent;
 use crate::manager::{Manager, ManagerError, OpenRequest};
+use crate::people::TokenError;
 use crate::registry::{Driver, Engine};
 use crate::safety::Policy;
 use crate::util;
@@ -65,6 +66,10 @@ type Res<T> = Result<T, ApiError>;
 #[derive(Clone)]
 struct Caller {
     tier: Tier,
+    person: String,
+    role: Role,
+    /// Signed in from a browser (cookie or proxy), not a bearer token.
+    ambient: bool,
     actor: String,
 }
 
@@ -80,12 +85,12 @@ impl Caller {
 
 async fn require_auth(State(st): State<AppState>, mut req: Request, next: Next) -> Result<Response, ApiError> {
     let name = req.headers().get("x-periscope-agent").and_then(|v| v.to_str().ok()).map(String::from);
-    let (tier, via) = st.auth.authenticate_request(req.headers())?;
-    if via == Via::Ambient && needs_origin(&req) && !st.auth.origin_ok(req.headers()) {
+    let p = st.auth.authenticate_request(req.headers())?;
+    if p.via == Via::Ambient && needs_origin(&req) && !st.auth.origin_ok(req.headers()) {
         return Err(ApiError(StatusCode::FORBIDDEN, "cross-site request refused".into()));
     }
     let actor = agent_name(name.as_deref());
-    req.extensions_mut().insert(Caller { tier, actor });
+    req.extensions_mut().insert(Caller { tier: p.tier, person: p.person, role: p.role, ambient: p.via == Via::Ambient, actor });
     Ok(next.run(req).await)
 }
 
@@ -123,12 +128,55 @@ async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Res<Response>
 }
 
 async fn me(Extension(c): Extension<Caller>) -> Json<serde_json::Value> {
-    Json(json!({"tier": if c.tier == Tier::Owner { "owner" } else { "agent" }}))
+    Json(json!({"tier": if c.tier == Tier::Owner { "owner" } else { "agent" }, "person": c.person, "role": c.role.as_str()}))
+}
+
+fn browser_only(c: &Caller) -> Res<()> {
+    if c.ambient {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::FORBIDDEN, "tokens are managed from a browser sign-in, not with a token".into()))
+    }
+}
+
+#[derive(Deserialize)]
+struct TokenBody {
+    name: String,
+}
+
+fn token_error(e: TokenError) -> ApiError {
+    match e {
+        TokenError::Invalid(m) => ApiError(StatusCode::BAD_REQUEST, m),
+        TokenError::Exists => ApiError(StatusCode::CONFLICT, e.to_string()),
+        TokenError::Storage(_) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn create_token(State(st): State<AppState>, Extension(c): Extension<Caller>, Json(b): Json<TokenBody>) -> Res<(StatusCode, Json<serde_json::Value>)> {
+    browser_only(&c)?;
+    let token = st.auth.tokens().create(&c.person, &b.name).map_err(token_error)?;
+    Ok((StatusCode::CREATED, Json(json!({"name": b.name, "token": token}))))
+}
+
+async fn list_tokens(State(st): State<AppState>, Extension(c): Extension<Caller>) -> Res<Json<serde_json::Value>> {
+    browser_only(&c)?;
+    Ok(Json(json!(st.auth.tokens().list(&c.person))))
+}
+
+async fn delete_token(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(name): Path<String>) -> Res<StatusCode> {
+    browser_only(&c)?;
+    if st.auth.tokens().revoke(&c.person, &name).map_err(token_error)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError(StatusCode::NOT_FOUND, "no such token".into()))
+    }
 }
 
 pub fn router(st: AppState) -> Router {
     let api = Router::new()
         .route("/me", get(me))
+        .route("/tokens", get(list_tokens).post(create_token))
+        .route("/tokens/{name}", delete(delete_token))
         .route("/stats", get(stats))
         .route("/engines", get(engines))
         .route("/sessions", get(list_sessions).post(open_session))

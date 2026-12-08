@@ -21,7 +21,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::audit::{summarize_fill, summarize_type};
-use crate::auth::{agent_name, Auth, Tier};
+use crate::auth::{agent_name, Auth, Role, Tier};
 use crate::driver_seam::{guarded_click, guarded_fill, guarded_select, guarded_type, GuardError};
 use crate::fetch::wrap_untrusted;
 use crate::handoff::{DoneWhen, is_sensitive_reason, origin_path, State as HState, WITHHELD_NOTICE};
@@ -34,6 +34,8 @@ use crate::safety::Policy;
 #[derive(Clone, Debug)]
 pub struct Caller {
     pub tier: Tier,
+    pub person: String,
+    pub role: Role,
     pub actor: String,
 }
 
@@ -548,9 +550,9 @@ impl ServerHandler for Mcp {
 async fn require_bearer(State(auth): State<Arc<Auth>>, mut req: Request, next: Next) -> Response {
     let authz = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(String::from);
     let name = req.headers().get("x-periscope-agent").and_then(|v| v.to_str().ok()).map(String::from);
-    match auth.authenticate(authz.as_deref()) {
-        Ok(tier) => {
-            req.extensions_mut().insert(Caller { tier, actor: agent_name(name.as_deref()) });
+    match auth.authenticate_bearer(authz.as_deref()) {
+        Ok(p) => {
+            req.extensions_mut().insert(Caller { tier: p.tier, person: p.person, role: p.role, actor: agent_name(name.as_deref()) });
             next.run(req).await
         }
         Err(e) => (StatusCode::UNAUTHORIZED, e.to_string()).into_response(),
@@ -657,7 +659,7 @@ mod tests {
     }
 
     fn owner() -> Caller {
-        Caller { tier: Tier::Owner, actor: "t".into() }
+        Caller { tier: Tier::Owner, person: "owner".into(), role: Role::Admin, actor: "t".into() }
     }
 
     fn open(policy: &str) -> OpenP {
@@ -905,7 +907,7 @@ mod tests {
     #[tokio::test]
     async fn tiers_limit_what_can_be_opened() {
         let (_m, mcp, _d) = setup();
-        let agent = Caller { tier: Tier::Agent, actor: "a".into() };
+        let agent = Caller { tier: Tier::Agent, person: "owner".into(), role: Role::Admin, actor: "a".into() };
         assert!(mcp.session_open(&agent, open("act")).await.is_err());
         let mut with_profile = open("read");
         with_profile.profile = Some("bank".into());
@@ -916,7 +918,7 @@ mod tests {
     }
 
     fn agent() -> Caller {
-        Caller { tier: Tier::Agent, actor: "a".into() }
+        Caller { tier: Tier::Agent, person: "owner".into(), role: Role::Admin, actor: "a".into() }
     }
 
     fn sess(id: &str) -> SessionP {

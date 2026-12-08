@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::{header, HeaderMap};
 
+use crate::people::{self, TokenStore};
 use crate::safety::Policy;
 use crate::util::{ct_eq, random_id};
 
@@ -21,32 +22,53 @@ const LOGIN_DELAY_MS: u64 = 250;
 pub struct ProxyConfig {
     pub user_header: String,
     pub users: Vec<String>,
+    /// Subset of `users` with the Admin role.
+    pub admins: Vec<String>,
     pub secret: String,
 }
 
 impl ProxyConfig {
     pub fn new(user_header: &str, users: &str, secret: &str) -> Option<Self> {
-        let users: Vec<String> = users.split(',').map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).collect();
+        // A user name becomes a person id and a directory name; "owner" is the built-in person and cannot be claimed by a header.
+        let users: Vec<String> = users
+            .split(',')
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .filter(|u| {
+                let ok = people::valid_person(u) && u != people::BUILT_IN;
+                if !ok {
+                    tracing::warn!(user = %u, "proxy user is not a usable person id; ignored");
+                }
+                ok
+            })
+            .collect();
         let user_header = user_header.trim();
         if user_header.is_empty() || users.is_empty() || secret.is_empty() {
             return None;
         }
-        Some(ProxyConfig { user_header: user_header.to_string(), users, secret: secret.to_string() })
+        Some(ProxyConfig { user_header: user_header.to_string(), users, admins: Vec::new(), secret: secret.to_string() })
     }
 
     pub fn from_env() -> Option<Self> {
         let get = |k: &str| std::env::var(k).unwrap_or_default();
-        Self::new(&get("PERISCOPE_PROXY_USER_HEADER"), &get("PERISCOPE_PROXY_USERS"), &get("PERISCOPE_PROXY_SECRET"))
+        Self::new(&get("PERISCOPE_PROXY_USER_HEADER"), &get("PERISCOPE_PROXY_USERS"), &get("PERISCOPE_PROXY_SECRET")).map(|p| p.with_admins(&get("PERISCOPE_ADMINS")))
     }
 
-    fn matches(&self, headers: &HeaderMap) -> bool {
+    /// Comma list; a name that is not also a proxy user is ignored.
+    pub fn with_admins(mut self, admins: &str) -> Self {
+        self.admins = admins.split(',').map(str::trim).filter(|a| self.users.iter().any(|u| u == a)).map(String::from).collect();
+        self
+    }
+
+    /// The configured person the header names, once the secret has matched.
+    fn matches(&self, headers: &HeaderMap) -> Option<&str> {
         let secret = headers.get(PROXY_SECRET_HEADER).map(|v| v.as_bytes()).unwrap_or(b"");
         // The user header is not even read unless the secret matches.
         if secret.is_empty() || !ct_eq(self.secret.as_bytes(), secret) {
-            return false;
+            return None;
         }
-        let Some(user) = headers.get(self.user_header.as_str()).map(|v| v.as_bytes()) else { return false };
-        self.users.iter().fold(false, |acc, u| acc | ct_eq(u.as_bytes(), user))
+        let user = headers.get(self.user_header.as_str()).map(|v| v.as_bytes())?;
+        self.users.iter().fold(None, |acc, u| if ct_eq(u.as_bytes(), user) { Some(u.as_str()) } else { acc })
     }
 }
 
@@ -65,6 +87,37 @@ pub enum Tier {
     Agent,
 }
 
+/// What a person may do beyond their own things. Admin is not yet used to open anyone else's data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Admin,
+    Member,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Admin => "admin",
+            Role::Member => "member",
+        }
+    }
+}
+
+/// Who a request is: every way of authenticating ends here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Principal {
+    pub person: String,
+    pub role: Role,
+    pub tier: Tier,
+    pub via: Via,
+}
+
+impl Principal {
+    fn built_in(tier: Tier, via: Via) -> Self {
+        Principal { person: people::BUILT_IN.into(), role: Role::Admin, tier, via }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AuthError {
     #[error("missing or invalid bearer token")]
@@ -78,6 +131,7 @@ pub struct Auth {
     owner: Option<String>,
     agent: Option<String>,
     proxy: Option<ProxyConfig>,
+    tokens: TokenStore,
     login_life: Duration,
     public_host: Option<String>,
     sessions: Mutex<HashMap<String, Instant>>,
@@ -104,6 +158,7 @@ impl Auth {
             owner: owner.filter(|s| !s.is_empty()),
             agent: agent.filter(|s| !s.is_empty()),
             proxy: None,
+            tokens: TokenStore::default(),
             login_life: Duration::from_secs(DEFAULT_LOGIN_SECS),
             public_host: None,
             sessions: Mutex::new(HashMap::new()),
@@ -124,6 +179,16 @@ impl Auth {
         self
     }
 
+    /// Per-person agent tokens live under this directory.
+    pub fn with_data_dir(mut self, dir: &std::path::Path) -> Self {
+        self.tokens = TokenStore::load(dir);
+        self
+    }
+
+    pub fn tokens(&self) -> &TokenStore {
+        &self.tokens
+    }
+
     pub fn with_login_life(mut self, d: Duration) -> Self {
         self.login_life = d;
         self
@@ -138,17 +203,18 @@ impl Auth {
         self.login_life
     }
 
-    /// Bearer, then proxy identity, then session cookie. The last two are always Owner.
-    pub fn authenticate_request(&self, headers: &HeaderMap) -> Result<(Tier, Via), AuthError> {
+    /// Bearer, then proxy identity, then session cookie. The last two are always Owner tier.
+    pub fn authenticate_request(&self, headers: &HeaderMap) -> Result<Principal, AuthError> {
         let authz = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-        if let Ok(t) = self.authenticate(authz) {
-            return Ok((t, Via::Bearer));
+        if let Ok(p) = self.authenticate_bearer(authz) {
+            return Ok(p);
         }
-        if self.proxy.as_ref().is_some_and(|p| p.matches(headers)) {
-            return Ok((Tier::Owner, Via::Ambient));
+        if let Some(user) = self.proxy.as_ref().and_then(|p| p.matches(headers).map(|u| (u, p.admins.iter().any(|a| a == u)))) {
+            let role = if user.1 { Role::Admin } else { Role::Member };
+            return Ok(Principal { person: user.0.to_string(), role, tier: Tier::Owner, via: Via::Ambient });
         }
         if self.session_valid(headers) {
-            return Ok((Tier::Owner, Via::Ambient));
+            return Ok(Principal::built_in(Tier::Owner, Via::Ambient));
         }
         Err(AuthError::Unauthorized)
     }
@@ -213,6 +279,11 @@ impl Auth {
 
     /// `header` is the raw `Authorization` value.
     pub fn authenticate(&self, header: Option<&str>) -> Result<Tier, AuthError> {
+        self.authenticate_bearer(header).map(|p| p.tier)
+    }
+
+    /// Fixed tokens are the built-in person; a per-person token is that person at Agent tier.
+    pub fn authenticate_bearer(&self, header: Option<&str>) -> Result<Principal, AuthError> {
         let token = header.and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer "))).map(str::trim).unwrap_or("");
         if token.is_empty() {
             return Err(AuthError::Unauthorized);
@@ -220,10 +291,13 @@ impl Auth {
         // Both comparisons always run so timing does not reveal which tier exists.
         let owner = self.owner.as_ref().is_some_and(|t| ct_eq(t.as_bytes(), token.as_bytes()));
         let agent = self.agent.as_ref().is_some_and(|t| ct_eq(t.as_bytes(), token.as_bytes()));
+        let person = self.tokens.find(token);
         if owner {
-            Ok(Tier::Owner)
+            Ok(Principal::built_in(Tier::Owner, Via::Bearer))
         } else if agent {
-            Ok(Tier::Agent)
+            Ok(Principal::built_in(Tier::Agent, Via::Bearer))
+        } else if let Some(person) = person {
+            Ok(Principal { person, role: Role::Member, tier: Tier::Agent, via: Via::Bearer })
         } else {
             Err(AuthError::Unauthorized)
         }

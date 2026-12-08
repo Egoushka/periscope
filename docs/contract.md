@@ -32,6 +32,18 @@ Proxy and cookie callers are always Owner, and every non-GET request and WebSock
 
 ## MCP: `/mcp` Streamable HTTP; tools exactly as in the spec. Every tool except session_open takes `session`. Action results carry a snapshot diff by default; `snapshot(session, full?)`; `screenshot` only on request, downscaled. Page text is wrapped in `<untrusted-page-content>`.
 
+## People
+
+- Every authenticated request has a person id (1 to 64 of letters, digits, `.` `_` `-` `@`, not starting with a dot) and a role, Admin or Member; `GET /api/me` returns `tier`, `person`, `role`.
+- `PERISCOPE_OWNER_TOKEN`, `PERISCOPE_AGENT_TOKEN` and the cookie login are the built-in person `owner`, role Admin; their data stays where it was (`/data/profiles`, `/data/audit`).
+- A trusted-proxy user is the person named by the header value, which must be one of `PERISCOPE_PROXY_USERS` and a valid id; `owner` and unusable ids in that list are ignored with a warning.
+- Role is Admin when the proxy user is also listed in `PERISCOPE_ADMINS` (comma list), else Member; Admin does not yet open other people's data.
+- `POST /api/tokens {name}` returns the agent token once (201); `GET /api/tokens` lists name, created, lastUsed; `DELETE /api/tokens/{name}` revokes (204, 404 when not the caller's).
+- Token routes need a browser sign-in (cookie or proxy); any bearer token, owner or agent, gets 403, and a person sees and revokes only their own.
+- A per-person token is that person at Agent tier, role Member (read sessions, no profiles); it works on `/api` and `/mcp`; a revoked token gets 401.
+- Tokens are stored as SHA-256 only, in `/data/people/<person>/tokens.json` mode 0600; a file that cannot be read refuses its tokens.
+- Session and profile scoping by person follows in the next slice; until then sessions are still separated by tier only.
+
 ## Session ownership
 
 A session records the token tier that opened it. The Agent tier may touch (MCP tools, REST get, actions, snapshot, close) only Agent-opened sessions; on an Owner-opened session it gets the same not-found as for an unknown id. `GET /api/sessions` lists only Agent-opened sessions to an Agent token; Owner sees all. Owner-only whoever opened the session: the live view (WebSocket), REST screenshot, take over, hand back, profiles (Agent gets 403). REST screenshot of a withheld page returns 403, no image.

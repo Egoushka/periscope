@@ -8,6 +8,7 @@ pub mod fetch;
 pub mod handoff;
 pub mod manager;
 pub mod netpolicy;
+pub mod people;
 pub mod mcp;
 pub mod profiles;
 pub mod routes;

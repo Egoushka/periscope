@@ -574,3 +574,101 @@ async fn logout_and_expiry_end_the_session() {
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     assert_eq!(raw(&st, "GET", "/api/sessions", &[("cookie", &cookie)], None).await.0, StatusCode::UNAUTHORIZED);
 }
+
+const SEC: (&str, &str) = ("x-periscope-proxy-secret", "s3cret");
+
+fn people_state(r: &Rig, admins: &str) -> AppState {
+    let proxy = periscope::auth::ProxyConfig::new("Remote-User", "yehor, anna", "s3cret").map(|p| p.with_admins(admins));
+    with_auth(r, base_auth().with_proxy(proxy).with_data_dir(r._dir.path()))
+}
+
+/// A browser sign-in through the proxy as `user`.
+async fn as_user(st: &AppState, user: &str, method: &str, uri: &str, body: Option<serde_json::Value>) -> (StatusCode, serde_json::Value) {
+    let (s, _, b) = raw(st, method, uri, &[("remote-user", user), SEC, ("origin", ORIGIN)], body).await;
+    (s, serde_json::from_slice(&b).unwrap_or(serde_json::Value::Null))
+}
+
+#[tokio::test]
+async fn person_token_lifecycle_and_isolation() {
+    let r = chromium();
+    let st = people_state(&r, "");
+    let (s, made) = as_user(&st, "yehor", "POST", "/api/tokens", Some(serde_json::json!({"name": "laptop"}))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let token = made["token"].as_str().unwrap().to_string();
+    assert_eq!(made["name"], "laptop");
+
+    // the token is that person at Agent tier, and never appears again
+    let (s, me) = json(&st, "GET", "/api/me", Some(&token), None).await;
+    assert_eq!((s, me["person"].as_str(), me["tier"].as_str(), me["role"].as_str()), (StatusCode::OK, Some("yehor"), Some("agent"), Some("member")));
+    let (s, listed) = as_user(&st, "yehor", "GET", "/api/tokens", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["name"], "laptop");
+    assert!(listed[0]["created"].is_string() && listed[0]["lastUsed"].is_string());
+    assert!(!listed.to_string().contains(&token));
+    // a read session opens; an act session does not
+    assert_eq!(json(&st, "POST", "/api/sessions", Some(&token), Some(open_body("read"))).await.0, StatusCode::CREATED);
+    assert_eq!(json(&st, "POST", "/api/sessions", Some(&token), Some(open_body("act"))).await.0, StatusCode::FORBIDDEN);
+
+    // another person sees nothing of it and cannot revoke it
+    let (s, other) = as_user(&st, "anna", "GET", "/api/tokens", None).await;
+    assert_eq!((s, other.as_array().map(|a| a.len())), (StatusCode::OK, Some(0)));
+    assert_eq!(as_user(&st, "anna", "DELETE", "/api/tokens/laptop", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(json(&st, "GET", "/api/me", Some(&token), None).await.0, StatusCode::OK);
+
+    // only the hash is on disk
+    let file = std::fs::read_to_string(r._dir.path().join("people/yehor/tokens.json")).unwrap();
+    assert!(!file.contains(&token));
+
+    assert_eq!(as_user(&st, "yehor", "DELETE", "/api/tokens/laptop", None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(json(&st, "GET", "/api/me", Some(&token), None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(as_user(&st, "yehor", "DELETE", "/api/tokens/laptop", None).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn bearer_tokens_cannot_manage_tokens() {
+    let r = chromium();
+    let st = people_state(&r, "");
+    let (_, made) = as_user(&st, "yehor", "POST", "/api/tokens", Some(serde_json::json!({"name": "a"}))).await;
+    let mine = made["token"].as_str().unwrap().to_string();
+    let body = || Some(serde_json::json!({"name": "b"}));
+    for t in [AGENT, OWNER, mine.as_str()] {
+        assert_eq!(json(&st, "POST", "/api/tokens", Some(t), body()).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(json(&st, "GET", "/api/tokens", Some(t), None).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(json(&st, "DELETE", "/api/tokens/a", Some(t), None).await.0, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(json(&st, "GET", "/api/tokens", None, None).await.0, StatusCode::UNAUTHORIZED);
+    // the token that was refused for managing still lists as it was
+    assert_eq!(as_user(&st, "yehor", "GET", "/api/tokens", None).await.1.as_array().map(|a| a.len()), Some(1));
+    // bad and duplicate names
+    assert_eq!(as_user(&st, "yehor", "POST", "/api/tokens", Some(serde_json::json!({"name": "a"}))).await.0, StatusCode::CONFLICT);
+    assert_eq!(as_user(&st, "yehor", "POST", "/api/tokens", Some(serde_json::json!({"name": "../x"}))).await.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn every_sign_in_yields_a_person_and_role() {
+    let r = chromium();
+    let st = people_state(&r, "yehor, nobody");
+    let me = |user: &'static str| {
+        let st = st.clone();
+        async move { as_user(&st, user, "GET", "/api/me", None).await.1 }
+    };
+    let (y, a) = (me("yehor").await, me("anna").await);
+    assert_eq!((y["person"].as_str(), y["role"].as_str(), y["tier"].as_str()), (Some("yehor"), Some("admin"), Some("owner")));
+    assert_eq!((a["person"].as_str(), a["role"].as_str()), (Some("anna"), Some("member")));
+    // fixed tokens and the cookie are the built-in person
+    for t in [OWNER, AGENT] {
+        let m = json(&st, "GET", "/api/me", Some(t), None).await.1;
+        assert_eq!((m["person"].as_str(), m["role"].as_str()), (Some("owner"), Some("admin")));
+    }
+    let (_, cookie, _) = login_with(&st, OWNER).await;
+    let (_, _, b) = raw(&st, "GET", "/api/me", &[("cookie", cookie.as_deref().unwrap())], None).await;
+    let m: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!((m["person"].as_str(), m["role"].as_str(), m["tier"].as_str()), (Some("owner"), Some("admin"), Some("owner")));
+    // a header cannot claim the built-in person or an unusable id
+    for bad in ["owner", "../x"] {
+        let proxy = periscope::auth::ProxyConfig::new("Remote-User", &format!("{bad}, anna"), "s3cret");
+        let st = with_auth(&r, base_auth().with_proxy(proxy));
+        assert_eq!(raw(&st, "GET", "/api/me", &[("remote-user", bad), SEC], None).await.0, StatusCode::UNAUTHORIZED);
+    }
+}
