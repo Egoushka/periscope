@@ -519,7 +519,7 @@ impl Manager {
                 escalated_from: None,
                 url_at_handoff: String::new(),
                 acted_on: Vec::new(),
-                unasked: false,
+                unasked: req.driver == Driver::Human,
                 viewers: Arc::new(AtomicUsize::new(0)),
                 released: Arc::new(Notify::new()),
                 events,
