@@ -4,6 +4,8 @@ A browser that agents and a person share. An agent drives a session over MCP; yo
 
 It is a Rust workspace: a control plane (`crates/periscope`) that owns sessions, profiles and capacity, a CDP and BiDi client (`crates/periscope-driver`), and a supervisor (`crates/periscope-engined`) that runs inside each engine container. The UI is Angular (`ui/`). Design and contracts: `docs/contract.md`, `docs/driver-api.md`.
 
+Docs: <https://hrabovskyi.online/projects/periscope/docs/>
+
 ## Quick start
 
 ```sh
