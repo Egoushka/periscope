@@ -224,8 +224,15 @@
   // focusing one would let the browser forward the keys to a field the guard never saw.
   function field(ref) {
     const el = need(ref);
-    if (el.tagName === 'LABEL') throw new Error('NOT_EDITABLE ' + ref);
+    if (el.tagName === 'LABEL' || !typable(el)) throw new Error('NOT_EDITABLE ' + ref);
     return el;
+  }
+  const NOT_TYPABLE = new Set(['button', 'submit', 'reset', 'image', 'file', 'hidden']);
+  // Only these can take typed input; focusing anything else leaves focus where it was, so keys would land elsewhere.
+  function typable(el) {
+    if (isEditable(el)) return true;
+    if (el.tagName === 'INPUT') return !NOT_TYPABLE.has((el.type || 'text').toLowerCase());
+    return el.tagName === 'TEXTAREA' || el.tagName === 'SELECT';
   }
   function takesValue(el) { return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT'; }
 
@@ -322,6 +329,20 @@
     throw new Error('VALUE_NOT_SET ' + (ref || el.tagName.toLowerCase()));
   }
   // Lets the driver confirm that real key input reached the field; an engine may accept the input command and do nothing.
+  // The element that really holds focus, followed into open shadow roots and same-origin frames.
+  function deepActive() {
+    let a = document.activeElement;
+    for (let i = 0; a && i < 16; i++) {
+      let inner = null;
+      if (a.shadowRoot && a.shadowRoot.activeElement) inner = a.shadowRoot.activeElement;
+      else if (a.tagName === 'IFRAME') { try { const d = a.contentDocument; if (d && d.activeElement && d.activeElement !== d.body) inner = d.activeElement; } catch (e) {} }
+      if (!inner) break;
+      a = inner;
+    }
+    return a;
+  }
+  // True only when the named element itself has focus; any key input sent when this is false would reach another element.
+  S.focused = function (ref) { return deepActive() === need(ref); };
   S.holds = function (ref, text) {
     const el = field(ref);
     if (el.isContentEditable) return el.textContent === text;

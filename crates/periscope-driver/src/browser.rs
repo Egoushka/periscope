@@ -162,7 +162,8 @@ impl Context {
         }
         match self.browser.conn.call("Storage.getCookies", p, None).await {
             Ok(v) => Ok(cookies_from_cdp(&v)),
-            Err(Error::Protocol { .. }) => {
+            // The Network.* fallbacks carry no context id (on BiDi they hit the default context), so an isolated context errors instead.
+            Err(Error::Protocol { .. }) if self.ctx.is_none() => {
                 let page = self.any_page().await?;
                 let v = page.cdp("Network.getAllCookies", json!({})).await?;
                 Ok(cookies_from_cdp(&v))
@@ -181,7 +182,7 @@ impl Context {
         }
         match self.browser.conn.call("Storage.setCookies", p, None).await {
             Ok(_) => Ok(()),
-            Err(Error::Protocol { .. }) => {
+            Err(Error::Protocol { .. }) if self.ctx.is_none() => {
                 let page = self.any_page().await?;
                 page.cdp("Network.setCookies", json!({"cookies": list})).await.map(|_| ())
             }

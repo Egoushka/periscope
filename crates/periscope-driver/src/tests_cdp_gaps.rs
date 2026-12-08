@@ -185,3 +185,21 @@ async fn new_context_denies_permissions_and_downloads() {
     assert!(perms.iter().all(|c| c.params["setting"] == "denied" && c.params["browserContextId"] == "CTX1"));
     assert_eq!(fake.calls_of("Browser.setDownloadBehavior")[0].params["behavior"], "deny");
 }
+
+#[tokio::test]
+async fn an_isolated_context_never_falls_back_to_context_less_cookie_calls() {
+    let h = cdp_handler(|_| Ok(Value::Null));
+    let fake = start(move |c| match c.method.as_str() {
+        "Storage.getCookies" | "Storage.setCookies" => (Reply::Err(-32601, "not found"), vec![]),
+        _ => h(c),
+    })
+    .await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let ctx = b.new_context().await.unwrap();
+    ctx.new_page().await.unwrap();
+    let c = Cookie { name: "sid".into(), value: "1".into(), domain: "x.test".into(), path: "/".into(), expires: None, http_only: true, secure: false, same_site: None };
+    assert!(matches!(ctx.cookies().await, Err(Error::Protocol { .. })));
+    assert!(matches!(ctx.set_cookies(&[c]).await, Err(Error::Protocol { .. })));
+    assert!(fake.calls_of("Network.getAllCookies").is_empty());
+    assert!(fake.calls_of("Network.setCookies").is_empty());
+}

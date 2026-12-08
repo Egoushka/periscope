@@ -65,6 +65,15 @@ struct DriverHost {
     http: reqwest::Client,
 }
 
+/// Runs `cleanup` whether or not `first` failed, so a context is never left open. The first error wins.
+async fn finally<T>(first: DriverResult<T>, cleanup: impl std::future::Future<Output = DriverResult<()>>) -> DriverResult<T> {
+    let second = cleanup.await;
+    match first {
+        Err(e) => Err(e),
+        Ok(v) => second.map(|()| v),
+    }
+}
+
 #[async_trait]
 impl ContextHost for DriverHost {
     async fn new_page(&self, state: Option<&StorageState>) -> DriverResult<Box<dyn PageDriver>> {
@@ -73,10 +82,17 @@ impl ContextHost for DriverHost {
         if !ctx.isolated() {
             return Err(Error::Unsupported(periscope_driver::ONE_SESSION.into()));
         }
-        if let Some(s) = state {
-            ctx.storage_import(s).await?;
+        let made = async {
+            if let Some(s) = state {
+                ctx.storage_import(s).await?;
+            }
+            ctx.new_page().await
         }
-        let page = ctx.new_page().await?;
+        .await;
+        let page = match made {
+            Ok(p) => p,
+            Err(e) => return finally(Err(e), ctx.close()).await,
+        };
         Ok(Box::new(DriverPage { ctx, page, cast: Mutex::new(None) }))
     }
 
@@ -146,11 +162,12 @@ impl PageDriver for DriverPage {
         if let Some(c) = self.cast.lock().await.take() {
             c.stop().await;
         }
-        self.page.close().await?;
+        let closed = self.page.close().await;
         if self.ctx.isolated() {
-            self.ctx.close().await?;
+            finally(closed, self.ctx.close()).await
+        } else {
+            closed
         }
-        Ok(())
     }
     async fn export_state(&self) -> DriverResult<StorageState> {
         self.ctx.storage_export().await
@@ -232,5 +249,31 @@ impl PageDriver for FetchDriver {
     }
     async fn close(&self) -> DriverResult<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn cleanup_runs_after_a_failure_and_the_first_error_is_returned() {
+        let ran = AtomicBool::new(false);
+        let r: DriverResult<u8> = finally(Err(Error::Connect("first".into())), async {
+            ran.store(true, Ordering::SeqCst);
+            Err(Error::Connect("second".into()))
+        })
+        .await;
+        assert!(ran.load(Ordering::SeqCst));
+        assert!(r.unwrap_err().to_string().contains("first"));
+    }
+
+    #[tokio::test]
+    async fn cleanup_failure_is_returned_when_the_work_succeeded() {
+        let r: DriverResult<u8> = finally(Ok(7), async { Err(Error::Connect("second".into())) }).await;
+        assert!(r.unwrap_err().to_string().contains("second"));
+        assert_eq!(finally(Ok(7), async { Ok(()) }).await.unwrap(), 7);
     }
 }

@@ -217,6 +217,39 @@ async fn known_script_codes_survive_with_their_ref() {
     assert_eq!(p.submit("e9").await.unwrap_err().to_string(), "element not found: e9");
 }
 
+async fn typing_page(focused: bool) -> (crate::testutil::Fake, crate::Page) {
+    let fake = start(cdp_handler(move |e| {
+        if called(e, "layout") || called(e, "focus") || called(e, "holds") {
+            Ok(json!(true))
+        } else if called(e, "focused") {
+            Ok(json!(focused))
+        } else {
+            Ok(Value::Null)
+        }
+    }))
+    .await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let p = b.default_context().new_page().await.unwrap();
+    (fake, p)
+}
+
+#[tokio::test]
+async fn no_key_input_is_sent_when_the_named_element_does_not_hold_focus() {
+    let (fake, p) = typing_page(false).await;
+    for text in ["hunter2", ""] {
+        assert_eq!(p.type_text("e3", text).await.unwrap_err().to_string(), "script error: NOT_EDITABLE e3");
+    }
+    assert!(fake.calls_of("Input.insertText").is_empty());
+    assert!(fake.calls_of("Input.dispatchKeyEvent").is_empty());
+}
+
+#[tokio::test]
+async fn keys_are_sent_once_the_named_element_holds_focus() {
+    let (fake, p) = typing_page(true).await;
+    p.type_text("e3", "abc").await.unwrap();
+    assert_eq!(fake.calls_of("Input.insertText").len(), 1);
+}
+
 #[tokio::test]
 async fn the_walker_is_injected_fresh_and_never_read_from_the_page() {
     let fake = start(cdp_handler(|_| Ok(json!({"url": "u", "title": "t", "nodes": []})))).await;

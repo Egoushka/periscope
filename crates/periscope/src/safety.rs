@@ -61,6 +61,51 @@ fn name_is_sensitive(s: &str) -> bool {
     CONTAINS.iter().any(|p| joined.contains(p))
 }
 
+// Names that carry a credential in a URL query. These are not applied to form fields: a field named
+// `code` or `key` is ordinary, a query parameter of that name is usually not.
+const URL_EXACT_TOKENS: &[&str] = &["token", "code", "key", "secret", "sig", "signature", "session", "sid", "auth", "oauth", "jwt", "bearer", "apikey"];
+const URL_CONTAINS: &[&str] = &["token", "secret", "apikey", "signature", "authorization"];
+pub const URL_MARK: &str = "REDACTED";
+
+fn query_name_is_sensitive(name: &str) -> bool {
+    if name_is_sensitive(name) {
+        return true;
+    }
+    let toks = tokens(name);
+    toks.iter().any(|t| URL_EXACT_TOKENS.contains(&t.as_str())) || URL_CONTAINS.iter().any(|p| toks.concat().contains(p))
+}
+
+/// A URL that is safe to show an agent: no fragment, no user info, and the value of every query
+/// parameter whose name looks like a credential replaced by a fixed mark. `state` counts as one
+/// when a `code` parameter comes with it. A path that embeds a token is not recognised.
+pub fn redact_url(url: &str) -> String {
+    let Ok(mut u) = url::Url::parse(url) else {
+        return url.split(['#', '?']).next().unwrap_or("").to_string();
+    };
+    u.set_fragment(None);
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    let Some(q) = u.query().map(str::to_string) else { return u.to_string() };
+    let name_of = |seg: &str| url::form_urlencoded::parse(seg.split('=').next().unwrap_or("").as_bytes()).next().map(|(k, _)| k.into_owned()).unwrap_or_default();
+    let has_code = q.split('&').any(|seg| tokens(&name_of(seg)).iter().any(|t| t == "code"));
+    let out: Vec<String> = q
+        .split('&')
+        .map(|seg| match seg.split_once('=') {
+            Some((raw, _)) => {
+                let name = name_of(seg);
+                if query_name_is_sensitive(&name) || (has_code && name.eq_ignore_ascii_case("state")) {
+                    format!("{raw}={URL_MARK}")
+                } else {
+                    seg.to_string()
+                }
+            }
+            None => seg.to_string(),
+        })
+        .collect();
+    u.set_query(Some(&out.join("&")));
+    u.to_string()
+}
+
 fn autocomplete_is_sensitive(ac: &str) -> bool {
     ac.split_whitespace().any(|t| {
         let t = t.to_ascii_lowercase();
@@ -164,6 +209,26 @@ mod tests {
         let mut n = input("text");
         n.autocomplete = Some("email".into());
         assert!(check_write(Policy::Act, Write::Type, &n).is_ok());
+    }
+
+    #[test]
+    fn urls_lose_fragment_user_info_and_credential_values() {
+        for (url, want) in [
+            ("https://a.example/cb#access_token=abc&x=1", "https://a.example/cb"),
+            ("https://a.example/cb?code=abc&state=xyz&page=2", "https://a.example/cb?code=REDACTED&state=REDACTED&page=2"),
+            ("https://a.example/p?state=xyz&page=2", "https://a.example/p?state=xyz&page=2"),
+            ("https://a.example/?access_token=a&id_token=b&refresh_token=c", "https://a.example/?access_token=REDACTED&id_token=REDACTED&refresh_token=REDACTED"),
+            ("https://a.example/?api_key=a&apiKey=b&apikey=c&key=d&secret=e&sig=f&signature=g", "https://a.example/?api_key=REDACTED&apiKey=REDACTED&apikey=REDACTED&key=REDACTED&secret=REDACTED&sig=REDACTED&signature=REDACTED"),
+            ("https://a.example/?session=a&sid=b&auth=c&password=d&user_password=e&cvv=f&otp_code=g&pwd=h&token=i", "https://a.example/?session=REDACTED&sid=REDACTED&auth=REDACTED&password=REDACTED&user_password=REDACTED&cvv=REDACTED&otp_code=REDACTED&pwd=REDACTED&token=REDACTED"),
+            ("https://a.example/?q=monkey&keyword=x&author=y&copy=z", "https://a.example/?q=monkey&keyword=x&author=y&copy=z"),
+            ("https://a.example/?tok%65n=a&flag&q=b%20c", "https://a.example/?tok%65n=REDACTED&flag&q=b%20c"),
+            ("https://user:pw@a.example/x?y=1#frag", "https://a.example/x?y=1"),
+            ("about:blank", "about:blank"),
+            ("", ""),
+            ("not a url?token=a#b", "not a url"),
+        ] {
+            assert_eq!(redact_url(url), want, "{url}");
+        }
     }
 
     #[test]

@@ -22,6 +22,11 @@ fn refs_are_stable_and_a_page_supplied_script_object_is_ignored() {
 }
 
 #[test]
+fn typing_only_reaches_the_named_element() {
+    run_node("walker_focus.js");
+}
+
+#[test]
 fn typed_text_that_does_not_stick_is_an_error() {
     let dir = env!("CARGO_MANIFEST_DIR");
     let out = match Command::new("node").arg(format!("{dir}/tests/walker_value.js")).arg(format!("{dir}/js/walker.js")).output() {

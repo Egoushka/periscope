@@ -312,6 +312,10 @@ impl Page {
     pub async fn type_text(&self, reference: &str, text: &str) -> Result<()> {
         if self.use_layout().await? {
             self.walker("focus", &[json!(reference), json!(true)]).await?;
+            // A focus() that did not take leaves the keys going to whatever was focused before, e.g. a password field.
+            if self.walker("focused", &[json!(reference)]).await?.as_bool() != Some(true) {
+                return Err(known_script_error(&format!("NOT_EDITABLE {reference}"), reference));
+            }
             let real = if text.is_empty() { self.key("Delete").await } else { self.insert_text(text).await };
             match real {
                 Err(Error::Protocol { .. }) | Err(Error::Unsupported(_)) => {}

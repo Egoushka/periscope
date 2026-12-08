@@ -28,7 +28,7 @@ use crate::handoff::{DoneWhen, is_sensitive_reason, origin_path, State as HState
 use crate::manager::{Manager, ManagerError, OpenRequest, Who};
 use crate::netpolicy::NetPolicy;
 use crate::registry::Driver;
-use crate::safety::Policy;
+use crate::safety::{redact_url, Policy};
 
 /// Who is calling; set by the auth layer in front of `/mcp`.
 #[derive(Clone, Debug)]
@@ -64,6 +64,55 @@ fn mgr(e: ManagerError) -> String {
 
 fn guard(e: GuardError) -> String {
     e.to_string()
+}
+
+/// What `read_checked` found.
+pub enum Read<T> {
+    /// The page, before or after the read, is one the agent must not see; nothing was kept.
+    Withheld(String),
+    /// The content, with the URL the page held before and after the read.
+    Content(String, T),
+}
+
+pub enum ReadError {
+    Manager(ManagerError),
+    Driver(String),
+    /// The URL changed during the read, twice in a row.
+    Navigating,
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadError::Manager(e) => write!(f, "{e}"),
+            ReadError::Driver(e) => write!(f, "{e}"),
+            ReadError::Navigating => write!(f, "the page was navigating while it was read; try again"),
+        }
+    }
+}
+
+/// The only way a tool or route takes page-derived content for an agent. The URL is checked against the
+/// withholding rule before `read` and read again after it: a click does not wait for navigation, so
+/// the page can change between the two. A changed URL is re-read once; a second change is an error.
+pub async fn read_checked<T, Fut>(m: &Manager, who: &Who, id: &str, page: &dyn crate::driver_seam::PageDriver, read: impl Fn() -> Fut) -> Result<Read<T>, ReadError>
+where
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    for _ in 0..2 {
+        let before = page.url().await.map_err(|e| ReadError::Driver(e.to_string()))?;
+        if m.is_blocked(who, id, &before).await.map_err(ReadError::Manager)? {
+            return Ok(Read::Withheld(before));
+        }
+        let value = read().await.map_err(ReadError::Driver)?;
+        let after = page.url().await.map_err(|e| ReadError::Driver(e.to_string()))?;
+        if m.is_blocked(who, id, &after).await.map_err(ReadError::Manager)? {
+            return Ok(Read::Withheld(after));
+        }
+        if after == before {
+            return Ok(Read::Content(after, value));
+        }
+    }
+    Err(ReadError::Navigating)
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -208,18 +257,23 @@ impl Mcp {
 
     async fn view_inner(&self, who: &Who, id: &str, full: bool, scope: Option<(&str, Option<u32>)>) -> Out {
         let page = self.m.page(who, id).await.map_err(mgr)?;
-        let url = page.url().await.map_err(|e| e.to_string())?;
-        if self.m.is_blocked(who, id, &url).await.map_err(mgr)? {
-            return Ok(self.metered(id, &url, text(WITHHELD_NOTICE)));
-        }
-        let next = page.snapshot().await.ok();
-        let whole = match scope {
-            None => page.snapshot_text().await.map_err(|e| e.to_string())?,
-            Some((r, d)) => next
-                .as_ref()
-                .and_then(|n| n.subtree(r, d))
-                .ok_or_else(|| format!("unknown ref {r}: it is not on the page now; take a full snapshot for current refs"))?
-                .text(),
+        let read = read_checked(&self.m, who, id, &*page, || async {
+            let next = page.snapshot().await.ok();
+            let whole = match scope {
+                None => page.snapshot_text().await.map_err(|e| e.to_string())?,
+                Some((r, d)) => next
+                    .as_ref()
+                    .and_then(|n| n.subtree(r, d))
+                    .ok_or_else(|| format!("unknown ref {r}: it is not on the page now; take a full snapshot for current refs"))?
+                    .text(),
+            };
+            Ok((next, whole))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let (url, (next, whole)) = match read {
+            Read::Withheld(url) => return Ok(self.metered(id, &url, text(WITHHELD_NOTICE))),
+            Read::Content(url, v) => (url, v),
         };
         let mut prev = self.m.snapshots.lock().await;
         let body = match (full, prev.get(id), &next) {
@@ -256,7 +310,7 @@ impl Mcp {
             }
             (Some(_), None) => {}
         }
-        Ok(self.metered(id, &url, text(format!("url: {url}\n{}", wrap_untrusted(&body)))))
+        Ok(self.metered(id, &url, text(format!("url: {}\n{}", redact_url(&url), wrap_untrusted(&body)))))
     }
 
     async fn after_write(&self, id: &str, c: &Caller, tool: &str, summary: &str, r: Out) -> Out {
@@ -359,16 +413,21 @@ impl Mcp {
 
     pub async fn screenshot(&self, c: &Caller, p: SessionP) -> Out {
         let (page, _) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
-        let url = page.url().await.map_err(|e| e.to_string())?;
-        if self.m.is_blocked(&c.who(), &p.session, &url).await.map_err(mgr)? {
-            return Ok(self.metered(&p.session, &url, text(WITHHELD_NOTICE)));
-        }
         // A pixel image cannot hide a typed secret, so any filled sensitive field withholds it.
-        let snap = page.snapshot().await.map_err(|e| e.to_string())?;
-        if snap.nodes.iter().any(|n| n.redacted && n.filled) {
-            return Ok(self.metered(&p.session, &url, text("Screenshot withheld: a sensitive field holds a value. Use the snapshot instead.")));
-        }
-        let png = downscale_png(self.m.screenshot(&c.who(), &p.session).await.map_err(mgr)?);
+        let read = read_checked(&self.m, &c.who(), &p.session, &*page, || async {
+            let snap = page.snapshot().await.map_err(|e| e.to_string())?;
+            if snap.nodes.iter().any(|n| n.redacted && n.filled) {
+                return Ok(None);
+            }
+            Ok(Some(downscale_png(self.m.screenshot(&c.who(), &p.session).await.map_err(mgr)?)))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let (url, png) = match read {
+            Read::Withheld(url) => return Ok(self.metered(&p.session, &url, text(WITHHELD_NOTICE))),
+            Read::Content(url, None) => return Ok(self.metered(&p.session, &url, text("Screenshot withheld: a sensitive field holds a value. Use the snapshot instead."))),
+            Read::Content(url, Some(png)) => (url, png),
+        };
         let _ = self.m.record(&p.session, &c.actor, "screenshot", "screenshot", "ok").await;
         Ok(self.metered(&p.session, &url, vec![ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(png), "image/png")]))
     }
@@ -383,17 +442,16 @@ impl Mcp {
         let found = tokio::time::timeout(limit, async {
             loop {
                 // A withheld page must not answer "found" or "timed out": that leaks its text.
-                if let Ok(u) = page.url().await {
-                    if self.m.is_blocked(&c.who(), &p.session, &u).await.unwrap_or(true) {
-                        break;
-                    }
-                }
-                if let Ok(s) = page.snapshot().await {
+                let seen = read_checked(&self.m, &c.who(), &p.session, &*page, || async {
+                    let s = page.snapshot().await.map_err(|e| e.to_string())?;
                     let t = p.text.as_ref().is_none_or(|t| s.text().contains(t.as_str()));
                     let r = p.reference.as_ref().is_none_or(|r| s.find(r).is_some());
-                    if t && r {
-                        break;
-                    }
+                    Ok(t && r)
+                })
+                .await;
+                match seen {
+                    Ok(Read::Withheld(_)) | Err(ReadError::Manager(_)) | Ok(Read::Content(_, true)) => break,
+                    _ => {}
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -409,11 +467,11 @@ impl Mcp {
     /// One tab per session: the engine drivers hold a single page.
     pub async fn tabs(&self, c: &Caller, p: SessionP) -> Out {
         let (page, _) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
-        let url = page.url().await.map_err(|e| e.to_string())?;
-        if self.m.is_blocked(&c.who(), &p.session, &url).await.map_err(mgr)? {
-            return Ok(self.metered(&p.session, &url, text(WITHHELD_NOTICE)));
-        }
-        let title = page.snapshot().await.map(|s| s.title).unwrap_or_default();
+        let read = read_checked(&self.m, &c.who(), &p.session, &*page, || async { Ok(page.snapshot().await.map(|s| s.title).unwrap_or_default()) }).await.map_err(|e| e.to_string())?;
+        let (url, title) = match read {
+            Read::Withheld(url) => return Ok(self.metered(&p.session, &url, text(WITHHELD_NOTICE))),
+            Read::Content(url, t) => (url, t),
+        };
         Ok(self.metered(&p.session, &url, text(format!("1 tab (active)\nurl: {}\n{}", origin_path(&url), wrap_untrusted(&title)))))
     }
 
@@ -1187,5 +1245,155 @@ mod tests {
         let r = mcp.wait_for(&owner(), WaitP { session: id, text: Some("never".into()), reference: None, timeout_ms: Some(u64::MAX / 2) }).await;
         assert!(r.is_err());
         assert!(t0.elapsed() < Duration::from_millis(1500), "{:?}", t0.elapsed());
+    }
+
+    /// A page whose URL moves on while it is being read: each `snapshot()` returns the old page and
+    /// then switches to the next URL in the queue, as a navigation that commits mid-read does.
+    struct Flip {
+        inner: crate::driver_seam::fake::FakePage,
+        next: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    #[async_trait]
+    impl PageDriver for Flip {
+        async fn goto(&self, url: &str) -> DriverResult<()> {
+            self.inner.goto(url).await
+        }
+        async fn back(&self) -> DriverResult<()> {
+            self.inner.back().await
+        }
+        async fn url(&self) -> DriverResult<String> {
+            self.inner.url().await
+        }
+        async fn snapshot(&self) -> DriverResult<periscope_driver::Snapshot> {
+            let s = self.inner.snapshot().await?;
+            let mut q = self.next.lock().unwrap();
+            if !q.is_empty() {
+                self.inner.snapshot.lock().unwrap().url = q.remove(0);
+            }
+            Ok(s)
+        }
+        async fn click(&self, r: &str) -> DriverResult<()> {
+            self.inner.click(r).await
+        }
+        async fn type_text(&self, r: &str, t: &str) -> DriverResult<()> {
+            self.inner.type_text(r, t).await
+        }
+        async fn select(&self, r: &str, v: &str) -> DriverResult<()> {
+            self.inner.select(r, v).await
+        }
+        async fn screenshot_png(&self) -> DriverResult<Vec<u8>> {
+            self.inner.screenshot_png().await
+        }
+        async fn js_exception_count(&self) -> DriverResult<u32> {
+            Ok(0)
+        }
+        async fn close(&self) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn set_net_policy(&self, p: Arc<NetPolicy>) -> DriverResult<()> {
+            self.inner.set_net_policy(p).await
+        }
+    }
+    struct FlipHost(Arc<std::sync::Mutex<Vec<String>>>);
+    #[async_trait]
+    impl ContextHost for FlipHost {
+        async fn new_page(&self, _s: Option<&periscope_driver::StorageState>) -> DriverResult<Box<dyn PageDriver>> {
+            let inner = page_with(vec![Node { role: "text".into(), name: "SECRET-TEXT".into(), ..Default::default() }]);
+            inner.snapshot.lock().unwrap().title = "SECRET-TITLE".into();
+            Ok(Box::new(Flip { inner, next: self.0.clone() }))
+        }
+        async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)> {
+            Ok((None, None))
+        }
+    }
+    struct FlipConn(Arc<std::sync::Mutex<Vec<String>>>);
+    #[async_trait]
+    impl Connector for FlipConn {
+        async fn host(&self, _e: Engine) -> DriverResult<Arc<dyn ContextHost>> {
+            Ok(Arc::new(FlipHost(self.0.clone())))
+        }
+    }
+
+    /// A session on `https://ok.test/` with `https://shop.test` withheld after a card hand-off.
+    async fn flip_setup() -> (Arc<Manager>, Mcp, String, Arc<std::sync::Mutex<Vec<String>>>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let next = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let vars = HashMap::from([("PERISCOPE_ENGINE_CHROMIUM".to_string(), "http://chromium:9222".to_string())]);
+        let m = Arc::new(Manager::new(Arc::new(Registry::from_vars(&vars)), Arc::new(FlipConn(next.clone())), ProfileStore::new(dir.path(), None), CostBook::in_memory(), PathBuf::from(dir.path())));
+        let mcp = Mcp::new(m.clone());
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        let page = m.page(&Who::owner(), &id).await.unwrap();
+        page.goto("https://shop.test/pay").await.unwrap();
+        let task = {
+            let (mcp, id) = (mcp.clone(), id.clone());
+            tokio::spawn(async move { mcp.handoff(&owner(), HandoffP { session: id, reason: "enter the credit card".into(), done_when: None }, std::future::pending()).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        m.handback(&Who::owner(), &id, "person").await.unwrap();
+        task.await.unwrap().unwrap();
+        page.goto("https://ok.test/").await.unwrap();
+        (m, mcp, id, next, dir)
+    }
+
+    #[tokio::test]
+    async fn a_page_that_becomes_withheld_during_the_read_returns_the_notice_and_no_text() {
+        let (m, mcp, id, next, _d) = flip_setup().await;
+        let flip_to_withheld = || *next.lock().unwrap() = vec!["https://shop.test/pay".to_string()];
+        let sess = || SessionP { session: id.clone() };
+
+        flip_to_withheld();
+        let out = first_text(&mcp.snapshot(&owner(), SnapshotP { session: id.clone(), full: Some(true), reference: None, depth: None }).await.unwrap());
+        assert!(out.contains("withheld") && !out.contains("SECRET"), "snapshot: {out}");
+
+        flip_to_withheld();
+        let out = first_text(&mcp.tabs(&owner(), sess()).await.unwrap());
+        assert!(out.contains("withheld") && !out.contains("SECRET") && !out.contains("shop.test"), "tabs: {out}");
+
+        let page = m.page(&Who::owner(), &id).await.unwrap();
+        page.goto("https://ok.test/").await.unwrap();
+        flip_to_withheld();
+        let out = first_text(&mcp.screenshot(&owner(), sess()).await.unwrap());
+        assert!(out.contains("withheld") && !out.contains("image"), "screenshot: {out}");
+
+        page.goto("https://ok.test/").await.unwrap();
+        flip_to_withheld();
+        let r = mcp.wait_for(&owner(), WaitP { session: id.clone(), text: Some("SECRET-TEXT".into()), reference: None, timeout_ms: Some(2000) }).await;
+        let out = first_text(&r.unwrap());
+        assert!(out.contains("withheld") && !out.contains("SECRET"), "wait_for: {out}");
+
+        page.goto("https://ok.test/").await.unwrap();
+        flip_to_withheld();
+        let (app, _w) = rest(m);
+        let (s, b) = call(&app, "own", &format!("/api/sessions/{id}/snapshot")).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert!(!String::from_utf8_lossy(&b).contains("SECRET"));
+    }
+
+    #[tokio::test]
+    async fn a_page_that_keeps_navigating_is_an_error_not_content() {
+        let (m, mcp, id, next, _d) = flip_setup().await;
+        *next.lock().unwrap() = ["a", "b", "c", "d"].map(|x| format!("https://ok.test/{x}")).to_vec();
+        let e = mcp.snapshot(&owner(), SnapshotP { session: id.clone(), full: Some(true), reference: None, depth: None }).await.unwrap_err();
+        assert!(e.contains("navigating") && !e.contains("SECRET"), "{e}");
+
+        // One move between two readable pages is re-read once and then returned.
+        *next.lock().unwrap() = vec!["https://ok.test/c".to_string()];
+        let out = first_text(&mcp.snapshot(&owner(), SnapshotP { session: id.clone(), full: Some(true), reference: None, depth: None }).await.unwrap());
+        assert!(out.contains("SECRET-TEXT") && out.contains("url: https://ok.test/c"), "{out}");
+        let _ = m;
+    }
+
+    #[tokio::test]
+    async fn snapshot_url_line_has_no_fragment_and_no_credential_values() {
+        let (m, mcp, id, _next, _d) = flip_setup().await;
+        m.page(&Who::owner(), &id).await.unwrap().goto("https://ok.test/cb?code=abc123&state=st9&page=2#access_token=zzz").await.unwrap();
+        let out = first_text(&mcp.snapshot(&owner(), SnapshotP { session: id.clone(), full: Some(true), reference: None, depth: None }).await.unwrap());
+        assert!(out.contains("url: https://ok.test/cb?code=REDACTED&state=REDACTED&page=2"), "{out}");
+        assert!(!out.contains("abc123") && !out.contains("st9") && !out.contains("zzz"), "{out}");
+        let (app, _w) = rest(m);
+        let (s, b) = call(&app, "own", &format!("/api/sessions/{id}/snapshot")).await;
+        let body = String::from_utf8_lossy(&b).to_string();
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert!(body.contains("code=REDACTED") && !body.contains("abc123") && !body.contains("zzz"), "{body}");
     }
 }

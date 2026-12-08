@@ -16,10 +16,11 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::auth::{agent_name, Auth, AuthError, Role, Tier, Via};
 use crate::driver_seam::InputEvent;
+use crate::mcp::{read_checked, Read, ReadError};
 use crate::manager::{Manager, ManagerError, OpenRequest, Who};
 use crate::people::TokenError;
 use crate::registry::{Driver, Engine};
-use crate::safety::Policy;
+use crate::safety::{redact_url, Policy};
 use crate::util;
 
 #[derive(Clone)]
@@ -380,16 +381,31 @@ struct SnapshotQuery {
 }
 
 /// The page tree, whole or only the subtree under `ref` (to `depth` levels). Never a diff.
+fn read_error(e: ReadError) -> ApiError {
+    match e {
+        ReadError::Manager(e) => e.into(),
+        ReadError::Driver(e) => ApiError(StatusCode::BAD_GATEWAY, e),
+        ReadError::Navigating => ApiError(StatusCode::CONFLICT, ReadError::Navigating.to_string()),
+    }
+}
+
 async fn snapshot(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>, Query(q): Query<SnapshotQuery>) -> Res<Json<serde_json::Value>> {
     let page = st.manager.page(&c.who(), &id).await?;
-    let url = page.url().await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
-    if st.manager.is_blocked(&c.who(), &id, &url).await? {
-        return Err(ApiError(StatusCode::FORBIDDEN, "the page is withheld from the agent".into()));
-    }
-    let snap = page.snapshot().await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let want_text = q.reference.is_none();
+    let read = read_checked(&st.manager, &c.who(), &id, &*page, || async {
+        let snap = page.snapshot().await.map_err(|e| e.to_string())?;
+        let t = if want_text { Some(page.snapshot_text().await.map_err(|e| e.to_string())?) } else { None };
+        Ok((snap, t))
+    })
+    .await
+    .map_err(read_error)?;
+    let (url, (snap, whole)) = match read {
+        Read::Withheld(_) => return Err(ApiError(StatusCode::FORBIDDEN, "the page is withheld from the agent".into())),
+        Read::Content(url, v) => (url, v),
+    };
     let (snap, text) = match q.reference.as_deref() {
         None => {
-            let t = page.snapshot_text().await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+            let t = whole.unwrap_or_default();
             (snap, t)
         }
         Some(r) => {
@@ -399,17 +415,17 @@ async fn snapshot(State(st): State<AppState>, Extension(c): Extension<Caller>, P
         }
     };
     let (tokens, page_tokens) = st.manager.meter(&id, &url, text.len());
-    Ok(Json(json!({"url": url, "title": snap.title, "nodes": snap.node_count(), "text": text, "tokens": tokens, "pageTokens": page_tokens})))
+    Ok(Json(json!({"url": redact_url(&url), "title": snap.title, "nodes": snap.node_count(), "text": text, "tokens": tokens, "pageTokens": page_tokens})))
 }
 
 async fn screenshot(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Res<impl IntoResponse> {
     c.owner()?;
     let page = st.manager.page(&c.who(), &id).await?;
-    let url = page.url().await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
-    if st.manager.is_blocked(&c.who(), &id, &url).await? {
-        return Err(ApiError(StatusCode::FORBIDDEN, "the page is withheld from the agent".into()));
-    }
-    let png = st.manager.screenshot(&c.who(), &id).await?;
+    let read = read_checked(&st.manager, &c.who(), &id, &*page, || async { st.manager.screenshot(&c.who(), &id).await.map_err(|e| e.to_string()) }).await.map_err(read_error)?;
+    let png = match read {
+        Read::Withheld(_) => return Err(ApiError(StatusCode::FORBIDDEN, "the page is withheld from the agent".into())),
+        Read::Content(_, png) => png,
+    };
     Ok(([(header::CONTENT_TYPE, "image/png")], png))
 }
 
