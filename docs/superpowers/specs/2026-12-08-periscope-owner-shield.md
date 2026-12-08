@@ -124,3 +124,29 @@ Yehor, 2026-12-08: "it's not only for me, it's for other people too, so it shoul
 - Check: axe reports zero violations on every screen; a keyboard-only script completes take over → type → hand back.
 
 **Order**: the person model lands before the UI pass (the UI is built once, against it); settings store and providers with flows; accessibility is part of the UI pass's gate.
+
+## I. Periscope as a paid product
+
+Yehor, 2026-12-08: "i mean we would be getting money from it". So "other people" in section H means customers, not guests on his instance.
+
+**Shape (decisions taken, each reversible by PR before the first sale)**
+- **Self-hosted first.** Customers run their own instance from the public images. A hosted service would mean holding strangers' signed-in sessions on our machines; that is deferred until the `compliance` gate has passed on it, and is not needed to charge.
+- **Open core.** The MIT repo stays the free product: one person, all four engines, MCP tools, live view and take-over, every prevention in section A, profiles, the data protections. Safety is never behind payment. Paid, in a separate source-available crate loaded by a licence: several people and admin (H), accounts hub (C), flows on a timer and shared flows (F), email masking automation (B), rotation flows (E), settings store with undo, OIDC sign-in.
+- **Licence check.** A signed licence file verified offline against a public key built into the binary; no phone-home, no telemetry by default. An expired or missing licence turns paid features off and nothing else; nothing nags.
+- **Payment and delivery** through what exists: Paddle as merchant of record, `paddle-fulfil` (already verifies the signed webhook and mails a link) extended to mail a signed licence file. Periscope is its second consumer.
+- **Updates.** Images and a signed release manifest on ghcr; the admin screen shows current against latest and the change notes; security fixes go to free and paid at the same time.
+
+**What a paying stranger needs that Yehor did not**
+- Install that works without him: the setup page of H, a README path tested in CI from a clean machine, upgrade and rollback instructions tested the same way.
+- Docs site: install, connect an agent (client configs), security model in plain words, threat model, what periscope never does (no stealth, no CAPTCHA solving, no card storage).
+- A stated security policy: `SECURITY.md` with a contact and disclosure terms, signed images, a software bill of materials per release, dependency audit in CI.
+- Terms: licence text for the paid crate, acceptable use (automation only of accounts the customer owns or is allowed to use), privacy statement (self-hosted: we receive nothing but the purchase record).
+- Support path: issues for the free product; one mailbox for customers, read through postbox.
+- A demo that needs no install: a recorded session on the site, and a fixture site in the compose file for a first run.
+
+**Open, and who settles it**
+- Prices, tiers and the free/paid line in detail: the `product` gate with live research on comparable tools. UNKNOWN until then; no number is written here.
+- Licence wording, sale terms, tax and data-protection duties: the `compliance` gate.
+- Site and first channel: the `marketing` and `sales` gates.
+
+**Order change**: the person model (already in build) stays first; then licence verification and the paid crate split, before paid features are written into the MIT tree.
