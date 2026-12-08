@@ -1,13 +1,14 @@
 (function () {
-  if (globalThis.__periscope && globalThis.__periscope.v === 1) return globalThis.__periscope;
-
   const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'META', 'LINK', 'TITLE']);
   const NAME_FROM_CONTENT = new Set(['button', 'link', 'heading', 'option', 'tab', 'menuitem', 'cell', 'columnheader', 'rowheader', 'checkbox', 'radio', 'switch', 'treeitem', 'listitem', 'caption', 'legend', 'label']);
   const SENSITIVE_AC = /^(cc-|one-time-code|current-password|new-password)/;
   const INPUT_ROLE = { button: 'button', submit: 'button', reset: 'button', image: 'button', checkbox: 'checkbox', radio: 'radio', range: 'slider', number: 'spinbutton', search: 'searchbox', email: 'textbox', tel: 'textbox', url: 'textbox', text: 'textbox', password: 'textbox', date: 'textbox', 'datetime-local': 'textbox', month: 'textbox', week: 'textbox', time: 'textbox', color: 'textbox', file: 'button' };
   const TAG_ROLE = { A: 'link', BUTTON: 'button', SELECT: 'combobox', TEXTAREA: 'textbox', OPTION: 'option', IMG: 'img', H1: 'heading', H2: 'heading', H3: 'heading', H4: 'heading', H5: 'heading', H6: 'heading', UL: 'list', OL: 'list', LI: 'listitem', NAV: 'navigation', MAIN: 'main', HEADER: 'banner', FOOTER: 'contentinfo', ASIDE: 'complementary', FORM: 'form', TABLE: 'table', TR: 'row', TD: 'cell', TH: 'columnheader', P: 'paragraph', DIALOG: 'dialog', FIELDSET: 'group', LABEL: 'label', SUMMARY: 'button', PRE: 'code', BLOCKQUOTE: 'blockquote', IFRAME: 'iframe', HR: 'separator', PROGRESS: 'progressbar', ARTICLE: 'article', SECTION: 'region', LEGEND: 'legend', CAPTION: 'caption' };
 
-  let counter = 0;
+  // The script is injected fresh on every call and never cached on the page, where a hostile page could supply
+  // its own. Refs survive between calls because they live in the DOM as attributes.
+  let counter = -1;
+  let seen = new Set();
   const S = { v: 1 };
 
   function attr(el, n) { const v = el.getAttribute(n); return v === null || v === '' ? null : v; }
@@ -79,9 +80,31 @@
     return '';
   }
 
+  const REF = /^e\d{1,9}$/;
+  function highestRef(root, depth) {
+    let max = 0;
+    const note = (r) => { if (r && REF.test(r)) max = Math.max(max, Number(r.slice(1))); };
+    let all = [];
+    try { all = root.querySelectorAll('*'); } catch (e) {}
+    for (const e of all) {
+      note(e.getAttribute('data-periscope-ref'));
+      if (e.shadowRoot) max = Math.max(max, highestRef(e.shadowRoot, depth));
+      if (e.tagName === 'IFRAME' && depth < 4) {
+        try { if (e.contentDocument) max = Math.max(max, highestRef(e.contentDocument, depth + 1)); } catch (x) {}
+      }
+    }
+    return max;
+  }
+  // A ref is kept only when well-formed and not already handed out in this snapshot: the page controls the
+  // attribute, so a duplicate or malformed value is replaced rather than trusted.
   function stamp(el) {
     let r = el.getAttribute('data-periscope-ref');
-    if (!r) { r = 'e' + (++counter); el.setAttribute('data-periscope-ref', r); }
+    if (!r || !REF.test(r) || seen.has(r)) {
+      if (counter < 0) counter = highestRef(document, 0);
+      do { r = 'e' + (++counter); } while (seen.has(r));
+      el.setAttribute('data-periscope-ref', r);
+    }
+    seen.add(r);
     return r;
   }
 
@@ -135,6 +158,7 @@
   }
 
   function snapshot() {
+    seen = new Set();
     const nodes = [];
     function walk(node, depth, inFrame, emitText) {
       for (let c = node.firstChild; c; c = c.nextSibling) {
@@ -371,6 +395,5 @@
   };
   S.domScroll = function (dx, dy) { window.scrollBy(dx, dy); return true; };
 
-  globalThis.__periscope = S;
   return S;
 })()

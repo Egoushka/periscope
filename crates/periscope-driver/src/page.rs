@@ -245,8 +245,16 @@ impl Page {
         Ok(self.evaluate("document.title").await?.as_str().unwrap_or("").to_string())
     }
 
-    /// Evaluates a JS expression (promises are awaited) and returns its JSON value.
+    /// Evaluates a JS expression (promises are awaited) and returns its JSON value. Exception text comes from the
+    /// page and is never passed on: the caller only learns that the script failed.
     pub async fn evaluate(&self, expression: &str) -> Result<Value> {
+        match self.evaluate_raw(expression).await {
+            Err(Error::Script(_)) => Err(Error::Script(SCRIPT_FAILED.to_string())),
+            other => other,
+        }
+    }
+
+    async fn evaluate_raw(&self, expression: &str) -> Result<Value> {
         let r = self
             .cdp("Runtime.evaluate", json!({"expression": expression, "awaitPromise": true, "returnByValue": true, "userGesture": true}))
             .await?;
@@ -257,15 +265,13 @@ impl Page {
         Ok(r["result"].get("value").cloned().unwrap_or(Value::Null))
     }
 
-    /// Calls `__periscope.<op>(args)` (injecting the walker when the document does not have it yet).
+    /// Calls `<walker>.<op>(args)`. The script is injected on every call and never looked up on the page, where a
+    /// hostile page could have put its own object.
     async fn walker(&self, op: &str, args: &[Value]) -> Result<Value> {
         let a = args.iter().map(Value::to_string).collect::<Vec<_>>().join(",");
-        let expr = format!("(globalThis.__periscope&&globalThis.__periscope.v===1?globalThis.__periscope:{WALKER_JS}).{op}({a})");
-        match self.evaluate(&expr).await {
-            Err(Error::Script(m)) if m.contains("ELEMENT_NOT_FOUND") => {
-                let r = args.first().and_then(Value::as_str).unwrap_or("");
-                Err(Error::ElementNotFound(r.to_string()))
-            }
+        let expr = format!("{WALKER_JS}.{op}({a})");
+        match self.evaluate_raw(&expr).await {
+            Err(Error::Script(m)) => Err(known_script_error(&m, args.first().and_then(Value::as_str).unwrap_or(""))),
             other => other,
         }
     }
@@ -586,4 +592,29 @@ impl Page {
             Err(e) => Err(e),
         }
     }
+}
+
+const SCRIPT_FAILED: &str = "the page script failed";
+
+/// Reduces script exception text to the codes our own script throws. Anything else may be page-authored.
+fn known_script_error(msg: &str, requested_ref: &str) -> Error {
+    if msg.contains("ELEMENT_NOT_FOUND") {
+        return Error::ElementNotFound(requested_ref.to_string());
+    }
+    if msg.contains("NO_FOCUSED_FIELD") {
+        return Error::Script("NO_FOCUSED_FIELD".to_string());
+    }
+    for code in ["VALUE_NOT_SET", "NOT_EDITABLE"] {
+        if let Some(rest) = msg.split(code).nth(1) {
+            let r = rest.trim_start().split(|c: char| c.is_whitespace()).next().unwrap_or("");
+            if is_ref(r) {
+                return Error::Script(format!("{code} {r}"));
+            }
+        }
+    }
+    Error::Script(SCRIPT_FAILED.to_string())
+}
+
+fn is_ref(r: &str) -> bool {
+    r.len() > 1 && r.starts_with('e') && r[1..].bytes().all(|b| b.is_ascii_digit())
 }
