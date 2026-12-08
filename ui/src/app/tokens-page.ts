@@ -1,4 +1,3 @@
-import { DatePipe } from '@angular/common';
 import { HttpErrorResponse } from '@angular/common/http';
 import { Component, ElementRef, Injector, OnDestroy, afterNextRender, inject, signal, viewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
@@ -8,7 +7,7 @@ import { ApiService, NewToken } from './api';
 
 @Component({
   selector: 'app-tokens-page',
-  imports: [FormsModule, DatePipe],
+  imports: [FormsModule],
   template: `
     <h1>Agent tokens</h1>
     <p class="lead">These tokens let an agent read your sessions, not act in them.</p>
@@ -26,15 +25,17 @@ import { ApiService, NewToken } from './api';
       </section>
     }
 
+    <div class="tokens-layout">
     <section class="block" aria-labelledby="new-h">
       <h2 id="new-h">Create a token</h2>
-      <form class="form" (ngSubmit)="create()">
+      <p class="muted">One token per agent. Name it for the agent that will hold it, so you know which one to revoke.</p>
+      <form class="form" (ngSubmit)="create()" novalidate>
         <label for="tname">Name</label>
-        <input id="tname" #nameInput name="name" [(ngModel)]="name" required maxlength="64" autocomplete="off"
+        <input id="tname" #nameInput name="name" [(ngModel)]="name" required maxlength="64" autocomplete="off" placeholder="e.g. claude-desktop"
           aria-describedby="tname-help tname-error" [attr.aria-invalid]="error() ? 'true' : null" />
         <p id="tname-help" class="muted">Letters, digits, dot, dash and underscore, up to 64.</p>
         <p id="tname-error" class="error" role="alert">{{ error() }}</p>
-        <button type="submit" class="primary" [disabled]="busy() || !name.trim()">Create token</button>
+        <button type="submit" class="primary" [disabled]="busy()">Create token</button>
       </form>
     </section>
 
@@ -47,7 +48,7 @@ import { ApiService, NewToken } from './api';
             <li class="item">
               <div class="who-line">
                 <strong>{{ t.name }}</strong>
-                <span class="muted">Created {{ t.created | date: 'mediumDate' }} - {{ t.lastUsed ? 'last used ' + (t.lastUsed | date: 'medium') : 'never used' }}</span>
+                <span class="muted"><span class="dot" [class.on]="!!t.lastUsed"></span>{{ t.lastUsed ? 'Used ' + ago(t.lastUsed) : 'Never used' }} - created {{ ago(t.created) }}</span>
               </div>
               @if (confirming() === t.name) {
                 <div class="confirm">
@@ -60,7 +61,7 @@ import { ApiService, NewToken } from './api';
               }
             </li>
           } @empty {
-            <li class="muted">No tokens yet.</li>
+            <li class="muted">No tokens yet. Create one to give an agent read access.</li>
           }
         </ul>
       } @else if (loadFailed()) {
@@ -69,6 +70,7 @@ import { ApiService, NewToken } from './api';
         <p class="muted">Loading...</p>
       }
     </section>
+    </div>
   `,
 })
 export class TokensPage implements OnDestroy {
@@ -104,10 +106,24 @@ export class TokensPage implements OnDestroy {
     this.created.set(null);
   }
 
+  /** Relative age for a token timestamp; a bare date would hide how stale a token is. */
+  protected ago(iso: string) {
+    const min = Math.round((new Date(iso).getTime() - Date.now()) / 60000);
+    const fmt = new Intl.RelativeTimeFormat('en', { numeric: 'auto' });
+    for (const [unit, size] of [['day', 1440], ['hour', 60]] as const) {
+      if (Math.abs(min) >= size) return fmt.format(Math.round(min / size), unit);
+    }
+    return fmt.format(min, 'minute');
+  }
+
   create() {
     const name = this.name.trim();
-    this.busy.set(true);
     this.error.set('');
+    if (!name) {
+      this.error.set('Give the token a name first.');
+      return;
+    }
+    this.busy.set(true);
     this.copyNote.set('');
     this.api.createToken(name).subscribe({
       next: (t) => {

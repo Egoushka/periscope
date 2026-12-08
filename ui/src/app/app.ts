@@ -11,20 +11,27 @@ import { SignInPage } from './sign-in-page';
   template: `
     <a class="skip" href="#main" (click)="skipToContent($event)">Skip to content</a>
     <header class="bar">
-      <strong>Periscope</strong>
+      <a class="brand" routerLink="/">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
+        Periscope
+      </a>
       @if (auth.me(); as me) {
         <nav aria-label="Main">
-          <a routerLink="/" routerLinkActive="on" ariaCurrentWhenActive="page" [routerLinkActiveOptions]="{ exact: true }">Sessions</a>
-          <a routerLink="/profiles" routerLinkActive="on" ariaCurrentWhenActive="page">Profiles</a>
-          <a class="cta" routerLink="/sessions/new" routerLinkActive="on" ariaCurrentWhenActive="page">New session</a>
-          <a routerLink="/tokens" routerLinkActive="on" ariaCurrentWhenActive="page">Agent tokens</a>
+          <a class="tab" routerLink="/" routerLinkActive="on" ariaCurrentWhenActive="page" [routerLinkActiveOptions]="{ exact: true }">Sessions</a>
+          <a class="tab" routerLink="/profiles" routerLinkActive="on" ariaCurrentWhenActive="page">Profiles</a>
+          <a class="tab" routerLink="/tokens" routerLinkActive="on" ariaCurrentWhenActive="page">Agent tokens</a>
           @if (auth.isAdmin()) {
-            <a routerLink="/people" routerLinkActive="on" ariaCurrentWhenActive="page">People</a>
+            <a class="tab" routerLink="/people" routerLinkActive="on" ariaCurrentWhenActive="page">People</a>
           }
+          <a class="tab" routerLink="/sessions/new" routerLinkActive="on" ariaCurrentWhenActive="page">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+            New session
+          </a>
         </nav>
         <div class="who">
-          <span>Signed in as <strong>{{ me.person }}</strong> ({{ me.role }})</span>
-          <button type="button" (click)="auth.logout()">Sign out</button>
+          <span class="avatar" aria-hidden="true">{{ me.person.charAt(0).toUpperCase() }}</span>
+          <span><strong>{{ me.person }}</strong> ({{ me.role }})</span>
+          <button type="button" class="tab" (click)="auth.logout()">Sign out</button>
         </div>
       }
     </header>

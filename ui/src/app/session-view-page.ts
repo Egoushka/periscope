@@ -23,10 +23,14 @@ import { Screencast } from './screencast';
               @if (s.state === 'human' || s.state === 'needs-you') {
                 <button type="button" class="primary" (click)="handback(s.id)">Hand back to the agent</button>
               } @else {
-                <button type="button" class="primary" (click)="takeover(s.id)" [disabled]="s.state !== 'agent'">Take over</button>
+                <button type="button" class="primary" (click)="takeover(s.id)" [disabled]="s.state !== 'agent'">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
+                  Take over
+                </button>
               }
             </div>
             <div class="stage-body">
+              <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
               @switch (s.viewer) {
                 @case ('screencast') {
                   <app-screencast [sessionId]="s.id" [interactive]="s.state === 'human' || s.state === 'needs-you'" (live)="onLive($event)" />
@@ -54,11 +58,11 @@ import { Screencast } from './screencast';
         <aside class="side">
           <section class="block" aria-labelledby="status-h">
             <h2 id="status-h">{{ s.engine }} <span class="state" [attr.data-state]="s.state">{{ stateLabel(s.state) }}</span></h2>
-            <p class="muted">{{ s.tier }} tier{{ s.escalatedFrom ? ', escalated from ' + s.escalatedFrom : '' }}, {{ s.contextCostMb }} MB context</p>
-            @if (s.handoffReason) { <p class="callout" role="status"><strong>Needs you:</strong> {{ s.handoffReason }}</p> }
-            <div class="row">
-              <button type="button" class="danger" (click)="close(s.id)">Close session</button>
-            </div>
+            @if (s.handoffReason) { <p class="callout" role="status"><strong>Why the agent stopped</strong>{{ s.handoffReason }}</p> }
+            <dl class="facts">
+              <dt>Tier</dt><dd>{{ s.tier }}{{ s.escalatedFrom ? ' (from ' + s.escalatedFrom + ')' : '' }}</dd>
+              <dt>Context</dt><dd>{{ s.contextCostMb }} MB</dd>
+            </dl>
           </section>
           @if (s.driver === 'human' || s.state === 'human') {
             <section class="block">
@@ -73,13 +77,14 @@ import { Screencast } from './screencast';
             <h2>Actions</h2>
             @for (a of actions() ?? []; track $index) {
               <div class="action">
-                <strong>{{ a.tool }}</strong> {{ a.summary }}
+                <span class="tool">{{ a.tool }}</span> {{ a.summary }}
                 <span class="muted">{{ a.at | date: 'mediumTime' }} - {{ a.actor }} - <span class="out">{{ a.outcome }}</span></span>
               </div>
             } @empty {
               <p class="muted">Nothing yet.</p>
             }
           </section>
+          <div class="end"><button type="button" class="danger quiet" (click)="close(s.id)">Close session</button></div>
         </aside>
       </div>
     } @else {
