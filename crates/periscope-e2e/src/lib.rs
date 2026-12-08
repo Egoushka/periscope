@@ -1,1 +1,277 @@
-//! End-to-end checks against the compose engines. The checks themselves are not written yet (periscope#1).
+//! End-to-end harness: the real control plane (served in-process on a loopback port) against the
+//! compose engines, driven only through its public surface (`/api` REST and `/mcp`), plus a fixture
+//! web server the engines reach through `host.docker.internal`.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::extract::{Form, Query};
+use axum::http::{header, HeaderMap};
+use axum::response::{Html, IntoResponse};
+use axum::routing::{get, post};
+use axum::Router;
+use periscope::adapter::DriverConnector;
+use periscope::auth::Auth;
+use periscope::manager::Manager;
+use periscope::profiles::{generate_key, ProfileStore};
+use periscope::registry::{CostBook, Registry};
+use periscope::routes::{router, AppState};
+use rmcp::model::CallToolRequestParams;
+use rmcp::service::RunningService;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::{RoleClient, ServiceExt};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+pub const ENGINES: [&str; 4] = ["chromium", "firefox", "moli", "lightpanda"];
+
+const OWNER_TOKEN: &str = "e2e-owner-token";
+const AGENT_TOKEN: &str = "e2e-agent-token";
+const START_HINT: &str = "PERISCOPE_E2E is not set: start the engines with `docker compose -f deploy/compose.yaml -f deploy/compose.e2e.yaml up -d --build chromium firefox moli lightpanda`, then `set -a; . deploy/e2e.env; set +a`";
+
+/// Generates one test per engine so that a failure names the engine:
+/// `on_each_engine!(my_check)` runs `async fn my_check(engine: &str)` as `my_check::chromium`, `::firefox`, `::moli`, `::lightpanda`.
+#[macro_export]
+macro_rules! on_each_engine {
+    ($name:ident) => {
+        mod $name {
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn chromium() {
+                super::$name("chromium").await
+            }
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn firefox() {
+                super::$name("firefox").await
+            }
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn moli() {
+                super::$name("moli").await
+            }
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn lightpanda() {
+                super::$name("lightpanda").await
+            }
+        }
+    };
+}
+
+/// What a tool call returned: the joined text content and the `isError` flag.
+#[derive(Debug, Clone)]
+pub struct ToolOut {
+    pub is_error: bool,
+    pub text: String,
+}
+
+type Submissions = Arc<Mutex<Vec<HashMap<String, String>>>>;
+
+/// The fixture web server the engines browse to.
+pub struct Fixture {
+    pub port: u16,
+    pub host: String,
+    submissions: Submissions,
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn page(body: String) -> Html<String> {
+    Html(format!("<!doctype html><html><head><meta charset=\"utf-8\"><title>fixture</title></head><body>{body}</body></html>"))
+}
+
+impl Fixture {
+    pub async fn start() -> Fixture {
+        let submissions: Submissions = Default::default();
+        let sink = submissions.clone();
+        let app = Router::new()
+            .route("/page.html", get(|| async { Html(include_str!("../fixtures/page.html")) }))
+            .route("/form.html", get(|| async { Html(include_str!("../fixtures/form.html")) }))
+            .route("/login.html", get(|| async { Html(include_str!("../fixtures/login.html")) }))
+            .route("/handoff.html", get(|| async { Html(include_str!("../fixtures/handoff.html")) }))
+            .route("/app.html", get(|| async { Html(include_str!("../fixtures/app.html")) }))
+            .route("/broken.html", get(|| async { Html(include_str!("../fixtures/broken.html")) }))
+            .route(
+                "/submit",
+                post(move |Form(fields): Form<HashMap<String, String>>| {
+                    let sink = sink.clone();
+                    async move {
+                        let mut keys: Vec<&String> = fields.keys().collect();
+                        keys.sort();
+                        let rows: String = keys.iter().map(|k| format!("<p>{}: {}</p>", escape(k), escape(&fields[*k]))).collect();
+                        let body = page(format!("<h1>Received</h1>{rows}"));
+                        sink.lock().unwrap().push(fields);
+                        body
+                    }
+                }),
+            )
+            .route("/handoff-done", get(|Query(q): Query<HashMap<String, String>>| async move { page(format!("<h1>Done</h1><p>h: {}</p>", escape(q.get("h").map(String::as_str).unwrap_or("")))) }))
+            .route("/cookie-set", get(|Query(q): Query<HashMap<String, String>>| async move { ([(header::SET_COOKIE, format!("sid={}; Path=/", q.get("v").map(String::as_str).unwrap_or("")))], page("<h1>cookie set</h1>".into())).into_response() }))
+            .route(
+                "/whoami",
+                get(|headers: HeaderMap| async move {
+                    let seen = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()).unwrap_or("none").to_string();
+                    page(format!("<h1>Who am I</h1><p>seen cookie: {}</p>", escape(&seen)))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.expect("bind the fixture server");
+        let port = listener.local_addr().expect("fixture address").port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let host = std::env::var("PERISCOPE_E2E_FIXTURE_HOST").unwrap_or_else(|_| "host.docker.internal".into());
+        Fixture { port, host, submissions }
+    }
+
+    /// The URL an engine uses to reach `path` on this server.
+    pub fn url(&self, path: &str) -> String {
+        format!("http://{}:{}{}", self.host, self.port, path)
+    }
+
+    /// Every form body the server has received so far.
+    pub fn submissions(&self) -> Vec<HashMap<String, String>> {
+        self.submissions.lock().unwrap().clone()
+    }
+
+    /// Waits until at least one form was submitted and returns the first.
+    pub async fn first_submission(&self, within: Duration) -> Option<HashMap<String, String>> {
+        let end = Instant::now() + within;
+        loop {
+            if let Some(s) = self.submissions().into_iter().next() {
+                return Some(s);
+            }
+            if Instant::now() >= end {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+/// One control plane, one engine, one fixture server and an MCP client, all in this process.
+pub struct Rig {
+    pub engine: String,
+    pub fixture: Fixture,
+    pub control: String,
+    pub http: reqwest::Client,
+    client: Arc<RunningService<RoleClient, ()>>,
+    _dir: TempDir,
+}
+
+impl Rig {
+    pub async fn start(engine: &str) -> Rig {
+        if std::env::var("PERISCOPE_E2E").is_err() {
+            panic!("{START_HINT}");
+        }
+        let mut vars: HashMap<String, String> = HashMap::new();
+        for e in ENGINES {
+            let up = e.to_uppercase();
+            if let Ok(v) = std::env::var(format!("PERISCOPE_E2E_{up}")) {
+                vars.insert(format!("PERISCOPE_ENGINE_{up}"), v);
+            }
+            if let Ok(v) = std::env::var(format!("PERISCOPE_E2E_STATS_{up}")) {
+                vars.insert(format!("PERISCOPE_ENGINE_STATS_{up}"), v);
+            }
+        }
+        let up = engine.to_uppercase();
+        assert!(vars.contains_key(&format!("PERISCOPE_ENGINE_{up}")), "PERISCOPE_E2E_{up} is not set: source deploy/e2e.env");
+
+        let fixture = Fixture::start().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let registry = Arc::new(Registry::from_vars(&vars));
+        let profiles = ProfileStore::new(dir.path(), Some(&generate_key()));
+        let manager = Arc::new(Manager::new(registry.clone(), Arc::new(DriverConnector::new(registry)), profiles, CostBook::in_memory(), dir.path().to_path_buf()).with_private_hosts(&fixture.host));
+        let wwwroot = dir.path().join("www");
+        std::fs::create_dir_all(&wwwroot).expect("wwwroot");
+        let state = AppState { manager, auth: Arc::new(Auth::new(Some(OWNER_TOKEN.into()), Some(AGENT_TOKEN.into()))), wwwroot };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind the control plane");
+        let addr: SocketAddr = listener.local_addr().expect("control plane address");
+        let app = router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let control = format!("http://{addr}");
+
+        let cfg = StreamableHttpClientTransportConfig::with_uri(format!("{control}/mcp")).auth_header(AGENT_TOKEN);
+        let transport = StreamableHttpClientTransport::from_config(cfg);
+        let client = ().serve(transport).await.expect("connect the MCP client to /mcp");
+        Rig { engine: engine.to_string(), fixture, control, http: reqwest::Client::new(), client: Arc::new(client), _dir: dir }
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        self.fixture.url(path)
+    }
+
+    /// A shared handle on the MCP client for calls that block (spawn them).
+    pub fn client(&self) -> Arc<RunningService<RoleClient, ()>> {
+        self.client.clone()
+    }
+
+    /// Calls an MCP tool; a transport failure panics, a tool error is reported in `is_error`.
+    pub async fn call(&self, tool: &str, args: Value) -> ToolOut {
+        call_on(&self.client, tool, args).await
+    }
+
+    /// Calls a tool and panics with its text unless it succeeded.
+    pub async fn call_ok(&self, tool: &str, args: Value) -> String {
+        let out = self.call(tool, args).await;
+        assert!(!out.is_error, "[{}] tool {tool} failed: {}", self.engine, out.text);
+        out.text
+    }
+
+    /// Opens a session on this rig's engine and returns its id.
+    pub async fn open(&self, policy: &str) -> String {
+        let text = self.call_ok("session_open", json!({"engine": self.engine, "purpose": "e2e check", "policy": policy})).await;
+        text.lines().find_map(|l| l.strip_prefix("session: ")).unwrap_or_else(|| panic!("[{}] no session id in: {text}", self.engine)).trim().to_string()
+    }
+
+    pub async fn navigate(&self, session: &str, path: &str) -> String {
+        self.call_ok("navigate", json!({"session": session, "url": self.url(path)})).await
+    }
+
+    /// Full snapshot (refs are looked up in a full one; actions only return diffs).
+    pub async fn snapshot_full(&self, session: &str) -> String {
+        self.call_ok("snapshot", json!({"session": session, "full": true})).await
+    }
+
+    pub async fn close(&self, session: &str) {
+        let _ = self.call("session_close", json!({"session": session})).await;
+    }
+
+    /// GET on the control plane's REST surface with the owner token.
+    pub async fn rest_get(&self, path: &str) -> Value {
+        let resp = self.http.get(format!("{}{path}", self.control)).bearer_auth(OWNER_TOKEN).send().await.expect("REST GET");
+        assert!(resp.status().is_success(), "GET {path} answered {}", resp.status());
+        resp.json().await.expect("REST body is JSON")
+    }
+}
+
+pub async fn call_on(client: &RunningService<RoleClient, ()>, tool: &str, args: Value) -> ToolOut {
+    let params = CallToolRequestParams::new(tool.to_string()).with_arguments(args.as_object().cloned().unwrap_or_default());
+    let result = client.call_tool(params).await.unwrap_or_else(|e| panic!("MCP call {tool} failed at the transport: {e}"));
+    let v = serde_json::to_value(&result).expect("tool result is JSON");
+    let text = v["content"].as_array().map(|items| items.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+    ToolOut { is_error: v["isError"].as_bool().unwrap_or(false), text }
+}
+
+/// The ref (`e3`) on the first snapshot line holding a `[ref=..]` and every needle.
+pub fn ref_for(snapshot: &str, needles: &[&str]) -> String {
+    snapshot
+        .lines()
+        .filter(|l| needles.iter().all(|n| l.contains(n)))
+        .find_map(|l| {
+            let rest = l.split("[ref=").nth(1)?;
+            Some(rest.split(']').next()?.to_string())
+        })
+        .unwrap_or_else(|| panic!("no element with {needles:?} in the snapshot:\n{snapshot}"))
+}
+
+/// What sits between the untrusted-content markers; panics if the wrapper is missing.
+pub fn untrusted_inner(text: &str) -> String {
+    let start = text.find("<untrusted-page-content>").unwrap_or_else(|| panic!("no untrusted-content wrapper in:\n{text}"));
+    let after = &text[start + "<untrusted-page-content>".len()..];
+    let end = after.find("</untrusted-page-content>").unwrap_or_else(|| panic!("untrusted-content wrapper is not closed in:\n{text}"));
+    after[..end].to_string()
+}
