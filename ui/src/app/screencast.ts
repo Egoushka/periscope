@@ -4,11 +4,15 @@ import { ApiService, InputMessage, LiveEvent } from './api';
 /** Live viewer: one /live socket. Binary frames are drawn on a canvas, text frames are events; input goes out only while the human drives. */
 @Component({
   selector: 'app-screencast',
-  template: `<canvas #cv tabindex="0" role="application" aria-label="Live browser view. The page text is in the Page text section. Press Escape to leave the view." (pointerdown)="click($event)" (wheel)="scroll($event)" (keydown)="key($event)"></canvas>`,
-  // The host is the size container: the frame is drawn as large as the viewport allows at its own aspect ratio, so the remote page gets the whole area.
+  template: `
+    <div class="scope">
+      <canvas #cv tabindex="0" role="application" aria-label="Live browser view. The page text is in the Page text section. Press Escape to leave the view." (pointerdown)="click($event)" (wheel)="scroll($event)" (keydown)="key($event)"></canvas>
+    </div>
+  `,
+  // The frame fills the window from its top-left corner and is never drawn larger than its own pixels. Any housing left over (a window taller or narrower than the frame) falls below it, never above or beside.
   styles: `
-    :host { display: grid; place-items: center; container-type: size; }
-    canvas { display: block; width: min(100cqw, 100cqh * var(--ar, 1.6)); height: auto; aspect-ratio: var(--ar, 1.6); background: var(--stage); }
+    :host { display: block; container-type: size; overflow: hidden; }
+    canvas { display: block; width: min(100cqw, 100cqh * var(--ar, 1.6), calc(var(--fw, 1280) * 1px)); height: auto; aspect-ratio: var(--ar, 1.6); background: var(--stage); }
   `,
 })
 export class Screencast implements OnDestroy {
@@ -48,6 +52,7 @@ export class Screencast implements OnDestroy {
     cv.width = bmp.width;
     cv.height = bmp.height;
     cv.style.setProperty('--ar', String(bmp.width / bmp.height));
+    cv.style.setProperty('--fw', String(bmp.width));
     cv.getContext('2d')?.drawImage(bmp, 0, 0);
     bmp.close();
   }
