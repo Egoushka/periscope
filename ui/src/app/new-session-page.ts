@@ -2,7 +2,7 @@ import { Component, inject, signal } from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { Router } from '@angular/router';
-import { ApiService } from './api';
+import { ApiService, AUTO_ENGINE, AUTO_LABEL } from './api';
 
 @Component({
   selector: 'app-new-session-page',
@@ -12,7 +12,10 @@ import { ApiService } from './api';
     <form class="block form" (ngSubmit)="start()">
       <label>Engine
         <select name="engine" [(ngModel)]="engine" required>
-          @for (e of engines() ?? []; track e) { <option [value]="e">{{ e }}</option> }
+          <option [value]="auto">{{ autoLabel }}</option>
+          @for (e of engines() ?? []; track e.name) {
+            @if (e.name !== auto) { <option [value]="e.name">{{ e.name }} ({{ e.tier }}, {{ e.protocol }})</option> }
+          }
         </select>
       </label>
       <label>Profile
@@ -46,7 +49,9 @@ export class NewSessionPage {
   private readonly router = inject(Router);
   protected readonly engines = toSignal(this.api.engines());
   protected readonly profiles = toSignal(this.api.profiles());
-  protected engine = '';
+  protected readonly auto = AUTO_ENGINE;
+  protected readonly autoLabel = AUTO_LABEL;
+  protected engine = AUTO_ENGINE;
   protected profile = '';
   protected policy: 'read' | 'act' = 'read';
   protected driver: 'agent' | 'human' = 'human';

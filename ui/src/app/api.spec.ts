@@ -3,7 +3,7 @@ import { provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { of } from 'rxjs';
-import { ApiService, poll } from './api';
+import { ApiService, poll, wsUrl } from './api';
 
 describe('ApiService', () => {
   let api: ApiService;
@@ -40,6 +40,13 @@ describe('ApiService', () => {
     const req = http.expectOne('/api/sessions');
     expect(req.request.body).toMatchObject({ policy: 'act', driver: 'human', engine: 'firefox' });
     req.flush({});
+  });
+
+  it('builds screencast and input websocket urls', () => {
+    expect(wsUrl('/x', { protocol: 'https:', host: 'h' })).toBe('wss://h/x');
+    expect(wsUrl('/x', { protocol: 'http:', host: 'h' })).toBe('ws://h/x');
+    expect(api.screencastUrl('a b')).toContain('/api/sessions/a%20b/screencast');
+    expect(api.inputUrl('a')).toContain('/api/sessions/a/input');
   });
 
   it('builds a cache-busting screenshot url', () => {

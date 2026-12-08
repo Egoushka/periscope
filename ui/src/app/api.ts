@@ -4,6 +4,19 @@ import { Observable, switchMap, timer } from 'rxjs';
 
 export type SessionState = 'starting' | 'agent' | 'human' | 'needs-you' | 'closed';
 
+export type Tier = 'fetch' | 'light' | 'full';
+export type Viewer = 'neko' | 'screencast' | 'none';
+
+export interface Engine {
+  name: string;
+  tier: Tier;
+  protocol: string;
+  footprintMb: number;
+}
+
+export const AUTO_ENGINE = 'auto';
+export const AUTO_LABEL = 'Auto: light first, escalate on need';
+
 export interface Session {
   id: string;
   engine: string;
@@ -13,7 +26,9 @@ export interface Session {
   state: SessionState;
   driver: 'agent' | 'human';
   url: string | null;
+  viewer: Viewer;
   viewerUrl: string;
+  escalatedFrom?: string;
   handoffReason: string | null;
   createdAt: string;
   lastActivityAt: string;
@@ -41,6 +56,16 @@ export interface NewSession {
   driver: 'agent' | 'human';
 }
 
+export type InputMessage =
+  | { type: 'click' | 'move'; x: number; y: number }
+  | { type: 'key'; key: string }
+  | { type: 'text'; text: string }
+  | { type: 'scroll'; x?: number; y?: number; dy: number };
+
+export function wsUrl(path: string, loc: { protocol: string; host: string } = location) {
+  return `${loc.protocol === 'https:' ? 'wss' : 'ws'}://${loc.host}${path}`;
+}
+
 export const POLL_MS = 2000;
 
 /** Re-runs `source` immediately and then every `ms`, so a slow request never stacks up. */
@@ -53,7 +78,7 @@ export class ApiService {
   private readonly http = inject(HttpClient);
 
   engines() {
-    return this.http.get<string[]>('/api/engines');
+    return this.http.get<Engine[]>('/api/engines');
   }
   sessions() {
     return this.http.get<Session[]>('/api/sessions');
@@ -82,6 +107,12 @@ export class ApiService {
   }
   deleteProfile(name: string) {
     return this.http.delete<void>(`/api/profiles/${encodeURIComponent(name)}`);
+  }
+  screencastUrl(id: string) {
+    return wsUrl(`/api/sessions/${encodeURIComponent(id)}/screencast`);
+  }
+  inputUrl(id: string) {
+    return wsUrl(`/api/sessions/${encodeURIComponent(id)}/input`);
   }
   screenshotUrl(id: string, tick: number) {
     return `/api/sessions/${encodeURIComponent(id)}/screenshot?t=${tick}`;

@@ -3,24 +3,37 @@ import { toSignal } from '@angular/core/rxjs-interop';
 import { DomSanitizer } from '@angular/platform-browser';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
-import { ApiService, poll } from './api';
+import { timer } from 'rxjs';
+import { ApiService, POLL_MS, poll } from './api';
+import { Screencast } from './screencast';
 
 @Component({
   selector: 'app-session-view-page',
-  imports: [FormsModule, RouterLink],
+  imports: [FormsModule, RouterLink, Screencast],
   template: `
     <a routerLink="/">&larr; Sessions</a>
     @if (session(); as s) {
       <div class="view">
         <div class="stage block">
-          <iframe [src]="viewerSrc()" title="Session view" allow="clipboard-read; clipboard-write; autoplay"></iframe>
+          @switch (s.viewer) {
+            @case ('neko') {
+              <iframe [src]="viewerSrc()" title="Session view" allow="clipboard-read; clipboard-write; autoplay"></iframe>
+            }
+            @case ('screencast') {
+              <app-screencast [sessionId]="s.id" [interactive]="s.state === 'human'" />
+            }
+            @default {
+              <img class="readonly" [src]="api.screenshotUrl(s.id, tick() ?? 0)" alt="Last page screenshot" />
+              <p class="muted">Read-only session: no live view{{ s.url ? ' (' + s.url + ')' : '' }}.</p>
+            }
+          }
           @if (s.state === 'agent') {
             <div class="overlay">The agent is driving. Take over to use the browser.</div>
           }
         </div>
         <aside class="side">
           <section class="block">
-            <h2>{{ s.engine }} <span class="state" [attr.data-state]="s.state">{{ s.state }}</span></h2>
+            <h2>{{ s.engine }}@if (s.escalatedFrom) { <small class="muted"> (escalated from {{ s.escalatedFrom }})</small> } <span class="state" [attr.data-state]="s.state">{{ s.state }}</span></h2>
             <p><strong>Purpose:</strong> {{ s.purpose }}</p>
             @if (s.handoffReason) { <p class="needs-you"><strong>Needs you:</strong> {{ s.handoffReason }}</p> }
             <div class="row">
@@ -56,12 +69,13 @@ import { ApiService, poll } from './api';
   `,
 })
 export class SessionViewPage {
-  private readonly api = inject(ApiService);
+  protected readonly api = inject(ApiService);
   private readonly router = inject(Router);
   private readonly sanitizer = inject(DomSanitizer);
   private readonly id = inject(ActivatedRoute).snapshot.paramMap.get('id')!;
   protected readonly session = toSignal(poll(() => this.api.session(this.id)));
   protected readonly actions = toSignal(poll(() => this.api.actions(this.id)));
+  protected readonly tick = toSignal(timer(0, POLL_MS * 2));
   protected readonly error = signal('');
   protected profileName = '';
 

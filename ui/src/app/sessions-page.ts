@@ -20,9 +20,11 @@ import { ApiService, POLL_MS, poll } from './api';
             <div class="meta">
               <span class="state" [attr.data-state]="s.state">{{ s.state }}</span>
               <span>{{ s.engine }}</span>
+              <span class="tier">{{ tierOf(s.engine) }}</span>
               <span>{{ s.profile ?? 'no profile' }}</span>
               <span>driver: {{ s.driver }}</span>
             </div>
+            @if (s.escalatedFrom) { <div class="muted">escalated from {{ s.escalatedFrom }}</div> }
             <div class="muted">{{ s.purpose }}</div>
           </a>
         }
@@ -35,5 +37,9 @@ import { ApiService, POLL_MS, poll } from './api';
 export class SessionsPage {
   protected readonly api = inject(ApiService);
   protected readonly sessions = toSignal(poll(() => this.api.sessions().pipe(map((l) => l.filter((s) => s.state !== 'closed')))));
+  private readonly engines = toSignal(this.api.engines());
+  protected tierOf(engine: string) {
+    return this.engines()?.find((e) => e.name === engine)?.tier ?? '';
+  }
   protected readonly tick = toSignal(timer(0, POLL_MS * 2));
 }

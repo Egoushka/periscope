@@ -7,7 +7,7 @@ import { SessionsPage } from './sessions-page';
 
 const session = (id: string, state: string) => ({
   id, engine: 'chromium', profile: null, policy: 'read', purpose: 'p', state, driver: 'agent',
-  url: null, viewerUrl: `/neko/${id}/`, handoffReason: null, createdAt: '', lastActivityAt: '', containerMemoryMb: 0,
+  url: null, viewer: 'neko', viewerUrl: `/neko/${id}/`, handoffReason: null, createdAt: '', lastActivityAt: '', containerMemoryMb: 0,
 });
 
 describe('SessionsPage', () => {
@@ -19,14 +19,17 @@ describe('SessionsPage', () => {
     const fixture = TestBed.createComponent(SessionsPage);
     fixture.detectChanges();
     vi.advanceTimersByTime(0);
-    TestBed.inject(HttpTestingController)
-      .expectOne('/api/sessions')
-      .flush([session('a', 'needs-you'), session('b', 'agent'), session('c', 'closed')]);
+    const http = TestBed.inject(HttpTestingController);
+    http.expectOne('/api/engines').flush([{ name: 'chromium', tier: 'full', protocol: 'cdp', footprintMb: 600 }]);
+    http.expectOne('/api/sessions')
+      .flush([{ ...session('a', 'needs-you'), escalatedFrom: 'moli' }, session('b', 'agent'), session('c', 'closed')]);
     fixture.detectChanges();
     const el: HTMLElement = fixture.nativeElement;
     expect(el.querySelectorAll('.card').length).toBe(2);
     expect(el.querySelectorAll('.card.needs-you').length).toBe(1);
     expect(el.querySelector('img')?.getAttribute('src')).toContain('/api/sessions/a/screenshot');
+    expect(el.querySelector('.tier')?.textContent).toBe('full');
+    expect(el.textContent).toContain('escalated from moli');
     fixture.destroy();
   });
 });
