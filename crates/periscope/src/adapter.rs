@@ -1,0 +1,208 @@
+//! The seam over `periscope-driver` (real engines) and the fetch tier.
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use periscope_driver::{Browser, Context, Error, MouseButton, Page, Screencast, Snapshot, StorageState};
+use tokio::sync::Mutex;
+
+use crate::driver_seam::{ContextHost, DriverResult, InputEvent, PageDriver};
+use crate::fetch::FetchPage;
+use crate::registry::{Engine, Registry};
+
+/// Hands out one connection per engine.
+#[async_trait]
+pub trait Connector: Send + Sync {
+    async fn host(&self, engine: Engine) -> DriverResult<Arc<dyn ContextHost>>;
+}
+
+pub struct DriverConnector {
+    registry: Arc<Registry>,
+    hosts: Mutex<HashMap<Engine, Arc<dyn ContextHost>>>,
+}
+
+impl DriverConnector {
+    pub fn new(registry: Arc<Registry>) -> Self {
+        Self { registry, hosts: Mutex::new(HashMap::new()) }
+    }
+}
+
+#[async_trait]
+impl Connector for DriverConnector {
+    async fn host(&self, engine: Engine) -> DriverResult<Arc<dyn ContextHost>> {
+        if engine == Engine::Fetch {
+            return Ok(Arc::new(FetchHost));
+        }
+        let mut hosts = self.hosts.lock().await;
+        if let Some(h) = hosts.get(&engine) {
+            return Ok(h.clone());
+        }
+        let cfg = self.registry.config(engine).ok_or_else(|| Error::Connect(format!("{} is not configured", engine.name())))?;
+        let base = cfg.base_url.clone().ok_or_else(|| Error::Connect(format!("{} is not configured", engine.name())))?;
+        let de: periscope_driver::Engine = engine.name().parse().map_err(|_| Error::Connect(format!("no driver for {}", engine.name())))?;
+        let browser = periscope_driver::connect(&base, de).await?;
+        let host: Arc<dyn ContextHost> = Arc::new(DriverHost { browser, stats_url: cfg.stats_url.clone(), http: reqwest::Client::new() });
+        hosts.insert(engine, host.clone());
+        Ok(host)
+    }
+}
+
+struct DriverHost {
+    browser: Browser,
+    stats_url: Option<String>,
+    http: reqwest::Client,
+}
+
+#[async_trait]
+impl ContextHost for DriverHost {
+    async fn new_page(&self, state: Option<&StorageState>) -> DriverResult<Box<dyn PageDriver>> {
+        let ctx = self.browser.new_context().await?;
+        if let Some(s) = state {
+            ctx.storage_import(s).await?;
+        }
+        let page = ctx.new_page().await?;
+        Ok(Box::new(DriverPage { ctx, page, cast: Mutex::new(None) }))
+    }
+
+    async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)> {
+        let Some(base) = &self.stats_url else { return Ok((None, None)) };
+        let v: serde_json::Value = self
+            .http
+            .get(format!("{}/stats", base.trim_end_matches('/')))
+            .send()
+            .await
+            .map_err(|e| Error::Connect(e.to_string()))?
+            .json()
+            .await
+            .map_err(|e| Error::Connect(e.to_string()))?;
+        Ok((v["rssBytes"].as_u64(), v["limitBytes"].as_u64()))
+    }
+}
+
+struct DriverPage {
+    ctx: Context,
+    page: Page,
+    cast: Mutex<Option<Screencast>>,
+}
+
+#[async_trait]
+impl PageDriver for DriverPage {
+    async fn goto(&self, url: &str) -> DriverResult<()> {
+        self.page.goto(url).await
+    }
+    async fn back(&self) -> DriverResult<()> {
+        self.page.back().await
+    }
+    async fn url(&self) -> DriverResult<String> {
+        self.page.url().await
+    }
+    async fn snapshot(&self) -> DriverResult<Snapshot> {
+        self.page.snapshot().await
+    }
+    async fn click(&self, r: &str) -> DriverResult<()> {
+        self.page.click(r).await
+    }
+    async fn type_text(&self, r: &str, t: &str) -> DriverResult<()> {
+        self.page.type_text(r, t).await
+    }
+    async fn select(&self, r: &str, v: &str) -> DriverResult<()> {
+        self.page.select(r, v).await
+    }
+    async fn screenshot_png(&self) -> DriverResult<Vec<u8>> {
+        self.page.screenshot_png().await
+    }
+    async fn js_exception_count(&self) -> DriverResult<u32> {
+        Ok(self.page.js_errors().await.iter().filter(|e| e.kind == "exception").count() as u32)
+    }
+    async fn close(&self) -> DriverResult<()> {
+        if let Some(c) = self.cast.lock().await.take() {
+            c.stop().await;
+        }
+        self.page.close().await?;
+        if self.ctx.isolated() {
+            self.ctx.close().await?;
+        }
+        Ok(())
+    }
+    async fn export_state(&self) -> DriverResult<StorageState> {
+        self.ctx.storage_export().await
+    }
+    async fn input(&self, e: &InputEvent) -> DriverResult<()> {
+        let (x, y) = (e.x.unwrap_or(0.0), e.y.unwrap_or(0.0));
+        match e.kind.as_str() {
+            "click" => self.page.mouse_click(x, y).await,
+            "move" => self.page.mouse_move(x, y).await,
+            "down" => self.page.mouse_down(x, y, MouseButton::Left).await,
+            "up" => self.page.mouse_up(x, y, MouseButton::Left).await,
+            "key" => self.page.key(e.key.as_deref().unwrap_or("")).await,
+            "text" => self.page.insert_text(e.text.as_deref().unwrap_or("")).await,
+            "scroll" => self.page.scroll(x, y, e.dx.unwrap_or(0.0), e.dy.unwrap_or(0.0)).await,
+            other => Err(Error::Unsupported(format!("unknown input type {other}"))),
+        }
+    }
+    async fn next_frame(&self) -> DriverResult<Option<Vec<u8>>> {
+        let mut cast = self.cast.lock().await;
+        if cast.is_none() {
+            *cast = Some(self.page.screencast().await?);
+        }
+        Ok(cast.as_mut().unwrap().next().await.map(|f| f.jpeg))
+    }
+}
+
+/// The no-JS fetch tier as a host: no browser, no screencast, no stats.
+pub struct FetchHost;
+
+#[async_trait]
+impl ContextHost for FetchHost {
+    async fn new_page(&self, _state: Option<&StorageState>) -> DriverResult<Box<dyn PageDriver>> {
+        Ok(Box::new(FetchDriver(Mutex::new(FetchPage::new()))))
+    }
+    async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)> {
+        Ok((None, None))
+    }
+}
+
+struct FetchDriver(Mutex<FetchPage>);
+
+fn fe(e: crate::fetch::FetchError) -> Error {
+    Error::Unsupported(e.to_string())
+}
+
+#[async_trait]
+impl PageDriver for FetchDriver {
+    async fn goto(&self, url: &str) -> DriverResult<()> {
+        self.0.lock().await.goto(url).await.map_err(fe)
+    }
+    async fn back(&self) -> DriverResult<()> {
+        self.0.lock().await.back().await.map_err(fe)
+    }
+    async fn url(&self) -> DriverResult<String> {
+        Ok(self.0.lock().await.url().unwrap_or("").to_string())
+    }
+    /// No node tree: callers use `snapshot_text`.
+    async fn snapshot(&self) -> DriverResult<Snapshot> {
+        let url = self.0.lock().await.url().unwrap_or("").to_string();
+        Ok(Snapshot { url, ..Default::default() })
+    }
+    async fn snapshot_text(&self) -> DriverResult<String> {
+        self.0.lock().await.snapshot_text().map_err(fe)
+    }
+    async fn click(&self, r: &str) -> DriverResult<()> {
+        self.0.lock().await.click(r).await.map_err(fe)
+    }
+    async fn type_text(&self, _r: &str, _t: &str) -> DriverResult<()> {
+        Err(Error::Unsupported("the fetch tier reads only".into()))
+    }
+    async fn select(&self, _r: &str, _v: &str) -> DriverResult<()> {
+        Err(Error::Unsupported("the fetch tier reads only".into()))
+    }
+    async fn screenshot_png(&self) -> DriverResult<Vec<u8>> {
+        Err(Error::Unsupported("the fetch tier has no screenshot".into()))
+    }
+    async fn js_exception_count(&self) -> DriverResult<u32> {
+        Ok(0)
+    }
+    async fn close(&self) -> DriverResult<()> {
+        Ok(())
+    }
+}

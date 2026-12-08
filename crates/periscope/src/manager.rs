@@ -1,0 +1,561 @@
+//! Owns the sessions: open, close, hand-off, escalation, profiles, audit. One context per session.
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, Mutex, Notify};
+
+use crate::adapter::Connector;
+use crate::audit::{AuditLog, Entry};
+use crate::capacity::{self, Candidate, Decision};
+use crate::driver_seam::{InputEvent, PageDriver};
+use crate::escalation::{self, Plan, Signals, Trigger};
+use crate::handoff::{self, Blocklist, Handoff, Readback, State};
+use crate::profiles::{ProfileError, ProfileInfo, ProfileStore};
+use crate::registry::{CostBook, Driver, Engine, EngineInfo, Registry, Tier};
+use crate::safety::Policy;
+use crate::util;
+
+const MB: u64 = 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ManagerError {
+    #[error("no such session")]
+    NotFound,
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{0}")]
+    Capacity(String),
+    #[error("{0}")]
+    Driver(String),
+    #[error("{0}")]
+    Profile(String),
+    #[error("input is accepted only while the person drives this session")]
+    NotDriving,
+}
+
+impl From<ProfileError> for ManagerError {
+    fn from(e: ProfileError) -> Self {
+        match e {
+            ProfileError::NotFound => ManagerError::Invalid(e.to_string()),
+            ProfileError::BadName => ManagerError::Invalid(e.to_string()),
+            _ => ManagerError::Profile(e.to_string()),
+        }
+    }
+}
+
+fn drv<E: std::fmt::Display>(e: E) -> ManagerError {
+    ManagerError::Driver(e.to_string())
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenRequest {
+    /// `auto` or an engine name.
+    pub engine: String,
+    pub profile: Option<String>,
+    pub purpose: String,
+    pub policy: Policy,
+    pub driver: Driver,
+    pub actor: String,
+}
+
+/// Contract `Session` JSON.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionView {
+    pub id: String,
+    pub engine: &'static str,
+    pub tier: Tier,
+    pub profile: Option<String>,
+    pub policy: Policy,
+    pub purpose: String,
+    pub state: State,
+    pub driver: &'static str,
+    pub url: String,
+    pub viewer: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub escalated_from: Option<&'static str>,
+    pub handoff_reason: Option<String>,
+    pub created_at: String,
+    pub last_activity_at: String,
+    pub context_cost_mb: Option<u64>,
+}
+
+struct Session {
+    id: String,
+    engine: Engine,
+    pinned: bool,
+    profile: Option<String>,
+    policy: Policy,
+    purpose: String,
+    handoff: Handoff,
+    blocks: Blocklist,
+    page: Arc<dyn PageDriver>,
+    audit: AuditLog,
+    created: u64,
+    last_activity: u64,
+    cost: Option<u64>,
+    escalated_from: Option<Engine>,
+    url_at_handoff: String,
+    viewers: Arc<AtomicUsize>,
+    released: Arc<Notify>,
+    events: broadcast::Sender<Value>,
+}
+
+/// Counts a live viewer so capacity will not close its session.
+pub struct ViewerGuard(Arc<AtomicUsize>);
+impl Drop for ViewerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub struct Manager {
+    registry: Arc<Registry>,
+    connector: Arc<dyn Connector>,
+    profiles: ProfileStore,
+    costs: Mutex<CostBook>,
+    data_dir: std::path::PathBuf,
+    notify_url: Option<String>,
+    public_url: Option<String>,
+    sessions: Mutex<HashMap<String, Session>>,
+}
+
+impl Manager {
+    pub fn new(registry: Arc<Registry>, connector: Arc<dyn Connector>, profiles: ProfileStore, costs: CostBook, data_dir: std::path::PathBuf) -> Self {
+        Self { registry, connector, profiles, costs: Mutex::new(costs), data_dir, notify_url: None, public_url: None, sessions: Mutex::new(HashMap::new()) }
+    }
+
+    pub fn with_notify(mut self, notify_url: Option<String>, public_url: Option<String>) -> Self {
+        self.notify_url = notify_url;
+        self.public_url = public_url;
+        self
+    }
+
+    pub fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    pub async fn engines(&self) -> Vec<EngineInfo> {
+        self.registry.infos(&*self.costs.lock().await)
+    }
+
+    // ---- capacity ----
+
+    async fn decision_for(&self, sessions: &HashMap<String, Session>, engine: Engine, exclude: Option<&str>) -> Decision {
+        if engine == Engine::Fetch {
+            return Decision::Admit;
+        }
+        let host = match self.connector.host(engine).await {
+            Ok(h) => h,
+            Err(e) => return Decision::Refuse(format!("{} is unreachable: {e}", engine.name())),
+        };
+        let (rss, limit) = host.stats().await.unwrap_or((None, None));
+        let same: Vec<&Session> = sessions.values().filter(|s| s.engine == engine && Some(s.id.as_str()) != exclude).collect();
+        let free = capacity::free_memory(limit, rss, util::mem_available_bytes());
+        let cost = capacity::estimate_cost(self.costs.lock().await.get(engine), rss, same.len());
+        let now = util::unix_now();
+        let cands: Vec<Candidate> = same
+            .iter()
+            .map(|s| Candidate {
+                id: s.id.clone(),
+                idle_secs: now.saturating_sub(s.last_activity),
+                has_viewer: s.viewers.load(Ordering::SeqCst) > 0 || s.handoff.state() == State::NeedsYou,
+                same_engine: true,
+                cost: s.cost,
+            })
+            .collect();
+        capacity::decide(free, cost, &cands)
+    }
+
+    async fn close_inner(&self, sessions: &mut HashMap<String, Session>, id: &str, why: &str) {
+        if let Some(mut s) = sessions.remove(id) {
+            s.handoff.close();
+            s.audit.record("control-plane", "close", why, "ok");
+            let _ = s.page.close().await;
+            let _ = s.events.send(json!({"type": "state", "state": "closed"}));
+            s.released.notify_waiters();
+        }
+    }
+
+    async fn rss_of(&self, engine: Engine) -> Option<u64> {
+        let host = self.connector.host(engine).await.ok()?;
+        host.stats().await.ok().and_then(|(r, _)| r)
+    }
+
+    // ---- open / close ----
+
+    pub async fn open(&self, req: OpenRequest) -> Result<SessionView, ManagerError> {
+        let pinned_engine = if req.engine == "auto" {
+            None
+        } else {
+            Some(Engine::parse(&req.engine).ok_or_else(|| ManagerError::Invalid(format!("unknown engine {}", req.engine)))?)
+        };
+        let state = match &req.profile {
+            Some(name) => Some(self.profiles.load(name)?),
+            None => None,
+        };
+        let mut sessions = self.sessions.lock().await;
+        let order = match pinned_engine {
+            Some(e) => {
+                if !self.registry.available(e) {
+                    return Err(ManagerError::Invalid(format!("engine {} is not available", e.name())));
+                }
+                vec![e]
+            }
+            None => self.registry.auto_order(req.driver),
+        };
+        if order.is_empty() {
+            return Err(ManagerError::Invalid("no engine is available".into()));
+        }
+        let mut refusal = None;
+        let mut chosen = None;
+        for e in order {
+            if e.tier() == Tier::Fetch && (req.profile.is_some() || req.driver == Driver::Human) {
+                refusal.get_or_insert_with(|| "the fetch tier cannot hold a profile or be driven by a person".to_string());
+                continue;
+            }
+            if req.driver == Driver::Human && !e.can_host_input() {
+                refusal.get_or_insert_with(|| format!("{} cannot show a page to a person", e.name()));
+                continue;
+            }
+            match self.decision_for(&sessions, e, None).await {
+                Decision::Admit => {
+                    chosen = Some((e, vec![]));
+                    break;
+                }
+                Decision::Close(ids) => {
+                    chosen = Some((e, ids));
+                    break;
+                }
+                Decision::Refuse(r) => {
+                    refusal.get_or_insert(r);
+                }
+            }
+        }
+        let Some((engine, close)) = chosen else {
+            let msg = refusal.unwrap_or_else(|| "no engine could take the session".into());
+            return Err(if pinned_engine.is_some() && msg.contains("memory") { ManagerError::Capacity(msg) } else if msg.contains("memory") { ManagerError::Capacity(msg) } else { ManagerError::Invalid(msg) });
+        };
+        for id in close {
+            self.close_inner(&mut sessions, &id, "closed to make room for a new session").await;
+        }
+        let host = self.connector.host(engine).await.map_err(drv)?;
+        let before = if engine == Engine::Fetch { None } else { self.rss_of(engine).await };
+        let page: Arc<dyn PageDriver> = Arc::from(host.new_page(state.as_ref()).await.map_err(drv)?);
+        let cost = if engine == Engine::Fetch { None } else { CostBook::measure(before, self.rss_of(engine).await) };
+        if let Some(c) = cost {
+            self.costs.lock().await.record(engine, c);
+        }
+        let id = util::random_id(8);
+        let mut handoff = Handoff::new();
+        let _ = handoff.ready();
+        if req.driver == Driver::Human {
+            let _ = handoff.takeover();
+        }
+        let mut audit = AuditLog::persisted(&self.data_dir, &id);
+        audit.record(&req.actor, "session_open", format!("engine={} policy={:?} purpose={}", engine.name(), req.policy, req.purpose), "ok");
+        let now = util::unix_now();
+        let (events, _) = broadcast::channel(64);
+        sessions.insert(
+            id.clone(),
+            Session {
+                id: id.clone(),
+                engine,
+                pinned: pinned_engine.is_some(),
+                profile: req.profile,
+                policy: req.policy,
+                purpose: req.purpose,
+                handoff,
+                blocks: Blocklist::default(),
+                page,
+                audit,
+                created: now,
+                last_activity: now,
+                cost,
+                escalated_from: None,
+                url_at_handoff: String::new(),
+                viewers: Arc::new(AtomicUsize::new(0)),
+                released: Arc::new(Notify::new()),
+                events,
+            },
+        );
+        Ok(self.view(sessions.get(&id).unwrap()).await)
+    }
+
+    pub async fn close(&self, id: &str, save_profile: Option<&str>, actor: &str) -> Result<(), ManagerError> {
+        let mut sessions = self.sessions.lock().await;
+        let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
+        if let Some(name) = save_profile {
+            let st = s.page.export_state().await.map_err(drv)?;
+            self.profiles.save(name, &st)?;
+            s.audit.record(actor, "profile_save", format!("saved as {name}"), "ok");
+        }
+        self.close_inner(&mut sessions, id, &format!("closed by {actor}")).await;
+        Ok(())
+    }
+
+    pub async fn save_profile(&self, name: &str, id: &str, actor: &str) -> Result<(), ManagerError> {
+        let mut sessions = self.sessions.lock().await;
+        let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
+        let st = s.page.export_state().await.map_err(drv)?;
+        self.profiles.save(name, &st)?;
+        s.audit.record(actor, "profile_save", format!("saved as {name}"), "ok");
+        Ok(())
+    }
+
+    pub fn list_profiles(&self) -> Result<Vec<ProfileInfo>, ManagerError> {
+        Ok(self.profiles.list()?)
+    }
+
+    pub fn delete_profile(&self, name: &str) -> Result<(), ManagerError> {
+        Ok(self.profiles.delete(name)?)
+    }
+
+    // ---- views ----
+
+    async fn view(&self, s: &Session) -> SessionView {
+        let url = s.page.url().await.unwrap_or_default();
+        let human = matches!(s.handoff.state(), State::Human) || (s.handoff.state() == State::NeedsYou && s.handoff.taken_over());
+        SessionView {
+            id: s.id.clone(),
+            engine: s.engine.name(),
+            tier: s.engine.tier(),
+            profile: s.profile.clone(),
+            policy: s.policy,
+            purpose: s.purpose.clone(),
+            state: s.handoff.state(),
+            driver: if human { "human" } else { "agent" },
+            url,
+            viewer: if s.engine.tier() == Tier::Fetch { "none" } else { "screencast" },
+            escalated_from: s.escalated_from.map(|e| e.name()),
+            handoff_reason: s.handoff.reason().map(String::from),
+            created_at: util::iso_from_unix(s.created),
+            last_activity_at: util::iso_from_unix(s.last_activity),
+            context_cost_mb: s.cost.map(|c| c / MB),
+        }
+    }
+
+    pub async fn get(&self, id: &str) -> Result<SessionView, ManagerError> {
+        let sessions = self.sessions.lock().await;
+        Ok(self.view(sessions.get(id).ok_or(ManagerError::NotFound)?).await)
+    }
+
+    pub async fn list(&self) -> Vec<SessionView> {
+        let sessions = self.sessions.lock().await;
+        let mut v = Vec::new();
+        for s in sessions.values() {
+            v.push(self.view(s).await);
+        }
+        v.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        v
+    }
+
+    pub async fn actions(&self, id: &str) -> Result<Vec<Entry>, ManagerError> {
+        let sessions = self.sessions.lock().await;
+        Ok(sessions.get(id).ok_or(ManagerError::NotFound)?.audit.entries().to_vec())
+    }
+
+    pub async fn record(&self, id: &str, actor: &str, tool: &str, summary: &str, outcome: &str) -> Result<(), ManagerError> {
+        let mut sessions = self.sessions.lock().await;
+        let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
+        s.last_activity = util::unix_now();
+        s.audit.record(actor, tool, summary, outcome);
+        Ok(())
+    }
+
+    pub async fn screenshot(&self, id: &str) -> Result<Vec<u8>, ManagerError> {
+        let page = self.page(id).await?;
+        page.screenshot_png().await.map_err(drv)
+    }
+
+    /// The page handle for tools; callers check `agent_may_act` through `session_gate`.
+    pub async fn page(&self, id: &str) -> Result<Arc<dyn PageDriver>, ManagerError> {
+        let sessions = self.sessions.lock().await;
+        Ok(sessions.get(id).ok_or(ManagerError::NotFound)?.page.clone())
+    }
+
+    /// For agent tools: the page, the policy, and the blocklist verdict for its current URL.
+    pub async fn agent_page(&self, id: &str) -> Result<(Arc<dyn PageDriver>, Policy), ManagerError> {
+        let mut sessions = self.sessions.lock().await;
+        let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
+        if !s.handoff.agent_may_act() {
+            return Err(ManagerError::Conflict(format!("the session is {:?}; the agent may act only while it drives", s.handoff.state())));
+        }
+        s.last_activity = util::unix_now();
+        Ok((s.page.clone(), s.policy))
+    }
+
+    pub async fn is_blocked(&self, id: &str, url: &str) -> Result<bool, ManagerError> {
+        let sessions = self.sessions.lock().await;
+        Ok(sessions.get(id).ok_or(ManagerError::NotFound)?.blocks.is_blocked(url))
+    }
+
+    // ---- hand-off ----
+
+    pub async fn takeover(&self, id: &str, actor: &str) -> Result<SessionView, ManagerError> {
+        {
+            let sessions = self.sessions.lock().await;
+            let s = sessions.get(id).ok_or(ManagerError::NotFound)?;
+            if !s.engine.can_host_input() {
+                drop(sessions);
+                self.escalate(id, Trigger::TakeOver, None, actor).await?;
+            }
+        }
+        let mut sessions = self.sessions.lock().await;
+        let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
+        s.handoff.takeover().map_err(|e| ManagerError::Conflict(e.to_string()))?;
+        s.url_at_handoff = s.page.url().await.unwrap_or_default();
+        s.last_activity = util::unix_now();
+        s.audit.record(actor, "takeover", "person took over", "ok");
+        let _ = s.events.send(json!({"type": "state", "state": s.handoff.state()}));
+        Ok(self.view(s).await)
+    }
+
+    /// Agent asks the person to step in.
+    pub async fn request_handoff(&self, id: &str, reason: &str, actor: &str) -> Result<SessionView, ManagerError> {
+        let mut sessions = self.sessions.lock().await;
+        let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
+        s.handoff.request(reason).map_err(|e| ManagerError::Conflict(e.to_string()))?;
+        s.url_at_handoff = s.page.url().await.unwrap_or_default();
+        s.audit.record(actor, "handoff", reason, "requested");
+        let _ = s.events.send(json!({"type": "state", "state": s.handoff.state()}));
+        let view = self.view(s).await;
+        if let Some(url) = self.notify_url.clone() {
+            let body = json!({
+                "session": view.id, "reason": reason,
+                "url": self.public_url.as_ref().map(|p| format!("{}/sessions/{}", p.trim_end_matches('/'), view.id)),
+            });
+            tokio::spawn(async move {
+                let _ = reqwest::Client::new().post(url).json(&body).send().await;
+            });
+        }
+        Ok(view)
+    }
+
+    pub async fn handback(&self, id: &str, actor: &str) -> Result<(SessionView, Readback), ManagerError> {
+        let mut sessions = self.sessions.lock().await;
+        let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
+        let reason = s.handoff.reason().unwrap_or("").to_string();
+        s.handoff.handback().map_err(|e| ManagerError::Conflict(e.to_string()))?;
+        let after = s.page.url().await.unwrap_or_default();
+        let before = s.url_at_handoff.clone();
+        let readback = handoff::complete_handback(&reason, &before, &after, &mut s.blocks);
+        s.last_activity = util::unix_now();
+        s.audit.record(actor, "handback", "person handed back", "ok");
+        let _ = s.events.send(json!({"type": "state", "state": s.handoff.state()}));
+        s.released.notify_waiters();
+        Ok((self.view(s).await, readback))
+    }
+
+    /// Blocks until the person hands back (or the session closes). Callers bound it with a timeout.
+    pub async fn wait_handback(&self, id: &str) -> Result<(), ManagerError> {
+        let (n, notified) = {
+            let sessions = self.sessions.lock().await;
+            let s = sessions.get(id).ok_or(ManagerError::NotFound)?;
+            if s.handoff.agent_may_act() {
+                return Ok(());
+            }
+            let n = s.released.clone();
+            (n.clone(), n)
+        };
+        drop(n);
+        notified.notified().await;
+        Ok(())
+    }
+
+    // ---- live ----
+
+    pub async fn subscribe(&self, id: &str) -> Result<(broadcast::Receiver<Value>, ViewerGuard, Arc<dyn PageDriver>, Value), ManagerError> {
+        let sessions = self.sessions.lock().await;
+        let s = sessions.get(id).ok_or(ManagerError::NotFound)?;
+        s.viewers.fetch_add(1, Ordering::SeqCst);
+        let hello = json!({"type": "state", "state": s.handoff.state()});
+        Ok((s.events.subscribe(), ViewerGuard(s.viewers.clone()), s.page.clone(), hello))
+    }
+
+    /// Raw input from the live socket; only while the person drives.
+    pub async fn input(&self, id: &str, ev: &InputEvent) -> Result<(), ManagerError> {
+        let page = {
+            let mut sessions = self.sessions.lock().await;
+            let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
+            if !s.handoff.input_allowed() {
+                return Err(ManagerError::NotDriving);
+            }
+            s.last_activity = util::unix_now();
+            s.page.clone()
+        };
+        page.input(ev).await.map_err(drv)
+    }
+
+    // ---- escalation ----
+
+    /// Agent-side check after a page load: moves a light session to a full engine when the page is broken.
+    pub async fn check_break(&self, id: &str, actor: &str) -> Result<Option<SessionView>, ManagerError> {
+        let (page, engine) = {
+            let sessions = self.sessions.lock().await;
+            let s = sessions.get(id).ok_or(ManagerError::NotFound)?;
+            (s.page.clone(), s.engine)
+        };
+        let snapshot_empty = if engine == Engine::Fetch {
+            page.snapshot_text().await.map(|t| t.trim().is_empty()).unwrap_or(false)
+        } else {
+            page.snapshot().await.map(|s| escalation::snapshot_looks_empty(&s)).unwrap_or(false)
+        };
+        let js = page.js_exception_count().await.unwrap_or(0);
+        let reason = escalation::detect_break(&Signals { snapshot_empty, js_exceptions: js, element_missing_after_retry: false });
+        match reason {
+            None => Ok(None),
+            Some(r) => Ok(self.escalate(id, Trigger::Break, Some(r), actor).await?),
+        }
+    }
+
+    /// Moves the session to a full engine keeping its id. `Ok(None)` when it stays.
+    pub async fn escalate(&self, id: &str, trigger: Trigger, reason: Option<&str>, actor: &str) -> Result<Option<SessionView>, ManagerError> {
+        let mut sessions = self.sessions.lock().await;
+        let (engine, pinned) = {
+            let s = sessions.get(id).ok_or(ManagerError::NotFound)?;
+            (s.engine, s.pinned)
+        };
+        let mut options = Vec::new();
+        for e in self.registry.full_engines() {
+            options.push((e, self.decision_for(&sessions, e, Some(id)).await));
+        }
+        match escalation::decide(engine, pinned, trigger, reason, &options) {
+            Plan::Stay => Ok(None),
+            Plan::Fail(m) => Err(ManagerError::Conflict(m)),
+            Plan::Escalate { target, close } => {
+                for c in close {
+                    self.close_inner(&mut sessions, &c, "closed to make room for an escalated session").await;
+                }
+                let host = self.connector.host(target).await.map_err(drv)?;
+                let old = sessions.get(id).ok_or(ManagerError::NotFound)?.page.clone();
+                let url = old.url().await.unwrap_or_default();
+                let state = old.export_state().await.ok();
+                let before = self.rss_of(target).await;
+                let page: Arc<dyn PageDriver> = Arc::from(host.new_page(state.as_ref()).await.map_err(drv)?);
+                let cost = CostBook::measure(before, self.rss_of(target).await);
+                if let Some(c) = cost {
+                    self.costs.lock().await.record(target, c);
+                }
+                if !url.is_empty() && url != "about:blank" {
+                    page.goto(&url).await.map_err(drv)?;
+                }
+                let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
+                s.page = page;
+                s.escalated_from = Some(engine);
+                s.engine = target;
+                s.cost = cost;
+                s.last_activity = util::unix_now();
+                s.audit.record(actor, "escalate", format!("{} -> {}: {}", engine.name(), target.name(), reason.unwrap_or("person takeover")), "ok");
+                let _ = s.events.send(json!({"type": "escalated", "from": engine.name(), "to": target.name()}));
+                let _ = old.close().await;
+                Ok(Some(self.view(s).await))
+            }
+        }
+    }
+}

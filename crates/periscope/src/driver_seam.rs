@@ -21,6 +21,35 @@ pub trait PageDriver: Send + Sync {
     /// Uncaught page exceptions since the last navigation.
     async fn js_exception_count(&self) -> DriverResult<u32>;
     async fn close(&self) -> DriverResult<()>;
+    /// Page text as shown to agents; engines without a node tree (fetch) override it.
+    async fn snapshot_text(&self) -> DriverResult<String> {
+        Ok(self.snapshot().await?.text())
+    }
+    /// Cookies and storage of this page's context, for saving a profile.
+    async fn export_state(&self) -> DriverResult<StorageState> {
+        Err(Error::Unsupported("this engine cannot export its state".into()))
+    }
+    /// Raw input from the person driving; viewport pixels.
+    async fn input(&self, _event: &InputEvent) -> DriverResult<()> {
+        Err(Error::Unsupported("this engine takes no raw input".into()))
+    }
+    /// Next screencast frame (jpeg); `None` when the stream ended. Waits for the frame.
+    async fn next_frame(&self) -> DriverResult<Option<Vec<u8>>> {
+        Err(Error::Unsupported("this engine has no screencast".into()))
+    }
+}
+
+/// Client input on the live socket (contract: click|move|down|up|key|text|scroll).
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+pub struct InputEvent {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub key: Option<String>,
+    pub text: Option<String>,
+    pub dx: Option<f64>,
+    pub dy: Option<f64>,
 }
 
 /// One engine connection that can hold several isolated contexts.
@@ -28,7 +57,6 @@ pub trait PageDriver: Send + Sync {
 pub trait ContextHost: Send + Sync {
     /// New isolated context with one page, seeded from `state` when given.
     async fn new_page(&self, state: Option<&StorageState>) -> DriverResult<Box<dyn PageDriver>>;
-    async fn export_state(&self, page: &dyn PageDriver) -> DriverResult<StorageState>;
     /// Engine process memory (rss, limit) as reported by its stats port.
     async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)>;
 }
