@@ -145,7 +145,28 @@ pub fn router(st: AppState) -> Router {
         .layer(middleware::from_fn_with_state(st.clone(), require_auth));
     let index = st.wwwroot.join("index.html");
     let statics = ServeDir::new(&st.wwwroot).fallback(ServeFile::new(index));
-    Router::new().route("/healthz", get(|| async { "ok" })).nest("/api", api.merge(Router::new().route("/login", post(login)).route("/logout", post(logout)))).fallback_service(statics).with_state(st.clone()).merge(crate::mcp::router(st.manager.clone(), st.auth.clone()))
+    Router::new().route("/healthz", get(|| async { "ok" })).nest("/api", api.merge(Router::new().route("/login", post(login)).route("/logout", post(logout)))).fallback_service(statics).with_state(st.clone()).merge(crate::mcp::router(st.manager.clone(), st.auth.clone())).layer(middleware::from_fn(security_headers))
+}
+
+/// Every response: no framing, no caching, no cross-origin reads, scripts from this origin only.
+/// The UI shows the owner's signed-in pages, so a copy in a browser cache or a frame on another site is a leak.
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    for (name, value) in [
+        ("content-security-policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"),
+        ("x-frame-options", "DENY"),
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+        ("cache-control", "no-store"),
+        ("strict-transport-security", "max-age=63072000; includeSubDomains"),
+        ("permissions-policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=(), clipboard-read=()"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cross-origin-resource-policy", "same-origin"),
+    ] {
+        h.insert(header::HeaderName::from_static(name), header::HeaderValue::from_static(value));
+    }
+    res
 }
 
 async fn stats() -> Json<serde_json::Value> {

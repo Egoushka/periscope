@@ -296,7 +296,8 @@ impl Mcp {
             Ok(out)
         }
         .await;
-        self.after_write(&p.session, c, "navigate", &p.url, r).await
+        // Query strings carry reset tokens and search terms; the trail keeps origin and path only.
+        self.after_write(&p.session, c, "navigate", &crate::handoff::origin_path(&p.url), r).await
     }
 
     pub async fn snapshot(&self, c: &Caller, p: SnapshotP) -> Out {

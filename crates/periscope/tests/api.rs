@@ -155,6 +155,24 @@ fn open_body(policy: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn every_response_forbids_framing_and_caching() {
+    let r = chromium();
+    for (uri, token) in [("/healthz", None), ("/api/sessions", None), ("/api/sessions", Some(OWNER)), ("/", None)] {
+        let mut b = Request::builder().uri(uri);
+        if let Some(t) = token {
+            b = b.header("authorization", format!("Bearer {t}"));
+        }
+        let resp = router(r.state.clone()).oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+        let h = resp.headers();
+        assert_eq!(h["x-frame-options"], "DENY", "{uri}");
+        assert_eq!(h["cache-control"], "no-store", "{uri}");
+        assert_eq!(h["x-content-type-options"], "nosniff", "{uri}");
+        assert_eq!(h["referrer-policy"], "no-referrer", "{uri}");
+        assert!(h["content-security-policy"].to_str().unwrap().contains("frame-ancestors 'none'"), "{uri}");
+    }
+}
+
+#[tokio::test]
 async fn healthz_open_and_api_needs_token() {
     let r = chromium();
     assert_eq!(call(&r.state, "GET", "/healthz", None, None).await.0, StatusCode::OK);
