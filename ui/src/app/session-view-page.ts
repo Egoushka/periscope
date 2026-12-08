@@ -61,11 +61,12 @@ import { Screencast } from './screencast';
           </div>
           <div class="deck">
             <span class="deck-hint">{{ todo(s.state) }}</span>
-            @if (collapsed() && s.handoffReason) { <span class="deck-reason">{{ s.handoffReason }}</span> }
-            @if (mine) {
-              <button type="button" class="primary" (click)="handback(s.id)">Hand back to the agent</button>
-            } @else {
-              <button type="button" class="primary" (click)="takeover(s.id)" [disabled]="s.state !== 'agent'">Take over</button>
+            @if (collapsed()) {
+              @if (mine) {
+                <button type="button" class="key" (click)="handback(s.id)">Hand back to the agent</button>
+              } @else if (s.state !== 'closed') {
+                <button type="button" class="key" (click)="takeover(s.id)" [disabled]="s.state !== 'agent'">Take over</button>
+              }
             }
           </div>
         </div>
@@ -74,7 +75,35 @@ import { Screencast } from './screencast';
           <section class="brief" [class.alert]="!!s.handoffReason" aria-labelledby="brief-h">
             <p class="eyebrow" id="brief-h">{{ s.handoffReason ? 'Why the agent stopped' : stateLabel(s.state) }}</p>
             @if (s.handoffReason) { <p class="reason" role="status">{{ noBreak(s.handoffReason) }}</p> }
-            
+            @if (s.state !== 'closed') {
+              <div class="answer">
+                @if (mine) {
+                  <button type="button" class="key" (click)="handback(s.id)">Hand back to the agent</button>
+                } @else {
+                  <button type="button" class="key" (click)="takeover(s.id)" [disabled]="s.state !== 'agent'">Take over</button>
+                }
+                <p class="next">{{ next(s.state) }}</p>
+              </div>
+            }
+          </section>
+          <section class="part" aria-labelledby="see-h">
+            <h2 id="see-h">What the agent can see</h2>
+            <ul class="rules">
+              @for (r of rules(mine, s.policy); track r.text) {
+                <li [class.no]="!r.ok">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">@if (r.ok) { <path d="m5 12 5 5 9-10"/> } @else { <path d="M6 6l12 12M18 6 6 18"/> }</svg>
+                  <span><span class="sr-only">{{ r.ok ? 'Allowed: ' : 'Never: ' }}</span>{{ r.text }}</span>
+                </li>
+              }
+            </ul>
+          </section>
+          <section class="part" aria-labelledby="facts-h">
+            <h2 id="facts-h">This session</h2>
+            <dl class="facts">
+              <dt>Agent may</dt><dd>{{ s.policy === 'act' ? 'Read, click and type' : 'Read only' }}</dd>
+              <dt>Profile</dt><dd>{{ s.profile || 'None: nothing is kept after closing' }}</dd>
+              <dt>Started</dt><dd>{{ s.createdAt | date: 'd MMM, HH:mm' }}</dd>
+            </dl>
           </section>
           @if (s.driver === 'human' || s.state === 'human') {
             <section class="part" aria-labelledby="save-h">
@@ -140,6 +169,23 @@ import { Screencast } from './screencast';
       <p class="muted pad">Loading...</p>
     }
   `,
+  styles: `
+    .answer { display: flex; flex-direction: column; gap: var(--s-2); margin-top: var(--s-3); }
+    /* The key that changes who drives: a graphite cap with a lens rim, so it never matches a filled button on the remote page. */
+    .key { min-height: 48px; padding-inline: var(--s-5); border-color: var(--lens); color: var(--lens); font-weight: 600; }
+    .key:disabled { border-color: var(--line); color: var(--text-2); }
+    .deck .key { flex: none; min-width: 200px; min-height: 40px; }
+    .next { margin: 0; color: var(--text-2); font-size: var(--fs-13); line-height: 20px; }
+    .rules { display: grid; gap: var(--s-1); margin: var(--s-2) 0 0; padding: 0; list-style: none; }
+    .rules li { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: var(--s-2); line-height: 20px; }
+    .rules svg { height: 20px; color: var(--ok); }
+    .rules .no svg { color: var(--text-2); }
+    .facts { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--s-1) var(--s-4); margin: var(--s-2) 0 0; line-height: 20px; }
+    .facts dt { color: var(--text-2); }
+    .facts dd { margin: 0; overflow-wrap: anywhere; }
+    /* The timeline takes whatever height the facts leave, so the rail never ends in an empty field. */
+    .side-body > .log { flex: 1 1 auto; }
+  `,
 })
 export class SessionViewPage {
   protected readonly api = inject(ApiService);
@@ -175,6 +221,22 @@ export class SessionViewPage {
       case 'closed': return 'This session is closed.';
       default: return 'The browser is starting.';
     }
+  }
+
+  protected next(state: string) {
+    switch (state) {
+      case 'human':
+      case 'needs-you': return 'The agent continues from the page as you leave it. Until then its actions are refused.';
+      case 'agent': return 'The agent pauses and its actions are refused while you drive.';
+      default: return 'Available once the browser has started.';
+    }
+  }
+  /** The true visibility rule, stated for whoever drives now. */
+  protected rules(mine: boolean, policy: string) {
+    const secret = { ok: false, text: 'Password and card values, ever' };
+    return mine
+      ? [{ ok: false, text: 'Page content while you drive' }, { ok: false, text: 'Screenshots while you drive' }, secret]
+      : [{ ok: true, text: policy === 'act' ? 'Page text and screenshots, to click and type' : 'Page text and screenshots, read only' }, secret];
   }
 
   /** Relative to the poll tick, so the column ages without its own timer. */
