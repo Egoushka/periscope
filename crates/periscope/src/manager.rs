@@ -169,6 +169,9 @@ struct Session {
     cost: Option<u64>,
     escalated_from: Option<Engine>,
     url_at_handoff: String,
+    /// Pages the person clicked or typed on since they got control; kept from the agent at hand-back
+    /// when the hand-off was sensitive, the person asked for it, or the agent never asked for the take-over.
+    acted_on: Vec<String>,
     viewers: Arc<AtomicUsize>,
     released: Arc<Notify>,
     events: broadcast::Sender<Value>,
@@ -513,6 +516,7 @@ impl Manager {
                 cost,
                 escalated_from: None,
                 url_at_handoff: String::new(),
+                acted_on: Vec::new(),
                 viewers: Arc::new(AtomicUsize::new(0)),
                 released: Arc::new(Notify::new()),
                 events,
@@ -675,6 +679,7 @@ impl Manager {
         let s = visible_mut(&mut sessions, id, who)?;
         s.handoff.takeover().map_err(|e| ManagerError::Conflict(e.to_string()))?;
         s.url_at_handoff = s.page.url().await.unwrap_or_default();
+        s.acted_on.clear();
         s.last_activity = util::unix_now();
         s.audit.record(actor, "takeover", "person took over", "ok");
         let _ = s.events.send(json!({"type": "state", "state": s.handoff.state()}));
@@ -689,6 +694,7 @@ impl Manager {
         s.last_activity = util::unix_now();
         s.done_when = done_when;
         s.url_at_handoff = s.page.url().await.unwrap_or_default();
+        s.acted_on.clear();
         let cond = s.done_when.as_ref().map(|d| format!(" (returns when {})", d.describe())).unwrap_or_default();
         s.audit.record(actor, "handoff", format!("{reason}{cond}"), "requested");
         let _ = s.events.send(json!({"type": "state", "state": s.handoff.state()}));
@@ -707,18 +713,31 @@ impl Manager {
     }
 
     pub async fn handback(&self, who: &Who, id: &str, actor: &str) -> Result<(SessionView, Readback), ManagerError> {
-        let mut sessions = self.sessions.lock().await;
-        let s = visible_mut(&mut sessions, id, who)?;
-        self.handback_in(s, actor, who.tier).await
+        self.handback_as(who, id, actor, false).await
     }
 
-    async fn handback_in(&self, s: &mut Session, actor: &str, tier: Caller) -> Result<(SessionView, Readback), ManagerError> {
+    /// `private`: the person asks that what they did stays from the agent, whatever the reason said.
+    pub async fn handback_as(&self, who: &Who, id: &str, actor: &str, private: bool) -> Result<(SessionView, Readback), ManagerError> {
+        let mut sessions = self.sessions.lock().await;
+        let s = visible_mut(&mut sessions, id, who)?;
+        self.handback_in(s, actor, who.tier, private).await
+    }
+
+    async fn handback_in(&self, s: &mut Session, actor: &str, tier: Caller, private: bool) -> Result<(SessionView, Readback), ManagerError> {
+        // A take-over the agent did not ask for has no reason: nothing says the agent should see its result.
+        let asked = s.handoff.reason().is_some();
         let reason = s.handoff.reason().unwrap_or("").to_string();
         s.done_when = None;
         s.handoff.handback().map_err(|e| ManagerError::Conflict(e.to_string()))?;
         let after = s.page.url().await.unwrap_or_default();
         let before = s.url_at_handoff.clone();
-        let readback = handoff::complete_handback(&reason, &before, &after, &mut s.blocks);
+        let acted = std::mem::take(&mut s.acted_on);
+        if private || !asked || handoff::is_sensitive_reason(&reason) {
+            for url in &acted {
+                s.blocks.block(url);
+            }
+        }
+        let readback = handoff::complete_handback(&reason, private, &before, &after, &mut s.blocks);
         s.last_activity = util::unix_now();
         s.audit.record(actor, "handback", "person handed back", "ok");
         let _ = s.events.send(json!({"type": "state", "state": s.handoff.state()}));
@@ -746,7 +765,7 @@ impl Manager {
         let handed = {
             let mut sessions = self.sessions.lock().await;
             match sessions.get_mut(id) {
-                Some(s) => self.handback_in(s, "done_when", Caller::Agent).await,
+                Some(s) => self.handback_in(s, "done_when", Caller::Agent, false).await,
                 None => Err(ManagerError::NotFound),
             }
         };
@@ -818,15 +837,17 @@ impl Manager {
             s.last_activity = util::unix_now();
             // The hand-back blocks only the first and last page. Every page the person acts on in between
             // is recorded here, or the agent could go `back` to a page that showed what the person typed.
-            let acts = !matches!(ev.kind.as_str(), "move" | "scroll");
-            (s.page.clone(), acts && s.handoff.reason().is_some_and(handoff::is_sensitive_reason))
+            (s.page.clone(), !matches!(ev.kind.as_str(), "move" | "scroll"))
         };
         let (page, record) = page;
         if record {
-            let at = page.url().await.unwrap_or_default();
+            // An address that cannot be read cannot be withheld later, so the event is not sent.
+            let at = page.url().await.map_err(drv)?;
             let mut sessions = self.sessions.lock().await;
             if let Some(s) = sessions.get_mut(id) {
-                s.blocks.block(&at);
+                if !s.acted_on.contains(&at) {
+                    s.acted_on.push(at);
+                }
             }
         }
         page.input(ev).await.map_err(drv)

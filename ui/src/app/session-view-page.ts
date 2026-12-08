@@ -79,6 +79,9 @@ import { Screencast } from './screencast';
               <div class="answer">
                 @if (mine) {
                   <button type="button" class="key" (click)="handback(s.id)">Hand back to the agent</button>
+                  @if (s.handoffReason) {
+                    <label class="keep"><input type="checkbox" [checked]="keepPrivate()" (change)="keepPrivate.set($any($event.target).checked)" /> Keep the pages I used from the agent</label>
+                  }
                 } @else {
                   <button type="button" class="key" (click)="takeover(s.id)" [disabled]="s.state !== 'agent'">Take over</button>
                 }
@@ -176,6 +179,8 @@ import { Screencast } from './screencast';
     .key:disabled { border-color: var(--line); color: var(--text-2); }
     .deck .key { flex: none; min-width: 200px; min-height: 40px; }
     .next { margin: 0; color: var(--text-2); font-size: var(--fs-13); line-height: 20px; }
+    .keep { display: flex; gap: 8px; align-items: center; min-height: 24px; color: var(--text-2); font-size: var(--fs-13); line-height: 20px; }
+    .keep input { margin: 0; width: 16px; height: 16px; accent-color: var(--text-2); }
     .rules { display: grid; gap: var(--s-1); margin: var(--s-2) 0 0; padding: 0; list-style: none; }
     .rules li { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: var(--s-2); line-height: 20px; }
     .rules svg { height: 20px; color: var(--ok); }
@@ -208,6 +213,7 @@ export class SessionViewPage {
   protected profileName = '';
   protected readonly collapsed = signal(localStorage.getItem('periscope.side') === 'collapsed');
   protected readonly confirmClose = signal(false);
+  protected readonly keepPrivate = signal(false);
 
   protected toggleSide() {
     this.collapsed.update((c) => !c);
@@ -269,7 +275,7 @@ export class SessionViewPage {
     this.api.takeover(id).subscribe({ error: () => this.error.set('Take over failed.') });
   }
   handback(id: string) {
-    this.api.handback(id).subscribe({ error: () => this.error.set('Hand back failed.') });
+    this.api.handback(id, this.keepPrivate()).subscribe({ next: () => this.keepPrivate.set(false), error: () => this.error.set('Hand back failed.') });
   }
   save(id: string) {
     this.api.deleteSession(id, this.profileName.trim()).subscribe({

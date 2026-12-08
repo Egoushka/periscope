@@ -1034,6 +1034,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pages_acted_on_in_an_unasked_takeover_or_a_private_hand_back_stay_withheld() {
+        let (m, mcp, _d) = setup();
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        let page = m.page(&Who::owner(), &id).await.unwrap();
+        let key = crate::driver_seam::InputEvent { kind: "text".into(), text: Some("4242".into()), ..Default::default() };
+
+        page.goto("https://shop.test/pay").await.unwrap();
+        m.takeover(&Who::owner(), &id, "person").await.unwrap();
+        let _ = m.input(&Who::owner(), &id, &key).await;
+        page.goto("https://shop.test/looked").await.unwrap();
+        m.handback(&Who::owner(), &id, "person").await.unwrap();
+        let out = first_text(&mcp.tabs(&owner(), SessionP { session: id.clone() }).await.unwrap());
+        assert!(out.contains("shop.test/looked"), "a page the person did not act on is readable: {out}");
+        page.goto("https://shop.test/pay").await.unwrap();
+        let out = first_text(&mcp.tabs(&owner(), SessionP { session: id.clone() }).await.unwrap());
+        assert!(out.contains("withheld") && !out.contains("untrusted-page-content"), "{out}");
+
+        page.goto("https://a.test/form").await.unwrap();
+        let task = {
+            let (mcp, id) = (mcp.clone(), id.clone());
+            tokio::spawn(async move { mcp.handoff(&owner(), HandoffP { session: id, reason: "fill in the delivery form".into(), done_when: None }, std::future::pending()).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = m.input(&Who::owner(), &id, &key).await;
+        m.handback_as(&Who::owner(), &id, "person", true).await.unwrap();
+        let out = first_text(&task.await.unwrap().unwrap());
+        assert!(out.contains("withheld") && !out.contains("untrusted-page-content"), "{out}");
+    }
+
+    #[tokio::test]
     async fn tabs_shows_origin_and_path_only_and_nothing_while_withheld() {
         let (m, mcp, _d) = setup();
         let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());

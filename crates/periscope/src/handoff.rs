@@ -264,8 +264,8 @@ pub enum Readback {
     UrlOnly(String),
 }
 
-pub fn complete_handback(reason: &str, url_before: &str, url_after: &str, blocks: &mut Blocklist) -> Readback {
-    if !is_sensitive_reason(reason) {
+pub fn complete_handback(reason: &str, private: bool, url_before: &str, url_after: &str, blocks: &mut Blocklist) -> Readback {
+    if !private && !is_sensitive_reason(reason) {
         return Readback::UrlAndSnapshot;
     }
     blocks.block(url_before);
@@ -333,7 +333,7 @@ mod tests {
     #[test]
     fn sensitive_handback_returns_no_text_and_blocks() {
         let mut b = Blocklist::default();
-        let r = complete_handback("pay with card", "https://shop.test/cart?x=1", "https://shop.test/pay?token=abc#f", &mut b);
+        let r = complete_handback("pay with card", false, "https://shop.test/cart?x=1", "https://shop.test/pay?token=abc#f", &mut b);
         assert_eq!(r, Readback::UrlOnly("https://shop.test".into()));
         assert!(b.is_blocked("https://shop.test/pay?other=1"));
         assert!(b.is_blocked("https://shop.test/cart"));
@@ -348,7 +348,7 @@ mod tests {
     #[test]
     fn plain_handback_reads_back_normally() {
         let mut b = Blocklist::default();
-        assert_eq!(complete_handback("captcha", "https://a.test/", "https://a.test/b", &mut b), Readback::UrlAndSnapshot);
+        assert_eq!(complete_handback("captcha", false, "https://a.test/", "https://a.test/b", &mut b), Readback::UrlAndSnapshot);
         assert!(b.is_empty());
     }
 }

@@ -136,8 +136,8 @@ export class ApiService {
   takeover(id: string) {
     return this.http.post<void>(`/api/sessions/${encodeURIComponent(id)}/takeover`, {});
   }
-  handback(id: string) {
-    return this.http.post<void>(`/api/sessions/${encodeURIComponent(id)}/handback`, {});
+  handback(id: string, keepPrivate = false) {
+    return this.http.post<void>(`/api/sessions/${encodeURIComponent(id)}/handback`, keepPrivate ? { private: true } : {});
   }
   actions(id: string) {
     return this.http.get<ActionEntry[]>(`/api/sessions/${encodeURIComponent(id)}/actions`);

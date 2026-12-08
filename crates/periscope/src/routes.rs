@@ -364,9 +364,11 @@ async fn takeover(State(st): State<AppState>, Extension(c): Extension<Caller>, P
     Ok(Json(json!(st.manager.takeover(&c.who(), &id, &c.actor).await?)))
 }
 
-async fn handback(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Res<Json<serde_json::Value>> {
+async fn handback(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>, body: axum::body::Bytes) -> Res<Json<serde_json::Value>> {
     c.owner()?;
-    Ok(Json(json!(st.manager.handback(&c.who(), &id, &c.actor).await?.0)))
+    // The body is optional: `{"private": true}` keeps the pages the person acted on from the agent.
+    let private = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["private"].as_bool()).unwrap_or(false);
+    Ok(Json(json!(st.manager.handback_as(&c.who(), &id, &c.actor, private).await?.0)))
 }
 
 async fn actions(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Res<Json<serde_json::Value>> {
