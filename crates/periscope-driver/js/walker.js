@@ -196,6 +196,16 @@
   }
   function find(ref) { return findIn(document, ref, 0); }
   function need(ref) { const el = find(ref); if (!el) throw new Error('ELEMENT_NOT_FOUND ' + ref); return el; }
+  // A ref for typing may point at a field's label: browsers disagree on whether focusing a label reaches its field, so resolve it here.
+  function field(ref) {
+    const el = need(ref);
+    if (el.tagName === 'LABEL') {
+      const c = el.control || (el.htmlFor && el.ownerDocument.getElementById(el.htmlFor)) || el.querySelector('input,textarea,select');
+      if (c) return c;
+    }
+    return el;
+  }
+  function takesValue(el) { return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT'; }
 
   function frameOffset(el) {
     let x = 0, y = 0;
@@ -230,7 +240,7 @@
     return { x: r.left + ox + r.width / 2, y: r.top + oy + r.height / 2, w: r.width, h: r.height };
   };
   S.focus = function (ref, selectAll) {
-    const el = need(ref);
+    const el = selectAll ? field(ref) : need(ref);
     el.focus();
     if (selectAll && typeof el.select === 'function') { try { el.select(); } catch (e) {} }
     else if (selectAll && el.isContentEditable) {
@@ -291,14 +301,17 @@
   }
   // Lets the driver confirm that real key input reached the field; an engine may accept the input command and do nothing.
   S.holds = function (ref, text) {
-    const el = need(ref);
+    const el = field(ref);
     if (el.isContentEditable) return el.textContent === text;
+    // Anything else only received the keys if it actually has focus.
+    if (!takesValue(el)) { const a = el.ownerDocument.activeElement; return a === el || el.contains(a); }
     return sticks(el, text);
   };
   S.domType = function (ref, text) {
-    const el = need(ref);
+    const el = field(ref);
     el.focus();
     if (el.isContentEditable) { el.textContent = text; fire(el, 'input'); return true; }
+    if (!takesValue(el)) throw new Error('NOT_EDITABLE ' + ref);
     setText(el, text, ref);
     fire(el, 'input', { data: text, inputType: 'insertText' });
     fire(el, 'change');
