@@ -589,7 +589,7 @@ impl Manager {
         let view = self.view(s).await;
         if let Some(url) = self.notify_url.clone() {
             let body = json!({
-                "session": view.id, "reason": reason,
+                "session": view.id, "reason": handoff::scrub_urls(reason),
                 "url": self.public_url.as_ref().map(|p| format!("{}/sessions/{}", p.trim_end_matches('/'), view.id)),
             });
             tokio::spawn(async move {

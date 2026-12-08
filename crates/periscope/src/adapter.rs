@@ -102,7 +102,7 @@ impl PageDriver for DriverPage {
         self.page.url().await
     }
     async fn snapshot(&self) -> DriverResult<Snapshot> {
-        self.page.snapshot().await
+        Ok(crate::safety::mask_sensitive(self.page.snapshot().await?))
     }
     async fn click(&self, r: &str) -> DriverResult<()> {
         self.page.click(r).await

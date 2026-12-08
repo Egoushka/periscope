@@ -171,3 +171,17 @@ async fn request_filter_fails_refused_requests_and_continues_the_rest() {
     assert_eq!(p.take_blocked(), vec!["https://evil.test/steal?x=1"]);
     assert!(p.take_blocked().is_empty());
 }
+
+#[tokio::test]
+async fn new_context_denies_permissions_and_downloads() {
+    let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    b.new_context().await.unwrap();
+    let perms = fake.calls_of("Browser.setPermission");
+    let names: Vec<&str> = perms.iter().map(|c| c.params["permission"]["name"].as_str().unwrap()).collect();
+    for n in ["geolocation", "camera", "microphone", "notifications", "clipboard-read"] {
+        assert!(names.contains(&n), "{n} not denied");
+    }
+    assert!(perms.iter().all(|c| c.params["setting"] == "denied" && c.params["browserContextId"] == "CTX1"));
+    assert_eq!(fake.calls_of("Browser.setDownloadBehavior")[0].params["behavior"], "deny");
+}

@@ -95,3 +95,32 @@ Decision: periscope does not get the vault key. The vault stays Vaultwarden, ope
 ## Not built
 
 Stealth, fingerprint spoofing, CAPTCHA solving; a second password vault; storing card numbers, CVV or TOTP seeds in periscope.
+
+## H. For other people too: accounts, self-service, accessibility
+
+Yehor, 2026-12-08: "it's not only for me, it's for other people too, so it should be accessible and managable". This reverses the audit's "one owner, no accounts" and the single owner/agent token pair. My reading: other people run their own periscope or share one instance; each must be able to use it without reading code, and whoever runs it must be able to manage it from the UI.
+
+**People and isolation**
+- A **person** has their own sessions, saved sign-ins, flows, action logs, agent tokens and settings. Nothing of one person is visible to another, admins included: profiles are encrypted with a key wrapped per person, so an admin can delete a person's data but not read it.
+- Roles: **admin** (people, engines, limits, block lists, extension allow-list, updates), **member** (own data only). The first sign-in on a fresh install becomes admin.
+- Sign-in: OIDC (any provider; Pocket ID here) or the trusted-proxy header already built; passkey sign-in for installs with neither. The two fixed tokens become per-person agent tokens: created, named, scoped (read / act / which sites / which flows) and revoked in the UI; shown once.
+- Capacity is shared fairly from live memory: a person's sessions can be evicted only by their own newer ones while others are waiting.
+- Check: with two people, every route and tool returns NotFound for the other's session, profile, flow and log; an admin token cannot read a member's profile or live view.
+
+**Manageable**
+- Settings in the UI, not in env files: everything that is not needed to boot (limits, notify target, block lists, allowed private hosts, extension list, identity and mail providers) is stored config with a change log and one-step undo; env only seeds the first start.
+- Providers behind interfaces, so nothing assumes this homelab: password store (Bitwarden-compatible extension first), mail alias (catch-all domain; an alias service adapter), verification mail reader (postbox; IMAP), notification (webhook; ntfy; web push). Each has a "test" button that runs a real round trip.
+- Admin screen: people, sessions per person (counts and states only, never content), engine health, capacity, refusals and blocks, version and update state.
+- Per-person export and delete: one action gives a person their flows, logs and encrypted profiles; delete removes them and the wrapped key.
+- First-run setup: one page that checks engines, storage, sign-in and notification with real probes and tells what is missing in plain words.
+- Install for others: one compose file plus one generated secrets file, documented in the README with a copy-paste start; images public on ghcr.
+- Check: a fresh install reaches a working first session through the setup page with no file edited after `compose up`; a changed setting is undone by one action.
+
+**Accessible**
+- WCAG 2.2 AA for the whole UI, measured in CI (axe on every screen, in Vitest and one browser run): keyboard for everything including take over, hand back, approve and panic; visible focus; contrast; labels; reduced motion; 200% zoom and a phone layout.
+- The live view is a picture, so it gets a text twin: the same page as the accessible snapshot tree beside the frame, operable by keyboard (focus a field, type, activate), so a screen-reader user can take over a session.
+- Hand-off requests are announced (live region, web push), state is never colour alone, timeouts warn before they fire and can be extended.
+- Plain words everywhere; every refusal says what was refused, why, and what to do. Interface text in separate message files (English and Ukrainian first).
+- Check: axe reports zero violations on every screen; a keyboard-only script completes take over → type → hand back.
+
+**Order**: the person model lands before the UI pass (the UI is built once, against it); settings store and providers with flows; accessibility is part of the UI pass's gate.

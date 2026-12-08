@@ -80,9 +80,9 @@ impl ProfileStore {
         let mut w = enc.wrap_output(&mut out).map_err(io)?;
         w.write_all(&plain).map_err(io)?;
         w.finish().map_err(io)?;
-        std::fs::create_dir_all(&self.dir).map_err(io)?;
+        crate::util::create_private_dir(&self.dir).map_err(io)?;
         let tmp = self.dir.join(format!(".{name}.tmp"));
-        std::fs::write(&tmp, &out).map_err(io)?;
+        crate::util::write_private(&tmp, &out).map_err(io)?;
         std::fs::rename(&tmp, &path).map_err(io)
     }
 
@@ -146,6 +146,18 @@ mod tests {
             cookies: vec![Cookie { name: "sid".into(), value: "SECRET-VALUE".into(), domain: "a.test".into(), path: "/".into(), expires: None, http_only: true, secure: true, same_site: None }],
             origins: vec![],
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_files_and_dir_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let s = ProfileStore::new(dir.path(), Some(&generate_key()));
+        s.save("work", &state()).unwrap();
+        let mode = |p: std::path::PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(dir.path().join("profiles/work.age")), 0o600);
+        assert_eq!(mode(dir.path().join("profiles")), 0o700);
     }
 
     #[test]

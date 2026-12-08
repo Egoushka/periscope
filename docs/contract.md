@@ -72,3 +72,13 @@ Nothing lives or waits without a bound. Read once at start from the environment 
 - `PERISCOPE_WAIT_MAX_MS` (default 60000): upper bound for `wait_for`'s `timeout_ms`.
 
 Closing or evicting a session also drops its stored snapshot and token state.
+
+## Owner data
+- Typed text reaches the action log as a length only, for `type` and `fill_form`; `select` never logs the chosen value.
+- Fields the page marks sensitive (password, card, one-time code) are never in a snapshot with their value; only `[value-hidden]` and `[filled]`.
+- An agent `screenshot` is withheld while any such field holds a value; the owner's REST screenshot is unaffected.
+- Agents cannot type or select into sensitive fields; they use `handoff`.
+- Every URL in the action log, in a notification or in an error stored as an outcome is cut to scheme, host, port and path (`handoff::scrub_urls`); queries and fragments are never kept.
+- After a hand-off for a card or password, the page content is withheld from the agent and a screenshot returns no image.
+- The action log directory is mode 0700 and its files 0600; profile files and their directory likewise, and profile contents are age-encrypted.
+- New browser contexts deny geolocation, camera, microphone, notifications, clipboard access and downloads.

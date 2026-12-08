@@ -110,7 +110,7 @@
       n.autocomplete = attr(el, 'autocomplete');
       n.fieldName = attr(el, 'name');
       n.placeholder = attr(el, 'placeholder');
-      if (sensitive(el)) n.redacted = true;
+      if (sensitive(el)) { n.redacted = true; if (el.value) n.filled = true; }
       else if (tag === 'SELECT') { const o = el.selectedOptions && el.selectedOptions[0]; n.value = o ? collapse(o.value) : ''; }
       else if (!(el.type === 'checkbox' || el.type === 'radio')) n.value = el.value;
       n.disabled = !!el.disabled;

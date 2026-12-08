@@ -41,6 +41,8 @@ pub struct Node {
     pub in_frame: bool,
     /// True when the walker withheld `value` because the field is sensitive.
     pub redacted: bool,
+    /// True when a redacted field holds a value; never the value or its length.
+    pub filled: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -131,6 +133,9 @@ impl Snapshot {
             }
             if n.redacted {
                 out.push_str(" [value-hidden]");
+            }
+            if n.filled {
+                out.push_str(" [filled]");
             }
             if let Some(v) = &n.value {
                 if !v.is_empty() {

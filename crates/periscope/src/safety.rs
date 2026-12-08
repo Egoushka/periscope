@@ -108,6 +108,19 @@ pub fn sensitive_reason(n: &Node) -> Option<&'static str> {
 }
 
 /// `node` must come from a snapshot taken right before the write.
+/// The page script hides values of fields it can tell are secret by type; a text field merely named "cvv" is only caught here,
+/// so its value is dropped before any reader (snapshot, diff, screenshot guard) sees the node.
+pub fn mask_sensitive(mut snap: periscope_driver::Snapshot) -> periscope_driver::Snapshot {
+    for n in &mut snap.nodes {
+        if !n.redacted && sensitive_reason(n).is_some() {
+            n.filled = n.value.as_deref().is_some_and(|v| !v.is_empty());
+            n.value = None;
+            n.redacted = true;
+        }
+    }
+    snap
+}
+
 pub fn check_write(policy: Policy, kind: Write, node: &Node) -> Result<(), Refusal> {
     if policy == Policy::Read {
         let submits = node.input_type.as_deref().is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "submit" | "image"));
@@ -166,6 +179,16 @@ mod tests {
         let mut n = input("text");
         n.id = Some("one-time-code".into());
         assert!(check_write(Policy::Act, Write::Type, &n).is_err());
+    }
+
+    #[test]
+    fn field_named_like_a_secret_loses_its_value() {
+        let cvv = Node { tag: "input".into(), input_type: Some("text".into()), field_name: Some("cvv".into()), value: Some("123".into()), ..Default::default() };
+        let plain = Node { tag: "input".into(), input_type: Some("text".into()), field_name: Some("city".into()), value: Some("Kyiv".into()), ..Default::default() };
+        let s = mask_sensitive(periscope_driver::Snapshot { nodes: vec![cvv, plain], ..Default::default() });
+        assert!(s.nodes[0].redacted && s.nodes[0].filled && s.nodes[0].value.is_none());
+        assert!(!s.text().contains("123"));
+        assert_eq!(s.nodes[1].value.as_deref(), Some("Kyiv"));
     }
 
     #[test]

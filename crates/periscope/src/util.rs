@@ -86,3 +86,40 @@ mod tests {
         assert_eq!(parse_kib_line("A: 1 kB\nMemAvailable:   2048 kB\n", "MemAvailable:"), Some(2048 * 1024));
     }
 }
+
+/// Creates the directory (and parents) readable by the owner only; existing ones are tightened too.
+pub fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)
+}
+
+fn private_options() -> std::fs::OpenOptions {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o
+}
+
+/// Opens for append, creating with mode 0600; a file that already exists is tightened to 0600.
+pub fn open_private_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let f = private_options().append(true).open(path)?;
+    #[cfg(unix)]
+    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(f)
+}
+
+/// Writes the whole file with mode 0600.
+pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = private_options().write(true).truncate(true).open(path)?;
+    #[cfg(unix)]
+    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    f.write_all(bytes)
+}

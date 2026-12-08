@@ -82,11 +82,21 @@ impl Browser {
             Ok(v) => {
                 let id = v.get("browserContextId").and_then(Value::as_str).ok_or_else(|| Error::protocol("createBrowserContext returned no id"))?.to_string();
                 self.inner.ctxs.lock().unwrap().insert(id.clone());
+                self.deny_powerful_features(&id).await;
                 Ok(Context { browser: self.inner.clone(), ctx: Some(id) })
             }
             Err(Error::Protocol { .. }) | Err(Error::Unsupported(_)) => Ok(self.default_context()),
             Err(e) => Err(e),
         }
+    }
+    /// Pages in a session cannot ask the owner for location, camera, microphone, notifications or the
+    /// clipboard, and cannot write downloads to disk. Best effort: engines without these CDP calls ignore it.
+    async fn deny_powerful_features(&self, ctx: &str) {
+        for name in ["geolocation", "camera", "microphone", "notifications", "clipboard-read", "midi"] {
+            let p = json!({"permission": {"name": name}, "setting": "denied", "browserContextId": ctx});
+            let _ = self.inner.conn.call("Browser.setPermission", p, None).await;
+        }
+        let _ = self.inner.conn.call("Browser.setDownloadBehavior", json!({"behavior": "deny", "browserContextId": ctx}), None).await;
     }
     /// Drops the connection; the browser process keeps running.
     pub async fn disconnect(&self) {

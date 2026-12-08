@@ -182,6 +182,23 @@ pub fn origin_path(url: &str) -> String {
     }
 }
 
+/// Free text with every `scheme://...` token cut down to origin and path, so a URL pasted into a
+/// reason, purpose or error message cannot carry its query or fragment into a log or notification.
+pub fn scrub_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("://") {
+        let start = rest[..i].rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))).map_or(0, |p| p + 1);
+        let end = rest[i..].find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | '`')).map_or(rest.len(), |e| i + e);
+        out.push_str(&rest[..start]);
+        let kept = origin_path(&rest[start..end]);
+        out.push_str(if kept.is_empty() { "[url]" } else { &kept });
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 pub const WITHHELD_NOTICE: &str = "This page was handled by the person (card or password hand-off), so its content is withheld. Navigate elsewhere to continue.";
 
 #[derive(Debug, Default, Clone)]

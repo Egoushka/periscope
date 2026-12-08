@@ -349,6 +349,11 @@ impl Mcp {
         if self.m.is_blocked(&p.session, &url).await.map_err(mgr)? {
             return Ok(self.metered(&p.session, &url, text(WITHHELD_NOTICE)));
         }
+        // A pixel image cannot hide a typed secret, so any filled sensitive field withholds it.
+        let snap = page.snapshot().await.map_err(|e| e.to_string())?;
+        if snap.nodes.iter().any(|n| n.redacted && n.filled) {
+            return Ok(self.metered(&p.session, &url, text("Screenshot withheld: a sensitive field holds a value. Use the snapshot instead.")));
+        }
         let png = downscale_png(self.m.screenshot(c.tier, &p.session).await.map_err(mgr)?);
         let _ = self.m.record(&p.session, &c.actor, "screenshot", "screenshot", "ok").await;
         Ok(self.metered(&p.session, &url, vec![ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(png), "image/png")]))
@@ -993,6 +998,31 @@ mod tests {
             assert_ne!(call(&app, "own", &uri).await.0, StatusCode::FORBIDDEN, "{path}");
         }
         assert_eq!(call(&app, "own", &format!("/api/sessions/{mine}/screenshot")).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn agent_screenshot_withheld_while_a_redacted_field_is_filled() {
+        let field = |filled| Node { reference: Some("e1".into()), tag: "input".into(), input_type: Some("password".into()), role: "textbox".into(), redacted: true, filled, ..Default::default() };
+        for (filled, shot) in [(true, false), (false, true)] {
+            let (_m, mcp, _d) = setup_with(vec![field(filled)]);
+            let id = session_id(&mcp.session_open(&owner(), open("read")).await.unwrap());
+            let out = mcp.screenshot(&owner(), sess(&id)).await.unwrap();
+            let is_image = out.iter().any(|b| format!("{b:?}").contains("image/png"));
+            assert_eq!(is_image, shot, "filled={filled}");
+        }
+    }
+
+    #[tokio::test]
+    async fn select_and_fill_refuse_redacted_fields_and_log_no_value() {
+        let (m, mcp, _d) = setup();
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        let sel = |r: &str| SelectP { session: id.clone(), reference: r.into(), value: "CHOSEN-VALUE".into() };
+        // e2 is a password field: refused like `type`.
+        assert!(mcp.select(&owner(), sel("e2")).await.is_err());
+        let _ = mcp.select(&owner(), sel("e1")).await;
+        let _ = mcp.fill_form(&owner(), FillP { session: id.clone(), fields: vec![Field { reference: "e1".into(), value: "CHOSEN-VALUE".into() }] }).await;
+        let log = format!("{:?}", m.actions(Tier::Owner, &id).await.unwrap());
+        assert!(!log.contains("CHOSEN-VALUE"), "{log}");
     }
 
     #[tokio::test]
