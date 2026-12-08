@@ -19,7 +19,7 @@ pub async fn connect(endpoint: &str, engine: Engine) -> Result<Browser> {
 
 pub async fn connect_with(endpoint: &str, engine: Engine, opts: ConnectOptions) -> Result<Browser> {
     if engine.protocol() == Protocol::Bidi {
-        return crate::bidi::connect(endpoint, opts).await;
+        return crate::bidi::connect(endpoint, engine, opts).await;
     }
     let (ws, product) = crate::http::discover(endpoint, Protocol::Cdp, opts.timeout).await?;
     let conn = Conn::connect(&ws, opts.timeout).await?;
@@ -29,8 +29,13 @@ pub async fn connect_with(endpoint: &str, engine: Engine, opts: ConnectOptions) 
             version = v.get("product").and_then(Value::as_str).unwrap_or("").to_string();
         }
     }
-    let inner = Arc::new(BrowserInner { conn, engine, opts, version, pages: Mutex::default(), ctxs: Mutex::default() });
-    Ok(Browser { inner })
+    Ok(Browser::build(conn, engine, opts, version))
+}
+
+impl Browser {
+    pub(crate) fn build(conn: Arc<Conn>, engine: Engine, opts: ConnectOptions, version: String) -> Browser {
+        Browser { inner: Arc::new(BrowserInner { conn, engine, opts, version, pages: Mutex::default(), ctxs: Mutex::default() }) }
+    }
 }
 
 pub(crate) struct BrowserInner {

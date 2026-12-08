@@ -32,10 +32,17 @@ pub(crate) struct Conn {
     next_id: AtomicU64,
     closed: Arc<AtomicBool>,
     pub timeout: Duration,
+    /// Set for WebDriver BiDi: CDP-shaped calls are translated and BiDi events mapped (see `bidi.rs`).
+    pub(crate) bidi: Option<crate::bidi::State>,
+    me: std::sync::Weak<Conn>,
 }
 
 impl Conn {
     pub async fn connect(url: &str, timeout: Duration) -> Result<Arc<Conn>> {
+        Self::connect_with(url, timeout, false).await
+    }
+
+    pub async fn connect_with(url: &str, timeout: Duration, bidi: bool) -> Result<Arc<Conn>> {
         let fut = tokio_tungstenite::connect_async(url);
         let (ws, _) = tokio::time::timeout(timeout, fut)
             .await
@@ -56,19 +63,21 @@ impl Conn {
             let _ = sink.close().await;
         });
 
-        let conn = Arc::new(Conn {
+        let conn = Arc::new_cyclic(|me| Conn {
             tx: tx.clone(),
             pending: pending.clone(),
             events: events.clone(),
             next_id: AtomicU64::new(1),
             closed: closed.clone(),
             timeout,
+            bidi: bidi.then(crate::bidi::State::default),
+            me: me.clone(),
         });
 
         tokio::spawn(async move {
             while let Some(msg) = stream.next().await {
                 match msg {
-                    Ok(Message::Text(t)) => dispatch(t.as_str(), &pending, &events),
+                    Ok(Message::Text(t)) => dispatch(t.as_str(), &pending, &events, bidi),
                     Ok(Message::Ping(p)) => {
                         let _ = tx.send(Message::Pong(p));
                     }
@@ -99,6 +108,19 @@ impl Conn {
     }
 
     pub async fn call_timeout(&self, method: &str, params: Value, session: Option<&str>, timeout: Duration) -> Result<Value> {
+        if self.bidi.is_some() {
+            let me = self.me.upgrade().ok_or(Error::Closed)?;
+            return crate::bidi::translate(&me, method, params, session, timeout).await;
+        }
+        self.raw_call(method, params, session, timeout).await
+    }
+
+    pub(crate) fn emit(&self, ev: Event) {
+        let _ = self.events.send(ev);
+    }
+
+    /// One call on the wire, no translation.
+    pub async fn raw_call(&self, method: &str, params: Value, session: Option<&str>, timeout: Duration) -> Result<Value> {
         if self.is_closed() {
             return Err(Error::Closed);
         }
@@ -128,7 +150,7 @@ impl Conn {
     }
 }
 
-fn dispatch(text: &str, pending: &Pending, events: &broadcast::Sender<Event>) {
+fn dispatch(text: &str, pending: &Pending, events: &broadcast::Sender<Event>, bidi: bool) {
     let Ok(v) = serde_json::from_str::<Value>(text) else { return };
     let kind = v.get("type").and_then(Value::as_str);
     if let Some(id) = v.get("id").and_then(Value::as_u64) {
@@ -152,6 +174,12 @@ fn dispatch(text: &str, pending: &Pending, events: &broadcast::Sender<Event>) {
         }
     }
     if let Some(method) = v.get("method").and_then(Value::as_str) {
+        if bidi {
+            for e in crate::bidi::map_event(method, v.get("params").unwrap_or(&Value::Null)) {
+                let _ = events.send(e);
+            }
+            return;
+        }
         let _ = events.send(Event {
             method: method.to_string(),
             params: v.get("params").cloned().unwrap_or(Value::Null),
