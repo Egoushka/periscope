@@ -1,4 +1,7 @@
 //! Tier 0: plain HTTP plus a small HTML-to-text pass. No JavaScript, reading only.
+use crate::netpolicy::{is_public_ip, NetGuard};
+use std::sync::Arc;
+use std::time::Duration;
 use url::Url;
 
 pub const OPEN_TAG: &str = "<untrusted-page-content>";
@@ -369,6 +372,10 @@ pub enum FetchError {
     Url(String),
     #[error("request failed: {0}")]
     Http(String),
+    #[error("refused: {0}")]
+    Refused(String),
+    #[error("response is larger than the {0} byte limit")]
+    TooLarge(usize),
     #[error("no page is open")]
     NoPage,
     #[error("no element {0} on this page")]
@@ -379,15 +386,77 @@ pub enum FetchError {
     NoHistory,
 }
 
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut src = e.source();
+    while let Some(s) = src {
+        out.push_str(": ");
+        out.push_str(&s.to_string());
+        src = s.source();
+    }
+    out
+}
+
 struct Loaded {
     url: String,
     title: String,
     items: Vec<Item>,
 }
 
+/// Defaults for the fetch tier's request limits; the env names below override them.
+pub const DEFAULT_FETCH_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_FETCH_MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_REDIRECTS: usize = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchLimits {
+    pub timeout: Duration,
+    pub max_body: usize,
+}
+
+impl Default for FetchLimits {
+    fn default() -> Self {
+        FetchLimits { timeout: Duration::from_secs(DEFAULT_FETCH_TIMEOUT_SECS), max_body: DEFAULT_FETCH_MAX_BODY_BYTES }
+    }
+}
+
+impl FetchLimits {
+    /// `PERISCOPE_FETCH_TIMEOUT_SECS`, `PERISCOPE_FETCH_MAX_BODY_BYTES`.
+    pub fn from_env() -> Self {
+        let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| *n > 0);
+        let d = Self::default();
+        FetchLimits {
+            timeout: num("PERISCOPE_FETCH_TIMEOUT_SECS").map_or(d.timeout, Duration::from_secs),
+            max_body: num("PERISCOPE_FETCH_MAX_BODY_BYTES").map_or(d.max_body, |n| n as usize),
+        }
+    }
+}
+
+/// Resolves once, refuses if any address is non-public, and hands that same list to the connection,
+/// so a second lookup cannot swap the address (DNS rebinding). Runs for every redirect hop too.
+struct GuardedResolver(NetGuard);
+
+impl reqwest::dns::Resolve for GuardedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let guard = self.0.clone();
+        Box::pin(async move {
+            let host = name.as_str().to_string();
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            if !guard.exempt_name(&host) {
+                if let Some(a) = addrs.iter().find(|a| !is_public_ip(a.ip())) {
+                    return Err(format!("{host} resolves to non-public address {}", a.ip()).into());
+                }
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 /// One read-only page with back history. Callers bound requests with `tokio::time::timeout`.
 pub struct FetchPage {
     client: reqwest::Client,
+    guard: NetGuard,
+    limits: FetchLimits,
     current: Option<Loaded>,
     history: Vec<String>,
 }
@@ -400,8 +469,31 @@ impl Default for FetchPage {
 
 impl FetchPage {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder().user_agent("periscope-fetch/0.1").build().expect("reqwest client");
-        FetchPage { client, current: None, history: vec![] }
+        Self::with_config(NetGuard::from_env(), FetchLimits::from_env())
+    }
+
+    pub fn with_config(guard: NetGuard, limits: FetchLimits) -> Self {
+        let g = guard.clone();
+        let redirects = reqwest::redirect::Policy::custom(move |a| {
+            if a.previous().len() >= MAX_REDIRECTS {
+                return a.error("too many redirects");
+            }
+            if !matches!(a.url().scheme(), "http" | "https") {
+                return a.error("redirect to a non-http(s) scheme");
+            }
+            match g.check_request(a.url().as_str()) {
+                Ok(()) => a.follow(),
+                Err(e) => a.error(e),
+            }
+        });
+        let client = reqwest::Client::builder()
+            .user_agent("periscope-fetch/0.1")
+            .dns_resolver(Arc::new(GuardedResolver(guard.clone())))
+            .redirect(redirects)
+            .timeout(limits.timeout)
+            .build()
+            .expect("reqwest client");
+        FetchPage { client, guard, limits, current: None, history: vec![] }
     }
 
     pub fn url(&self) -> Option<&str> {
@@ -413,10 +505,25 @@ impl FetchPage {
         if !matches!(u.scheme(), "http" | "https") {
             return Err(FetchError::Scheme);
         }
-        let resp = self.client.get(u).send().await.map_err(|e| FetchError::Http(e.to_string()))?;
+        self.guard.check_request(u.as_str()).map_err(FetchError::Refused)?;
+        let mut resp = self.client.get(u).send().await.map_err(|e| FetchError::Http(error_chain(&e)))?;
+        if resp.status().is_redirection() && resp.headers().contains_key("location") {
+            return Err(FetchError::Refused("redirect to an unsupported target".into()));
+        }
+        let max = self.limits.max_body;
+        if resp.content_length().is_some_and(|n| n > max as u64) {
+            return Err(FetchError::TooLarge(max));
+        }
         let final_url = resp.url().clone();
         let is_html = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).map(|c| c.contains("html")).unwrap_or(true);
-        let body = resp.text().await.map_err(|e| FetchError::Http(e.to_string()))?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| FetchError::Http(error_chain(&e)))? {
+            if bytes.len() + chunk.len() > max {
+                return Err(FetchError::TooLarge(max));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8_lossy(&bytes).into_owned();
         let (title, items) = if is_html { parse_html(&body, &final_url) } else { (String::new(), vec![Item::Text(body)]) };
         self.current = Some(Loaded { url: final_url.to_string(), title, items });
         Ok(())
@@ -542,7 +649,7 @@ mod tests {
     #[tokio::test]
     async fn navigates_clicks_and_goes_back() {
         let base = serve(vec![("/", "<title>One</title><a href=\"/two\">go</a><input name=q>".into()), ("/two", "<title>Two</title><h2>Second</h2>".into())]).await;
-        let mut p = FetchPage::new();
+        let mut p = FetchPage::with_config(NetGuard::default().with_exempt("127.0.0.1"), FetchLimits::default());
         assert!(matches!(p.snapshot_text(), Err(FetchError::NoPage)));
         p.goto(&format!("{base}/")).await.unwrap();
         assert!(p.snapshot_text().unwrap().contains("title One"));
@@ -554,5 +661,79 @@ mod tests {
         assert!(p.snapshot_text().unwrap().contains("title One"));
         assert!(matches!(p.back().await, Err(FetchError::NoHistory)));
         assert!(matches!(p.goto("file:///etc/passwd").await, Err(FetchError::Scheme)));
+    }
+
+    /// Serves `reply(path)` as a raw HTTP response; returns the base URL and a request counter.
+    async fn serve_raw(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (h, reply) = (hits.clone(), Arc::new(reply));
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let _ = s.write_all(reply(req.split_whitespace().nth(1).unwrap_or("/")).as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    fn ok(body: &str) -> String {
+        format!("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+    }
+
+    #[tokio::test]
+    async fn private_target_is_refused_without_a_connection() {
+        let (base, hits) = serve_raw(|_| ok("secret")).await;
+        let mut p = FetchPage::with_config(NetGuard::default(), FetchLimits::default());
+        assert!(matches!(p.goto(&format!("{base}/")).await, Err(FetchError::Refused(_))));
+        assert!(p.goto("http://localhost:1/").await.is_err());
+        assert!(matches!(p.goto("http://169.254.169.254/").await, Err(FetchError::Refused(_))));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn redirect_to_a_non_exempt_server_is_refused() {
+        let (second, second_hits) = serve_raw(|_| ok("secret")).await;
+        let target = format!("{second}/x");
+        let (first, first_hits) = serve_raw(move |_| format!("HTTP/1.1 302 Found\r\nlocation: {target}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")).await;
+        let port = first.rsplit(':').next().unwrap();
+        let mut p = FetchPage::with_config(NetGuard::default().with_exempt(&format!("127.0.0.1:{port}")), FetchLimits::default());
+        let e = p.goto(&format!("{first}/")).await.unwrap_err();
+        assert!(matches!(e, FetchError::Http(_)), "{e}");
+        assert_eq!(first_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(second_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn redirect_to_another_scheme_is_refused() {
+        let (first, _) = serve_raw(|_| "HTTP/1.1 302 Found\r\nlocation: file:///etc/passwd\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()).await;
+        let mut p = FetchPage::with_config(NetGuard::default().with_exempt("127.0.0.1"), FetchLimits::default());
+        assert!(p.goto(&format!("{first}/")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn non_http_schemes_are_refused() {
+        let mut p = FetchPage::with_config(NetGuard::default(), FetchLimits::default());
+        for u in ["file:///etc/passwd", "ftp://example.com/", "data:text/html,x"] {
+            assert!(matches!(p.goto(u).await, Err(FetchError::Scheme)), "{u}");
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_body_is_refused_with_a_clear_error() {
+        let (base, _) = serve_raw(|_| ok(&"a".repeat(2000))).await;
+        let mut p = FetchPage::with_config(NetGuard::default().with_exempt("127.0.0.1"), FetchLimits { timeout: Duration::from_secs(5), max_body: 1000 });
+        assert!(matches!(p.goto(&format!("{base}/")).await, Err(FetchError::TooLarge(1000))));
+        let mut p = FetchPage::with_config(NetGuard::default().with_exempt("127.0.0.1"), FetchLimits::default());
+        p.goto(&format!("{base}/")).await.unwrap();
     }
 }

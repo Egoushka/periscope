@@ -285,6 +285,7 @@ impl Mcp {
     pub async fn navigate(&self, c: &Caller, p: NavigateP) -> Out {
         let (page, _) = self.m.agent_page(c.tier, &p.session).await.map_err(mgr)?;
         let r = async {
+            self.m.guard_navigate(&p.url).await.map_err(|e| format!("navigation refused: {e}"))?;
             if let Err(e) = page.goto(&p.url).await {
                 let blocked = self.m.blocked_note(&p.session).await.ok().flatten();
                 return Err(blocked.map_or(e.to_string(), |b| format!("{e}\n{b}")));
@@ -637,7 +638,7 @@ mod tests {
     fn setup_with(nodes: Vec<Node>) -> (Arc<Manager>, Mcp, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let vars = HashMap::from([("PERISCOPE_ENGINE_CHROMIUM".to_string(), "http://chromium:9222".to_string())]);
-        let m = Arc::new(Manager::new(Arc::new(Registry::from_vars(&vars)), Arc::new(Conn(nodes)), ProfileStore::new(dir.path(), None), CostBook::in_memory(), PathBuf::from(dir.path())));
+        let m = Arc::new(Manager::new(Arc::new(Registry::from_vars(&vars)), Arc::new(Conn(nodes)), ProfileStore::new(dir.path(), None), CostBook::in_memory(), PathBuf::from(dir.path())).with_private_hosts("a.test,anything.test,bad.test,both.test,ok.test,shop.test"));
         (m.clone(), Mcp::new(m), dir)
     }
 
@@ -691,6 +692,19 @@ mod tests {
         assert!(again.contains("no changes") || again.contains("changes since"), "{again}");
         let full = first_text(&mcp.snapshot(&owner(), SnapshotP { session: id, full: Some(true), reference: None, depth: None }).await.unwrap());
         assert!(full.contains("e1"));
+    }
+
+    #[tokio::test]
+    async fn navigate_refuses_internal_targets_before_the_driver_is_called() {
+        let (m, mcp, _d) = setup();
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        for url in ["file:///etc/passwd", "http://169.254.169.254/", "http://chromium:9222/json", "http://[::ffff:127.0.0.1]/", "javascript:alert(1)", "view-source:https://a.test/", "data:text/html,x"] {
+            let e = mcp.navigate(&owner(), NavigateP { session: id.clone(), url: url.into() }).await;
+            assert!(e.is_err(), "{url}");
+        }
+        let page = m.page(Tier::Owner, &id).await.unwrap();
+        assert_eq!(page.url().await.unwrap(), "");
+        assert!(page.take_blocked().is_empty(), "the fake driver saw a request");
     }
 
     fn tree() -> Vec<Node> {

@@ -13,7 +13,7 @@ use crate::capacity::{self, Candidate, Decision};
 use crate::driver_seam::{InputEvent, PageDriver};
 use crate::escalation::{self, Plan, Signals, Trigger};
 use crate::handoff::{self, Blocklist, DoneWhen, Handoff, Readback, State};
-use crate::netpolicy::NetPolicy;
+use crate::netpolicy::{NetGuard, NetPolicy};
 use crate::profiles::{ProfileError, ProfileInfo, ProfileStore};
 use crate::auth::Tier as Caller;
 use crate::registry::{CostBook, Driver, Engine, EngineInfo, Registry, Tier};
@@ -138,6 +138,7 @@ pub struct Manager {
     profiles: ProfileStore,
     costs: Mutex<CostBook>,
     data_dir: std::path::PathBuf,
+    guard: NetGuard,
     notify_url: Option<String>,
     public_url: Option<String>,
     sessions: Mutex<HashMap<String, Session>>,
@@ -152,7 +153,8 @@ pub fn estimate_tokens(bytes: usize) -> u64 {
 
 impl Manager {
     pub fn new(registry: Arc<Registry>, connector: Arc<dyn Connector>, profiles: ProfileStore, costs: CostBook, data_dir: std::path::PathBuf) -> Self {
-        Self { registry, connector, profiles, costs: Mutex::new(costs), data_dir, notify_url: None, public_url: None, sessions: Mutex::new(HashMap::new()), tokens: Default::default() }
+        let guard = NetGuard::from_env().with_services(registry.service_hosts());
+        Self { registry, connector, profiles, costs: Mutex::new(costs), data_dir, guard, notify_url: None, public_url: None, sessions: Mutex::new(HashMap::new()), tokens: Default::default() }
     }
 
     /// Adds `bytes` to the session's running total for the page at `url` (a new URL starts a new
@@ -166,6 +168,17 @@ impl Manager {
         }
         e.1 += t;
         (t, e.1)
+    }
+
+    /// Replaces the env-derived guard (tests set the local-fixture exemption here, not through process env).
+    pub fn with_private_hosts(mut self, list: &str) -> Self {
+        self.guard = NetGuard::default().with_exempt(list).with_services(self.registry.service_hosts());
+        self
+    }
+
+    /// Refuses a navigation to a non-http(s) scheme or a non-public host before any driver is called.
+    pub async fn guard_navigate(&self, url: &str) -> Result<(), String> {
+        self.guard.check_navigate(url).await
     }
 
     pub fn with_notify(mut self, notify_url: Option<String>, public_url: Option<String>) -> Self {
@@ -289,11 +302,17 @@ impl Manager {
         let host = self.connector.host(engine).await.map_err(drv)?;
         let before = if engine == Engine::Fetch { None } else { self.rss_of(engine).await };
         let page: Arc<dyn PageDriver> = Arc::from(host.new_page(state.as_ref()).await.map_err(drv)?);
-        let net = Arc::new(req.net);
-        if !net.is_empty() {
+        let mut net = req.net;
+        net.guard = self.guard.clone();
+        let net = Arc::new(net);
+        if engine != Engine::Fetch {
+            // An engine without a request filter (Firefox) still opens when the session asked for no domain rules:
+            // the internal-address rule then holds at navigate time only.
             if let Err(e) = page.set_net_policy(net.clone()).await {
-                let _ = page.close().await;
-                return Err(drv(e));
+                if !net.is_empty() {
+                    let _ = page.close().await;
+                    return Err(drv(e));
+                }
             }
         }
         let cost = if engine == Engine::Fetch { None } else { CostBook::measure(before, self.rss_of(engine).await) };
@@ -645,10 +664,13 @@ impl Manager {
                 let before = self.rss_of(target).await;
                 let page: Arc<dyn PageDriver> = Arc::from(host.new_page(state.as_ref()).await.map_err(drv)?);
                 let net = sessions.get(id).ok_or(ManagerError::NotFound)?.net.clone();
-                if !net.is_empty() {
+                if target != Engine::Fetch {
+                    let ruled = !net.is_empty();
                     if let Err(e) = page.set_net_policy(net).await {
-                        let _ = page.close().await;
-                        return Err(drv(e));
+                        if ruled {
+                            let _ = page.close().await;
+                            return Err(drv(e));
+                        }
                     }
                 }
                 let cost = CostBook::measure(before, self.rss_of(target).await);
@@ -656,6 +678,10 @@ impl Manager {
                     self.costs.lock().await.record(target, c);
                 }
                 if !url.is_empty() && url != "about:blank" {
+                    if let Err(why) = self.guard.check_navigate(&url).await {
+                        let _ = page.close().await;
+                        return Err(ManagerError::Invalid(why));
+                    }
                     page.goto(&url).await.map_err(drv)?;
                 }
                 let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;

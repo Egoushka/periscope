@@ -1,11 +1,14 @@
 //! Per-session site restriction: which hosts the browser may reach, decided for every request.
-use url::Url;
+use std::net::{IpAddr, Ipv4Addr};
+use url::{Host, Url};
 
 /// Exact hosts (`bank.example`) or subdomain patterns (`*.cdn.example`, which does not match `cdn.example` itself).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NetPolicy {
     allow: Vec<String>,
     deny: Vec<String>,
+    /// Set by the manager for every session so page-initiated requests also hit the internal-address rule.
+    pub guard: NetGuard,
 }
 
 fn clean(list: &[String], what: &str) -> Result<Vec<String>, String> {
@@ -32,7 +35,7 @@ fn matches(pattern: &str, host: &str) -> bool {
 
 impl NetPolicy {
     pub fn new(allow: &[String], deny: &[String]) -> Result<Self, String> {
-        Ok(NetPolicy { allow: clean(allow, "allow")?, deny: clean(deny, "deny")? })
+        Ok(NetPolicy { allow: clean(allow, "allow")?, deny: clean(deny, "deny")?, guard: NetGuard::default() })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -42,6 +45,7 @@ impl NetPolicy {
     /// `Err(why)` when the request must be refused. Deny wins over allow; with an allow list, anything not on it is refused.
     /// URLs without a host (about:blank, data:) reach no site, so they pass.
     pub fn check(&self, url: &str) -> Result<(), String> {
+        self.guard.check_request(url)?;
         let Some(host) = Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase())) else {
             return Ok(());
         };
@@ -50,6 +54,137 @@ impl NetPolicy {
         }
         if !self.allow.is_empty() && !self.allow.iter().any(|p| matches(p, &host)) {
             return Err(format!("{host} is not on the allow list"));
+        }
+        Ok(())
+    }
+}
+
+/// Names the engines answer to inside the compose network; their debugging ports are unauthenticated.
+pub const ENGINE_SERVICE_NAMES: [&str; 4] = ["chromium", "firefox", "moli", "lightpanda"];
+
+/// False for every address that is not a routable public unicast one, including IPv4 forms inside IPv6.
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => public_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return public_v4(v4);
+            }
+            let s = v6.segments();
+            // ::a.b.c.d (compatible) and 64:ff9b::a.b.c.d (NAT64) carry an IPv4 address in the last 32 bits.
+            let embedded = Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+            if s[..6] == [0; 6] || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return public_v4(embedded) && !v6.is_unspecified() && !v6.is_loopback();
+            }
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || s[0] & 0xfe00 == 0xfc00 // fc00::/7 unique local
+                || s[0] & 0xffc0 == 0xfe80 // fe80::/10 link local
+                || s[0] & 0xffc0 == 0xfec0 // fec0::/10 site local (deprecated)
+                || (s[0] == 0x2001 && s[1] == 0x0db8)) // documentation
+        }
+    }
+}
+
+fn public_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || o[0] == 0
+        || (o[0] == 100 && o[1] & 0xc0 == 64) // 100.64/10 CGNAT
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0/24 protocol assignments
+        || (o[0] == 198 && o[1] & 0xfe == 18) // 198.18/15 benchmarking
+        || o[0] >= 240) // reserved
+}
+
+/// Refuses requests to non-public addresses and engine services. `exempt` is for local development and tests only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetGuard {
+    /// (host, port); no port means any port.
+    exempt: Vec<(String, Option<u16>)>,
+    /// Extra host names to refuse, e.g. the hosts of the configured engine URLs.
+    services: Vec<String>,
+}
+
+impl NetGuard {
+    /// Env `PERISCOPE_ALLOW_PRIVATE_HOSTS`: comma list of host[:port].
+    pub fn from_env() -> Self {
+        Self::default().with_exempt(&std::env::var("PERISCOPE_ALLOW_PRIVATE_HOSTS").unwrap_or_default())
+    }
+
+    pub fn with_exempt(mut self, list: &str) -> Self {
+        for e in list.split(',').map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()) {
+            // Parsing through Url handles bracketed IPv6 and ports the same way request URLs are parsed.
+            if let Ok(u) = Url::parse(&format!("http://{e}")) {
+                if let Some(h) = u.host_str() {
+                    self.exempt.push((h.trim_matches(['[', ']']).to_string(), u.port()));
+                }
+            }
+        }
+        self
+    }
+
+    pub fn with_services(mut self, hosts: impl IntoIterator<Item = String>) -> Self {
+        self.services.extend(hosts.into_iter().map(|h| h.to_ascii_lowercase()));
+        self
+    }
+
+    fn exempt_for(&self, host: &str, port: Option<u16>) -> bool {
+        let host = host.trim_matches(['[', ']']);
+        self.exempt.iter().any(|(h, p)| h == host && (p.is_none() || *p == port))
+    }
+
+    /// True when a resolved name may be used even if it resolves to a private address.
+    pub fn exempt_name(&self, host: &str) -> bool {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.exempt.iter().any(|(h, _)| *h == host)
+    }
+
+    /// No DNS: refuses non-public IP literals and engine service names. Used for page-initiated requests and redirect hops.
+    pub fn check_request(&self, url: &str) -> Result<(), String> {
+        let Ok(u) = Url::parse(url) else { return Ok(()) };
+        let port = u.port_or_known_default();
+        match u.host() {
+            Some(Host::Ipv4(ip)) if !is_public_ip(IpAddr::V4(ip)) && !self.exempt_for(&ip.to_string(), port) => Err(format!("{ip} is a non-public address")),
+            Some(Host::Ipv6(ip)) if !is_public_ip(IpAddr::V6(ip)) && !self.exempt_for(&ip.to_string(), port) => Err(format!("{ip} is a non-public address")),
+            Some(Host::Domain(d)) => {
+                let d = d.trim_end_matches('.').to_ascii_lowercase();
+                let svc = ENGINE_SERVICE_NAMES.iter().any(|n| *n == d) || self.services.contains(&d);
+                if svc && !self.exempt_for(&d, port) {
+                    Err(format!("{d} is an engine service"))
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Scheme, literal and service-name rules, then DNS: every resolved address must be public.
+    /// The real engines resolve again themselves, so this is a navigate-time check only.
+    pub async fn check_navigate(&self, url: &str) -> Result<(), String> {
+        if url == "about:blank" {
+            return Ok(());
+        }
+        let u = Url::parse(url).map_err(|e| format!("bad url: {e}"))?;
+        if !matches!(u.scheme(), "http" | "https") {
+            return Err(format!("{}: scheme is not allowed; only http and https", u.scheme()));
+        }
+        self.check_request(url)?;
+        if let Some(Host::Domain(d)) = u.host() {
+            if !self.exempt_for(d, u.port_or_known_default()) {
+                let port = u.port_or_known_default().unwrap_or(80);
+                let addrs = tokio::net::lookup_host((d.trim_end_matches('.'), port)).await.map_err(|e| format!("cannot resolve {d}: {e}"))?;
+                if let Some(a) = addrs.map(|a| a.ip()).find(|ip| !is_public_ip(*ip)) {
+                    return Err(format!("{d} resolves to non-public address {a}"));
+                }
+            }
         }
         Ok(())
     }
@@ -93,5 +228,41 @@ mod tests {
         assert!(NetPolicy::new(&["https://x.test".into()], &[]).is_err());
         assert!(NetPolicy::new(&[], &["".into()]).is_err());
         assert!(NetPolicy::new(&["a*b.test".into()], &[]).is_err());
+    }
+
+    #[test]
+    fn public_ip_table() {
+        for (ip, want) in [
+            ("127.0.0.1", false), ("10.0.0.1", false), ("172.16.0.1", false), ("192.168.1.1", false), ("169.254.169.254", false),
+            ("100.64.0.4", false), ("0.0.0.0", false), ("255.255.255.255", false), ("224.0.0.1", false), ("192.0.2.1", false),
+            ("::1", false), ("::", false), ("fc00::1", false), ("fd12::1", false), ("fe80::1", false), ("ff02::1", false), ("2001:db8::1", false),
+            ("::ffff:127.0.0.1", false), ("::ffff:169.254.169.254", false), ("::127.0.0.1", false), ("64:ff9b::7f00:1", false),
+            ("1.1.1.1", true), ("8.8.8.8", true), ("2606:4700:4700::1111", true), ("::ffff:1.1.1.1", true),
+        ] {
+            assert_eq!(is_public_ip(ip.parse().unwrap()), want, "{ip}");
+        }
+    }
+
+    #[test]
+    fn request_check_refuses_literals_and_services_unless_exempt() {
+        let g = NetGuard::default();
+        for u in ["http://127.0.0.1:9/", "http://169.254.169.254/", "http://[::1]/", "http://2130706433/", "http://chromium:9222/json", "http://Firefox./"] {
+            assert!(g.check_request(u).is_err(), "{u}");
+        }
+        assert!(g.check_request("https://example.com/").is_ok());
+        let g = NetGuard::default().with_exempt("127.0.0.1:8080, [::1]");
+        assert!(g.check_request("http://127.0.0.1:8080/").is_ok());
+        assert!(g.check_request("http://127.0.0.1:8081/").is_err());
+        assert!(g.check_request("http://[::1]:5/").is_ok());
+        assert!(NetGuard::default().with_services(["engine-a".to_string()]).check_request("http://engine-a/").is_err());
+    }
+
+    #[tokio::test]
+    async fn navigate_check_refuses_schemes_and_private_names() {
+        let g = NetGuard::default();
+        for u in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,x", "view-source:http://a.test/", "chrome://version", "about:srcdoc", "http://localhost/", "http://127.0.0.1/"] {
+            assert!(g.check_navigate(u).await.is_err(), "{u}");
+        }
+        assert!(g.check_navigate("about:blank").await.is_ok());
     }
 }

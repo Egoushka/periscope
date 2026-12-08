@@ -221,7 +221,7 @@ async fn escalation_keeps_id() {
     assert_eq!(s, StatusCode::CREATED);
     assert_eq!(v["engine"], "moli");
     let id = v["id"].as_str().unwrap().to_string();
-    r.state.manager.page(&id).await.unwrap().goto("https://example.com/app").await.unwrap();
+    r.state.manager.page(periscope::auth::Tier::Owner, &id).await.unwrap().goto("https://example.com/app").await.unwrap();
     let view = r.state.manager.check_break(&id, "agent").await.unwrap().expect("escalated");
     assert_eq!(view.id, id);
     assert_eq!(view.engine, "chromium");

@@ -123,6 +123,16 @@ impl Registry {
         Registry { engines }
     }
 
+    /// Host names of every configured engine and stats URL; page traffic must never reach them.
+    pub fn service_hosts(&self) -> Vec<String> {
+        self.engines
+            .iter()
+            .flat_map(|c| [c.base_url.as_deref(), c.stats_url.as_deref()])
+            .flatten()
+            .filter_map(|u| Url::parse(u).ok().and_then(|u| u.host_str().map(String::from)))
+            .collect()
+    }
+
     pub fn config(&self, e: Engine) -> Option<&EngineConfig> {
         self.engines.iter().find(|c| c.engine == e)
     }
