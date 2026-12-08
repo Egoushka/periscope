@@ -94,6 +94,9 @@ async fn main() {
 
     let (pid_tx, pid_rx) = watch::channel(None);
     let (sd_tx, sd_rx) = watch::channel(false);
+    let (restart_tx, restart_rx) = tokio::sync::mpsc::unbounded_channel();
+    let clients = engine::restart_after_client_loss(&engine_name)
+        .then(|| std::sync::Arc::new(proxy::ClientWatch::new(pid_rx.clone(), restart_tx)));
 
     let p = pid_rx;
     let ctl_token = token.clone();
@@ -104,7 +107,7 @@ async fn main() {
     });
     tokio::spawn(async move {
         let allowed = std::sync::Arc::new(proxy::allowed_hosts());
-        let r = serve("0.0.0.0:9222", move |req| proxy::handle(req, engine::ENGINE_PORT, allowed.clone(), token.clone())).await;
+        let r = serve("0.0.0.0:9222", move |req| proxy::handle(req, engine::ENGINE_PORT, allowed.clone(), token.clone(), clients.clone())).await;
         eprintln!("proxy stopped: {r:?}");
         std::process::exit(1);
     });
@@ -126,7 +129,7 @@ async fn main() {
         c.args(&launch.args);
         Ok(c)
     };
-    if let Err(e) = supervisor::run(make, pid_tx, sd_rx, Duration::from_millis(500)).await {
+    if let Err(e) = supervisor::run(make, pid_tx, sd_rx, restart_rx, Duration::from_millis(500)).await {
         eprintln!("supervisor: {e}");
         std::process::exit(1);
     }

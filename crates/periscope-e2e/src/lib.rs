@@ -234,10 +234,11 @@ impl Rig {
     /// Opens a session on this rig's engine and returns its id.
     pub async fn open(&self, policy: &str) -> String {
         let args = json!({"engine": self.engine, "purpose": "e2e check", "policy": policy});
-        // The previous rig's session ends when its socket closes, which Firefox notices a moment after the drop.
+        // The previous rig never said goodbye (its control plane is only dropped), so Firefox is held until the
+        // engine wrapper restarts it; until then the session is refused or the engine is unreachable.
         let mut out = self.call("session_open", args.clone()).await;
-        for _ in 0..60 {
-            if !(out.is_error && out.text.contains("Maximum number of active sessions")) {
+        for _ in 0..240 {
+            if !(out.is_error && (out.text.contains("Maximum number of active sessions") || out.text.contains("is unreachable"))) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;

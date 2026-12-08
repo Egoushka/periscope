@@ -654,6 +654,26 @@ mod tests {
         }
     }
 
+    struct Counting(std::sync::atomic::AtomicUsize);
+    #[async_trait]
+    impl Connector for Counting {
+        async fn host(&self, _e: Engine) -> DriverResult<Arc<dyn ContextHost>> {
+            Ok(Arc::new(Host(vec![])))
+        }
+        async fn shutdown(&self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn manager_shutdown_tells_the_connector_to_say_goodbye() {
+        let dir = tempfile::tempdir().unwrap();
+        let counting = Arc::new(Counting(Default::default()));
+        let m = Manager::new(Arc::new(Registry::from_vars(&HashMap::new())), counting.clone(), ProfileStore::new(dir.path(), None), CostBook::in_memory(), PathBuf::from(dir.path()));
+        m.shutdown().await;
+        assert_eq!(counting.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     fn setup() -> (Arc<Manager>, Mcp, tempfile::TempDir) {
         let input = |r: &str, ty: &str| Node { reference: Some(r.into()), tag: "input".into(), input_type: Some(ty.into()), role: "textbox".into(), ..Default::default() };
         setup_with(vec![input("e1", "text"), input("e2", "password")])

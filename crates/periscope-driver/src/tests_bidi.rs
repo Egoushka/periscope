@@ -150,3 +150,38 @@ async fn bidi_protocol_error_surfaces_and_unknown_calls_are_unsupported() {
     let c = b.new_context().await.unwrap();
     assert!(!c.isolated());
 }
+
+#[tokio::test]
+async fn disconnect_ends_the_bidi_session_before_closing() {
+    let fake = start(bidi_handler(|_| Ok(Value::Null))).await;
+    let b = connect(&fake.http, Engine::Firefox).await.unwrap();
+    b.disconnect().await;
+    let m = fake.methods();
+    assert_eq!(m.last().map(String::as_str), Some("session.end"), "{m:?}");
+    assert_eq!(fake.calls_of("session.end")[0].params, json!({}));
+}
+
+#[tokio::test]
+async fn disconnect_survives_an_engine_that_hangs_up_on_session_end() {
+    let fake = start(|c: &crate::testutil::Call| match c.method.as_str() {
+        "session.end" => (Reply::Hangup, vec![]),
+        "session.new" => (Reply::ok(json!({"capabilities": {"browserName": "firefox", "browserVersion": "130.0"}})), vec![]),
+        _ => (Reply::ok(json!({})), vec![]),
+    })
+    .await;
+    let b = connect(&fake.http, Engine::Firefox).await.unwrap();
+    b.disconnect().await;
+    assert_eq!(fake.calls_of("session.end").len(), 1);
+}
+
+#[tokio::test]
+async fn failed_subscribe_ends_the_session_it_just_created() {
+    let fake = start(|c: &crate::testutil::Call| match c.method.as_str() {
+        "session.new" => (Reply::ok(json!({"capabilities": {"browserName": "firefox", "browserVersion": "130.0"}})), vec![]),
+        "session.subscribe" => (Reply::Err(-32000, "invalid argument"), vec![]),
+        _ => (Reply::ok(json!({})), vec![]),
+    })
+    .await;
+    assert!(connect(&fake.http, Engine::Firefox).await.is_err());
+    assert_eq!(fake.calls_of("session.end").len(), 1);
+}

@@ -47,10 +47,14 @@ async fn main() {
     let state = AppState { manager, auth: Arc::new(Auth::from_env().with_data_dir(&data_dir)), wwwroot };
     let listener = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| panic!("cannot listen on {listen}: {e}"));
     tracing::info!("periscope listening on {listen}");
+    let manager = state.manager.clone();
     axum::serve(listener, router(state))
         .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+            // A container stop sends SIGTERM, not ctrl-c.
+            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+            tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
         })
         .await
         .expect("server");
+    manager.shutdown().await;
 }

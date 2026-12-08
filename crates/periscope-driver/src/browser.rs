@@ -98,8 +98,13 @@ impl Browser {
         }
         let _ = self.inner.conn.call("Browser.setDownloadBehavior", json!({"behavior": "deny", "browserContextId": ctx}), None).await;
     }
-    /// Drops the connection; the browser process keeps running.
+    /// Drops the connection; the browser process keeps running. BiDi allows few concurrent sessions
+    /// (Firefox: one), so the session is ended first or the next client is locked out.
     pub async fn disconnect(&self) {
+        if self.inner.engine.protocol() == crate::engine::Protocol::Bidi {
+            // The engine may close the socket right after answering; a failure here changes nothing.
+            let _ = self.inner.conn.raw_call("session.end", serde_json::json!({}), None, self.inner.opts.timeout).await;
+        }
         self.inner.conn.shutdown();
     }
 }

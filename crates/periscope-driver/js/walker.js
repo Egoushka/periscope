@@ -251,11 +251,49 @@
     const d = Object.getOwnPropertyDescriptor(proto, 'value');
     if (d && d.set) d.set.call(el, v); else el.value = v;
   }
+  const TEXT_TYPES = new Set(['', 'text', 'search', 'tel', 'url', 'email', 'password']);
+  function textLike(el) {
+    if (el.tagName === 'TEXTAREA') return true;
+    return el.tagName === 'INPUT' && TEXT_TYPES.has((el.getAttribute('type') || '').toLowerCase()) && !el.multiple;
+  }
+  // The value the field should hold after the browser's own sanitising (newlines, url/email whitespace).
+  function sanitized(el, s) {
+    s = String(s).replace(/\r\n?/g, '\n');
+    if (el.tagName === 'INPUT') {
+      s = s.replace(/\n/g, '');
+      const t = (el.getAttribute('type') || '').toLowerCase();
+      if (t === 'email' || t === 'url') s = s.trim();
+    }
+    return s;
+  }
+  // True when `v` is what the field reports and, for a named field in a form, what a submission would carry.
+  // Some engines accept the property write but submit from somewhere else, so the property alone proves nothing.
+  function sticks(el, v) {
+    if (!textLike(el)) return true;
+    const want = sanitized(el, v);
+    if (sanitized(el, el.value) !== want) return false;
+    if (!el.form || !el.name || el.disabled) return true;
+    try {
+      const FD = (el.ownerDocument.defaultView || window).FormData;
+      if (typeof FD !== 'function') return true;
+      return new FD(el.form).getAll(el.name).some((x) => typeof x === 'string' && sanitized(el, x) === want);
+    } catch (e) { return true; }
+  }
+  // Typed text must never vanish quietly: set it, read it back, try the other ways, then fail loudly.
+  function setText(el, v, ref) {
+    setValue(el, v);
+    if (sticks(el, v)) return;
+    try { el.value = v; } catch (e) {}
+    if (sticks(el, v)) return;
+    try { if (el.tagName === 'TEXTAREA') el.textContent = v; else el.setAttribute('value', v); } catch (e) {}
+    if (sticks(el, v)) return;
+    throw new Error('VALUE_NOT_SET ' + (ref || el.tagName.toLowerCase()));
+  }
   S.domType = function (ref, text) {
     const el = need(ref);
     el.focus();
     if (el.isContentEditable) { el.textContent = text; fire(el, 'input'); return true; }
-    setValue(el, text);
+    setText(el, text, ref);
     fire(el, 'input', { data: text, inputType: 'insertText' });
     fire(el, 'change');
     return true;
@@ -292,11 +330,11 @@
     const ok = el.dispatchEvent(new KeyboardEvent('keydown', init));
     if (ok) {
       if (key === 'Enter') {
-        if (el.tagName === 'TEXTAREA') { setValue(el, el.value + '\n'); fire(el, 'input'); }
+        if (el.tagName === 'TEXTAREA') { setText(el, el.value + '\n'); fire(el, 'input'); }
         else if (el.form && el.tagName === 'INPUT') { if (el.form.requestSubmit) el.form.requestSubmit(); }
         else if (el.tagName === 'BUTTON' || el.tagName === 'A') el.click();
-      } else if (key === 'Backspace' && 'value' in el) { setValue(el, el.value.slice(0, -1)); fire(el, 'input'); }
-      else if (key.length === 1 && 'value' in el && !mods.ctrl && !mods.meta) { setValue(el, el.value + key); fire(el, 'input'); }
+      } else if (key === 'Backspace' && 'value' in el) { setText(el, el.value.slice(0, -1)); fire(el, 'input'); }
+      else if (key.length === 1 && 'value' in el && !mods.ctrl && !mods.meta) { setText(el, el.value + key); fire(el, 'input'); }
       else if (key === 'Tab') {
         const f = Array.from(document.querySelectorAll('a[href],button,input,select,textarea,[tabindex]')).filter((e) => !e.disabled && e.tabIndex >= 0);
         const i = f.indexOf(el);
@@ -310,7 +348,7 @@
   S.domInsert = function (text) {
     const el = document.activeElement;
     if (!el || !('value' in el)) throw new Error('NO_FOCUSED_FIELD');
-    setValue(el, el.value + text);
+    setText(el, el.value + text);
     fire(el, 'input', { data: text, inputType: 'insertText' });
     return true;
   };

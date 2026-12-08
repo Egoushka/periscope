@@ -4,7 +4,9 @@ use hyper::body::Incoming;
 use hyper::header::{HeaderValue, AUTHORIZATION, CONTENT_LENGTH, HOST, UPGRADE};
 use hyper::{HeaderMap, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
 
 type Body = Full<Bytes>;
 
@@ -89,11 +91,54 @@ pub fn token_config(token: Option<&str>, insecure: Option<&str>) -> Result<Optio
     }
 }
 
+/// Notices when the last proxied client connection ends and asks the supervisor to restart the engine
+/// run that served it. Only built for engines that stay locked after a client vanishes (see
+/// `engine::restart_after_client_loss`).
+pub struct ClientWatch {
+    pid: watch::Receiver<Option<u32>>,
+    restart: mpsc::UnboundedSender<u32>,
+    open: AtomicUsize,
+}
+
+impl ClientWatch {
+    pub fn new(pid: watch::Receiver<Option<u32>>, restart: mpsc::UnboundedSender<u32>) -> Self {
+        Self { pid, restart, open: AtomicUsize::new(0) }
+    }
+
+    pub fn current_pid(&self) -> Option<u32> {
+        *self.pid.borrow()
+    }
+
+    /// Counts one live client connection that was served by engine run `pid`.
+    pub fn open(self: &std::sync::Arc<Self>, pid: Option<u32>) -> OpenClient {
+        self.open.fetch_add(1, Ordering::SeqCst);
+        OpenClient { watch: self.clone(), pid }
+    }
+}
+
+/// Dropped when the client connection ends, however it ends.
+pub struct OpenClient {
+    watch: std::sync::Arc<ClientWatch>,
+    pid: Option<u32>,
+}
+
+impl Drop for OpenClient {
+    fn drop(&mut self) {
+        // Only the last connection triggers it: a second client that is refused while another holds the
+        // session must not take the engine away from the one that is working.
+        let last = self.watch.open.fetch_sub(1, Ordering::SeqCst) == 1;
+        if let (true, Some(pid)) = (last, self.pid) {
+            let _ = self.watch.restart.send(pid);
+        }
+    }
+}
+
 pub async fn handle(
     mut req: Request<Incoming>,
     upstream_port: u16,
     allowed: std::sync::Arc<Vec<String>>,
     token: std::sync::Arc<Option<String>>,
+    clients: Option<std::sync::Arc<ClientWatch>>,
 ) -> Result<Response<Body>, hyper::Error> {
     if let Some(why) = refusal(req.headers(), &allowed) {
         return Ok(status(StatusCode::FORBIDDEN, why));
@@ -120,6 +165,7 @@ pub async fn handle(
         let _ = conn.with_upgrades().await;
     });
 
+    let served_by = clients.as_ref().and_then(|c| c.current_pid());
     let upgrade = is_upgrade(req.headers());
     let discovery = is_discovery(req.uri().path());
     let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
@@ -140,6 +186,7 @@ pub async fn handle(
         let (parts, _) = out.into_parts();
         tokio::spawn(async move {
             if let (Ok(c), Ok(e)) = (client_upgrade.unwrap().await, engine_upgrade.await) {
+                let _open = clients.as_ref().map(|w| w.open(served_by));
                 let (mut c, mut e) = (TokioIo::new(c), TokioIo::new(e));
                 let _ = tokio::io::copy_bidirectional(&mut c, &mut e).await;
             }
@@ -209,6 +256,29 @@ mod tests {
         assert!(out.contains("ws://chromium:9222/y"));
         assert!(out.contains("ws=chromium:9222/devtools/page/1"));
         assert!(!out.contains("9224"));
+    }
+
+    #[tokio::test]
+    async fn last_client_leaving_asks_for_a_restart_of_the_run_that_served_it() {
+        let (_pid_tx, pid_rx) = watch::channel(Some(7));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let w = std::sync::Arc::new(ClientWatch::new(pid_rx, tx));
+        let a = w.open(w.current_pid());
+        let b = w.open(w.current_pid());
+        drop(b);
+        assert!(rx.try_recv().is_err(), "another client is still connected");
+        drop(a);
+        assert_eq!(rx.try_recv(), Ok(7));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_never_saw_a_running_engine_asks_for_nothing() {
+        let (_pid_tx, pid_rx) = watch::channel(None);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let w = std::sync::Arc::new(ClientWatch::new(pid_rx, tx));
+        drop(w.open(w.current_pid()));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

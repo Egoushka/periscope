@@ -170,3 +170,11 @@ async fn driver_errors_do_not_echo_what_the_caller_sent() {
     let e = p.key("Bogus+hunter2").await.unwrap_err();
     assert!(!e.to_string().contains("hunter2"), "{e}");
 }
+
+#[tokio::test]
+async fn cdp_disconnect_sends_no_session_end() {
+    let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    b.disconnect().await;
+    assert!(fake.calls_of("session.end").is_empty());
+}

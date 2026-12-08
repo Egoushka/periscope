@@ -328,6 +328,18 @@ impl Manager {
         stale
     }
 
+    /// Closes every session and says goodbye to the engines, so a restart of this process does not leave
+    /// an engine that allows one client (Firefox) held by a connection nobody owns.
+    pub async fn shutdown(&self) {
+        let mut sessions = self.sessions.lock().await;
+        let ids: Vec<String> = sessions.keys().cloned().collect();
+        for id in &ids {
+            self.close_inner(&mut sessions, id, "control plane shutdown").await;
+        }
+        drop(sessions);
+        self.connector.shutdown().await;
+    }
+
     /// Runs the idle sweep until the process ends; the period follows the shortest limit.
     pub fn spawn_sweeper(self: &Arc<Self>) {
         let m = self.clone();

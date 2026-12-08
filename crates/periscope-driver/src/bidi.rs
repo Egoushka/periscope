@@ -42,7 +42,12 @@ pub(crate) async fn connect(endpoint: &str, engine: Engine, opts: ConnectOptions
     let r = conn.raw_call("session.new", json!({"capabilities": {"alwaysMatch": {}}}), None, opts.timeout).await?;
     let caps = &r["capabilities"];
     let version = format!("{} {}", caps["browserName"].as_str().unwrap_or("firefox"), caps["browserVersion"].as_str().unwrap_or("")).trim().to_string();
-    conn.raw_call("session.subscribe", json!({"events": SUBSCRIBE}), None, opts.timeout).await?;
+    if let Err(e) = conn.raw_call("session.subscribe", json!({"events": SUBSCRIBE}), None, opts.timeout).await {
+        // The session exists but nobody will own it: end it so it does not block the next client.
+        let _ = conn.raw_call("session.end", json!({}), None, opts.timeout).await;
+        conn.shutdown();
+        return Err(e);
+    }
     Ok(Browser::build(conn, engine, opts, version))
 }
 

@@ -68,6 +68,8 @@ pub trait ContextHost: Send + Sync {
     async fn new_page(&self, state: Option<&StorageState>) -> DriverResult<Box<dyn PageDriver>>;
     /// Engine process memory (rss, limit) as reported by its stats port.
     async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)>;
+    /// Says goodbye to the engine so it frees whatever this connection held (a BiDi session).
+    async fn disconnect(&self) {}
 }
 
 #[derive(Debug, thiserror::Error)]

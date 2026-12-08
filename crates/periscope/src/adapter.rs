@@ -15,6 +15,8 @@ use crate::registry::{Engine, Registry};
 #[async_trait]
 pub trait Connector: Send + Sync {
     async fn host(&self, engine: Engine) -> DriverResult<Arc<dyn ContextHost>>;
+    /// Disconnects every engine connection handed out; the next `host` call connects again.
+    async fn shutdown(&self) {}
 }
 
 pub struct DriverConnector {
@@ -30,6 +32,13 @@ impl DriverConnector {
 
 #[async_trait]
 impl Connector for DriverConnector {
+    async fn shutdown(&self) {
+        let hosts: Vec<_> = self.hosts.lock().await.drain().map(|(_, h)| h).collect();
+        for h in hosts {
+            h.disconnect().await;
+        }
+    }
+
     async fn host(&self, engine: Engine) -> DriverResult<Arc<dyn ContextHost>> {
         if engine == Engine::Fetch {
             return Ok(Arc::new(FetchHost));
@@ -81,6 +90,10 @@ impl ContextHost for DriverHost {
             .await
             .map_err(|e| Error::Connect(e.to_string()))?;
         Ok((v["rssBytes"].as_u64(), v["limitBytes"].as_u64()))
+    }
+
+    async fn disconnect(&self) {
+        self.browser.disconnect().await;
     }
 }
 
