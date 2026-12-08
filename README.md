@@ -1,38 +1,39 @@
 # periscope
 
-A browser that agents and a person share. An agent drives a session over MCP; you watch the same session live in periscope's UI, take over (2FA, captcha, payment), then hand back. Chromium, Firefox and WebKit, named persistent profiles, one isolated session per container (Neko live view + Playwright).
+A browser that agents and a person share. An agent drives a session over MCP; you watch the same session live in periscope's UI, take over (2FA, captcha, payment), then hand back.
 
-Design: `docs/superpowers/specs/2026-12-08-periscope-design.md`. Wire contract: `docs/contract.md`.
+It is a Rust workspace: a control plane (`crates/periscope`) that owns sessions, profiles and capacity, a CDP and BiDi client (`crates/periscope-driver`), and a supervisor (`crates/periscope-engined`) that runs inside each engine container. The UI is Angular (`ui/`). Design and contracts: `docs/contract.md`, `docs/driver-api.md`.
 
-## Run
+## Quick start
 
-The control plane starts session containers through the docker API, so it needs a docker socket (a socket proxy in production, see `PERISCOPE_DOCKER_HOST`).
-
-```yaml
-services:
-  periscope:
-    image: ghcr.io/egoushka/periscope:latest
-    ports: ["8080:8080"]
-    environment:
-      PERISCOPE_SESSION_IMAGE: ghcr.io/egoushka/periscope-session:latest
-      PERISCOPE_PROFILE_KEY: ${PERISCOPE_PROFILE_KEY}   # base64, 32 bytes: openssl rand -base64 32
-      PERISCOPE_OWNER_TOKEN: ${PERISCOPE_OWNER_TOKEN}   # Bearer on /mcp: act + profiles
-      PERISCOPE_AGENT_TOKEN: ${PERISCOPE_AGENT_TOKEN}   # Bearer on /mcp: read only, no profiles
-      PERISCOPE_PUBLIC_URL: http://localhost:8080
-      # PERISCOPE_NOTIFY_URL: POSTed as json on hand-off
-      # PERISCOPE_DOCKER_HOST: unix:///var/run/docker.sock (default) or a socket-proxy URL
-      # PERISCOPE_SESSION_NETWORK: docker network for sessions (default bridge)
-    volumes:
-      - periscope-data:/data
-      - /var/run/docker.sock:/var/run/docker.sock   # local use; the image runs non-root, so add group_add: [<docker gid>]
-volumes:
-  periscope-data:
+```sh
+PERISCOPE_PROFILE_KEY=... PERISCOPE_OWNER_TOKEN=... PERISCOPE_AGENT_TOKEN=... \
+  docker compose -f deploy/compose.yaml up -d
 ```
 
-Open `http://localhost:8080` for the UI; MCP is `POST/GET /mcp` (Streamable HTTP). A missing token disables that tier. There is no in-app login: put your auth proxy in front.
+This starts the control plane (`periscope`, port 8080 inside the compose network) and one service per engine: `chromium`, `firefox`, `moli`, `lightpanda`. Ports are not published; put a reverse proxy in front of `periscope:8080`. An unset token disables that tier (fail closed).
 
-## Develop
+Engines are described in `session/README.md`.
 
-`dotnet test tests/Periscope.Tests` | `ui/`: `npm ci && npm test` | `session/smoke.sh` and `PERISCOPE_E2E=1 PERISCOPE_SESSION_IMAGE=periscope-session:ci dotnet test tests/Periscope.E2E` need docker.
+## Configuration
 
-MIT, see `LICENSE`.
+Control plane environment variables:
+
+| Variable | Meaning |
+| --- | --- |
+| `PERISCOPE_ENGINE_CHROMIUM`, `PERISCOPE_ENGINE_FIREFOX`, `PERISCOPE_ENGINE_MOLI`, `PERISCOPE_ENGINE_LIGHTPANDA` | Base URL of the engine's port 9222. Unset means the engine is not available. |
+| `PERISCOPE_ENGINE_STATS_<NAME>` | URL of the engine's port 9223 (stats). Default derived from the engine URL. |
+| `PERISCOPE_DATA_DIR` | Data directory (`/data` in the image). |
+| `PERISCOPE_PROFILE_KEY` | age identity for profiles. Secret. |
+| `PERISCOPE_OWNER_TOKEN` | Bearer token for Yehor's sessions (act, and profiles). Secret. |
+| `PERISCOPE_AGENT_TOKEN` | Bearer token for the reader tier (read sessions, no profile). Secret. |
+| `PERISCOPE_NOTIFY_URL` | URL that receives a JSON POST on hand-off. |
+| `PERISCOPE_PUBLIC_URL` | Public URL of the control plane. |
+| `PERISCOPE_LISTEN` | Listen address. Default `0.0.0.0:8080`. |
+| `PERISCOPE_WWWROOT` | Directory of the built UI. Default `./wwwroot`. |
+
+Tokens are sent as `Authorization: Bearer` on `/mcp`. The agent name is taken from the `X-Periscope-Agent` header.
+
+## Licence
+
+MIT. See `LICENSE`. Engines keep their own licences; see `session/README.md`.
