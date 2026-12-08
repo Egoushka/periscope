@@ -524,7 +524,7 @@ impl Mcp {
         let page = self.m.page(&c.who(), &p.session).await.map_err(mgr)?;
         let url = page.url().await.map_err(|e| e.to_string())?;
         if is_sensitive_reason(&p.reason) {
-            return Ok(self.metered(&p.session, &url, text(format!("{} Page content is withheld because the reason was sensitive.\nurl: {}", back_line(&auto), origin_path(&url)))));
+            return Ok(self.metered(&p.session, &url, text(format!("{} Page content is withheld because the reason was sensitive.\nurl: {}", back_line(&auto), crate::handoff::origin_only(&url)))));
         }
         let mut out = vec![ContentBlock::text(back_line(&auto))];
         out.extend(self.view(&c.who(), &p.session, true, None).await?);

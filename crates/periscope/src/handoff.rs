@@ -180,6 +180,18 @@ pub fn origin_path(url: &str) -> String {
     }
 }
 
+/// Scheme, host and port only: after a sensitive hand-off the path may be a short one-use code that no
+/// shape test can tell from an ordinary id.
+pub fn origin_only(url: &str) -> String {
+    match Url::parse(url) {
+        Ok(mut u) => {
+            u.set_path("");
+            origin_path_raw(u.as_str()).trim_end_matches('/').to_string()
+        }
+        Err(_) => String::new(),
+    }
+}
+
 /// The same without path redaction, for comparing two addresses; never shown.
 fn origin_path_raw(url: &str) -> String {
     match Url::parse(url) {
@@ -258,7 +270,7 @@ pub fn complete_handback(reason: &str, url_before: &str, url_after: &str, blocks
     }
     blocks.block(url_before);
     blocks.block(url_after);
-    Readback::UrlOnly(origin_path(url_after))
+    Readback::UrlOnly(origin_only(url_after))
 }
 
 #[cfg(test)]
@@ -322,7 +334,7 @@ mod tests {
     fn sensitive_handback_returns_no_text_and_blocks() {
         let mut b = Blocklist::default();
         let r = complete_handback("pay with card", "https://shop.test/cart?x=1", "https://shop.test/pay?token=abc#f", &mut b);
-        assert_eq!(r, Readback::UrlOnly("https://shop.test/pay".into()));
+        assert_eq!(r, Readback::UrlOnly("https://shop.test".into()));
         assert!(b.is_blocked("https://shop.test/pay?other=1"));
         assert!(b.is_blocked("https://shop.test/cart"));
         assert!(!b.is_blocked("https://shop.test/home"));
