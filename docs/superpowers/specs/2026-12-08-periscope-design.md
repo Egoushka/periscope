@@ -9,7 +9,7 @@ Today this fails. browser-me and playwright are separate sidecars inside the whe
 
 ## Goals
 1. **One session, two drivers.** An agent drives a browser session over MCP. Yehor watches that same session live in periscope's UI, takes over (2FA, captcha, card), and hands back. The agent then re-reads the page and carries on.
-2. **Any engine per session.** v0 covers Chromium, Firefox and WebKit. v1 adds Camoufox (anti-detect Firefox) and headless fast-read engines (Lightpanda).
+2. **Light first, escalate on need.** Engines are pluggable in three tiers (see "Engine tiers"). Agent sessions start on the lightest engine that can do the job and move up only when needed. v0 covers fetch, moli, Lightpanda, and Chromium, Firefox and WebKit. v1 adds Camoufox (anti-detect Firefox). Reason: the full engines are heavy (Yehor, 2026-12-08: "they all heavy").
 3. **Named persistent profiles.** He signs in once by hand, and later sessions open already signed in. Each session gets its own isolated context, so agents never share tabs.
 4. **Human-first browsing too.** He can open a session in the UI and simply browse.
 5. **Standalone.** Its own service, its own UI and domain, its own MCP endpoint. Wheelhouse, Claude Code sessions or any MCP client consume it. Nothing hosts it.
@@ -57,8 +57,19 @@ Sources: `~/Projects/context/research/ai-browser-2026-12/report.md` (field scan 
   - **Profiles:** "sign in once" opens a session for him to log in by hand, then saves it.
   - **New session:** pick an engine and a profile, then browse.
 
+### Engine tiers (added 2026-12-08)
+Engines are plugins behind one interface (open, navigate, aria snapshot with refs, click/type/select, screenshot, storageState export/import, current URL). The registry knows each engine's tier and measured footprint.
+- **Tier 0 `fetch`:** HTTP plus readability extraction, no JS. Reading only (`read` policy).
+- **Tier 1 `light` (default for agent sessions):**
+  - **moli** (github.com/lexmount/moli, Apache-2.0, Rust kernel, CDP and WebDriver BiDi, reached with Playwright `connectOverCDP`; `--layout` gives coordinate input, screenshots and screencast).
+  - **Lightpanda** (AGPL-3.0, CDP; the vendor claims 123 MB against 2 GB for Chrome over 100 pages, unverified until check 10). Run as an unmodified separate process, never linked into periscope.
+  - No Neko container. The human view of a light session is the CDP screencast in the UI, with input forwarded where the engine supports it.
+- **Tier 2 `full` (chromium, firefox, webkit in Neko):** used only (a) when the human takes over and the light engine cannot host it, or (b) when the page breaks on the light engine. Break detection: empty or missing-ref snapshot, page JS errors, or element not found after one retry.
+- **Escalation** keeps the session id. The control plane exports storageState from the light engine, starts the full engine, imports it, and replays navigation to the current URL. The agent carries on with a fresh snapshot (old refs are invalid and the tool result says so). The audit log records the escalation and its reason.
+- **Choice per session:** `engine=auto` (default: light, then escalate) or a pinned engine from the caller. A pinned engine never escalates; it fails with the reason.
+
 ### Agent tool surface (MCP)
-- `session_open(engine, profile?, purpose)` → returns a session id and its UI link.
+- `session_open(engine=auto|fetch|moli|lightpanda|chromium|firefox|webkit, profile?, purpose)` → returns a session id and its UI link.
 - `navigate`, `snapshot` (an accessibility tree with element refs, from Playwright `ariaSnapshot`), `click(ref)`, `type(ref, text)`, `select(ref, value)`, `fill_form([{ref, value}])`, `screenshot`, `wait_for(text|ref)`, `tabs`, `back`.
 - `handoff(reason)`:
   - The session state becomes `needs-you`, he is notified, and the call blocks until he presses Hand back.
@@ -75,6 +86,7 @@ Sources: `~/Projects/context/research/ai-browser-2026-12/report.md` (field scan 
 ### Capacity
 - At `session_open`, the control plane reads free memory (cgroup or host) and each engine's measured footprint from earlier sessions. When the new session does not fit, it first closes the longest-idle session that has no live viewer. When that still isn't enough, it refuses and says why.
 - There is no fixed session count and no fixed idle timeout.
+- Light sessions are admitted on their own, much smaller, measured footprint. Escalation is a capacity decision like any other: it needs the full engine's footprint free (after the same idle-eviction rule), else it refuses with the reason and the light session stays.
 
 ### Deploy and wiring (homelab)
 - The image `ghcr.io/egoushka/periscope` is built on a `v*` tag, the same way as feed-eater. The session image `ghcr.io/egoushka/periscope-session` is built alongside it.
@@ -94,6 +106,9 @@ Sources: `~/Projects/context/research/ai-browser-2026-12/report.md` (field scan 
 4. **Refusal.** `type` into a password field returns a refusal that names `handoff`.
 5. **Isolation.** Two concurrent sessions on one profile do not see each other's tabs.
 6. **Live.** `https://periscope.lab.hrabovskyi.online/healthz` returns 200, the Gatus endpoint is green, and `ws wired periscope` passes.
+8. **Light engines.** The local test form is filled and submitted through MCP on moli and on Lightpanda; the test server asserts the values.
+9. **Escalation.** A local page that needs a feature the light engine lacks (the test page requires one that neither moli nor Lightpanda implements) triggers escalation to chromium. Cookies set before the escalation are still present after it, and the session id is unchanged. A session pinned to a light engine does not escalate and returns the reason.
+10. **Footprint.** The e2e output records peak RSS per engine (container memory, from the docker stats of each run). No threshold: the numbers feed the registry's footprints.
 7. **First real use.** A devbox agent session opens periscope through MCP and applies to one open-source program from `context/research/free-opportunities-2026-12/round2.md`, stopping at any physical step through `handoff`.
 
 ## Left to the builder
@@ -104,6 +119,6 @@ Sources: `~/Projects/context/research/ai-browser-2026-12/report.md` (field scan 
 - The UI is designed under the `ui-design` gate (Fable/Opus), with before/after screenshots.
 
 ## Phases
-- **v0:** checks 1–6.
+- **v0:** checks 1–6 and 8–10.
 - **v0.1:** check 7, plus switching agents over (D-xxx, inventory, retire browser-me in a later PR).
-- **v1:** Camoufox, Lightpanda fast reads, and session recording/replay.
+- **v1:** Camoufox and session recording/replay.
