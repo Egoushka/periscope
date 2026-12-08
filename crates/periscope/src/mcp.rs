@@ -1010,6 +1010,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_page_the_person_acted_on_mid_handoff_stays_withheld() {
+        let (m, mcp, _d) = setup();
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        let page = m.page(&Who::owner(), &id).await.unwrap();
+        page.goto("https://shop.test/cart").await.unwrap();
+        let task = {
+            let (mcp, id) = (mcp.clone(), id.clone());
+            tokio::spawn(async move { mcp.handoff(&owner(), HandoffP { session: id, reason: "enter the credit card".into(), done_when: None }, std::future::pending()).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        page.goto("https://shop.test/pay/q7w8e9").await.unwrap();
+        let click = crate::driver_seam::InputEvent { kind: "click".into(), x: Some(1.0), y: Some(1.0), ..Default::default() };
+        // The fake page takes no raw input; the page is recorded before the event is sent.
+        let _ = m.input(&Who::owner(), &id, &click).await;
+        page.goto("https://shop.test/done").await.unwrap();
+        m.handback(&Who::owner(), &id, "person").await.unwrap();
+        task.await.unwrap().unwrap();
+
+        page.goto("https://shop.test/pay/q7w8e9").await.unwrap();
+        let out = first_text(&mcp.tabs(&owner(), SessionP { session: id.clone() }).await.unwrap());
+        assert!(out.contains("withheld") && !out.contains("q7w8e9") && !out.contains("untrusted-page-content"), "{out}");
+    }
+
+    #[tokio::test]
     async fn tabs_shows_origin_and_path_only_and_nothing_while_withheld() {
         let (m, mcp, _d) = setup();
         let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());

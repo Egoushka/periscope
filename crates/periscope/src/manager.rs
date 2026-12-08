@@ -816,8 +816,19 @@ impl Manager {
                 return Err(ManagerError::NotDriving);
             }
             s.last_activity = util::unix_now();
-            s.page.clone()
+            // The hand-back blocks only the first and last page. Every page the person acts on in between
+            // is recorded here, or the agent could go `back` to a page that showed what the person typed.
+            let acts = !matches!(ev.kind.as_str(), "move" | "scroll");
+            (s.page.clone(), acts && s.handoff.reason().is_some_and(handoff::is_sensitive_reason))
         };
+        let (page, record) = page;
+        if record {
+            let at = page.url().await.unwrap_or_default();
+            let mut sessions = self.sessions.lock().await;
+            if let Some(s) = sessions.get_mut(id) {
+                s.blocks.block(&at);
+            }
+        }
         page.input(ev).await.map_err(drv)
     }
 

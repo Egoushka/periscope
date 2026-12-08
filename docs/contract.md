@@ -115,6 +115,7 @@ Closing or evicting a session also drops its stored snapshot and token state.
 - Fields the page marks sensitive (password, card, one-time code) are never in a snapshot with their value; only `[value-hidden]` and `[filled]`.
 - An agent `screenshot` is withheld while any such field holds a value; the owner's REST screenshot is unaffected.
 - Agents cannot type or select into sensitive fields; they use `handoff`.
+- After a hand-off whose reason was sensitive, the page it started on, the page it ended on and every page the person clicked or typed on in between stay withheld from the agent for the rest of the session. A page the person only passed through without acting on it is not recorded.
 - Every URL in the action log, in a notification or in an error stored as an outcome is cut to scheme, host, port and path (`handoff::scrub_urls`); queries and fragments are never kept.
 - After a hand-off for a card or password, the page content is withheld from the agent and a screenshot returns no image.
 - The action log directory is mode 0700 and its files 0600; profile files and their directory likewise, and profile contents are age-encrypted.
