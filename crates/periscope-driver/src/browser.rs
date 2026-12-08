@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use crate::conn::Conn;
+use crate::conn::{Conn, CLOSED_EVENT};
 use crate::engine::{Engine, Protocol};
 use crate::error::{Error, Result};
 use crate::page::Page;
@@ -87,6 +87,7 @@ impl Browser {
                 let id = v.get("browserContextId").and_then(Value::as_str).ok_or_else(|| Error::protocol("createBrowserContext returned no id"))?.to_string();
                 self.inner.ctxs.lock().unwrap().insert(id.clone());
                 self.deny_powerful_features(&id).await;
+                self.close_popups(&id).await;
                 Ok(Context { browser: self.inner.clone(), ctx: Some(id) })
             }
             Err(Error::Protocol { .. }) | Err(Error::Unsupported(_)) => Err(Error::Unsupported(ONE_SESSION.into())),
@@ -101,6 +102,33 @@ impl Browser {
             let _ = self.inner.conn.call("Browser.setPermission", p, None).await;
         }
         let _ = self.inner.conn.call("Browser.setDownloadBehavior", json!({"behavior": "deny", "browserContextId": ctx}), None).await;
+    }
+    /// A page cannot open another window: any target the context's pages open (`window.open`, `target=_blank`) is
+    /// closed as soon as the engine reports it. Pages the driver creates itself have no opener and are untouched.
+    async fn close_popups(&self, ctx: &str) {
+        let mut rx = self.inner.conn.subscribe();
+        if self.inner.conn.call("Target.setDiscoverTargets", json!({"discover": true}), None).await.is_err() {
+            return;
+        }
+        let (conn, ctx) = (self.inner.conn.clone(), ctx.to_string());
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) if ev.method == "Target.targetCreated" => {
+                        let t = &ev.params["targetInfo"];
+                        let popup = t["openerId"].as_str().is_some_and(|o| !o.is_empty())
+                            && t["type"] == "page"
+                            && t["browserContextId"].as_str() == Some(ctx.as_str());
+                        if let (true, Some(id)) = (popup, t["targetId"].as_str()) {
+                            let _ = conn.call("Target.closeTarget", json!({"targetId": id}), None).await;
+                        }
+                    }
+                    Ok(ev) if ev.method == CLOSED_EVENT => break,
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+        });
     }
     /// Drops the connection; the browser process keeps running. BiDi allows few concurrent sessions
     /// (Firefox: one), so the session is ended first or the next client is locked out.
