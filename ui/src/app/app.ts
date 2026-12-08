@@ -1,9 +1,15 @@
-import { Component, ElementRef, effect, inject, viewChild } from '@angular/core';
+import { Component, ElementRef, Injectable, effect, inject, signal, viewChild } from '@angular/core';
 import { Title } from '@angular/platform-browser';
 import { NavigationEnd, Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
 import { filter, skip } from 'rxjs';
 import { Auth } from './auth';
 import { SignInPage } from './sign-in-page';
+
+/** The open session's name and state, shown in the bar so the session screen needs no title row of its own. */
+@Injectable({ providedIn: 'root' })
+export class ShellCrumb {
+  readonly current = signal<{ title: string; state: string; label: string } | null>(null);
+}
 
 @Component({
   selector: 'app-root',
@@ -12,7 +18,7 @@ import { SignInPage } from './sign-in-page';
     <a class="skip" href="#main" (click)="skipToContent($event)">Skip to content</a>
     <header class="bar">
       <a class="brand" routerLink="/">
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
         Periscope
       </a>
       @if (auth.me(); as me) {
@@ -28,9 +34,14 @@ import { SignInPage } from './sign-in-page';
             New session
           </a>
         </nav>
+        @if (crumb.current(); as c) {
+          <p class="crumb"><span class="crumb-title">{{ c.title }}</span><span class="state" [attr.data-state]="c.state">{{ c.label }}</span></p>
+        } @else {
+          <span class="bar-fill"></span>
+        }
         <div class="who">
           <span class="avatar" aria-hidden="true">{{ me.person.charAt(0).toUpperCase() }}</span>
-          <span><strong>{{ me.person }}</strong> ({{ me.role }})</span>
+          <span class="who-name"><strong>{{ me.person }}</strong> ({{ me.role }})</span>
           <button type="button" class="tab" (click)="auth.logout()">Sign out</button>
         </div>
       }
@@ -46,6 +57,7 @@ import { SignInPage } from './sign-in-page';
 })
 export class App {
   protected readonly auth = inject(Auth);
+  protected readonly crumb = inject(ShellCrumb);
   private readonly title = inject(Title);
   private readonly main = viewChild.required<ElementRef<HTMLElement>>('main');
 

@@ -20,13 +20,17 @@ describe('PeoplePage', () => {
     const buttons = (p: string) => [...el.querySelectorAll(`[data-person="${p}"] button`)].map((b) => b.textContent?.trim());
     expect(buttons('yehor')).toEqual([]);
     expect(buttons('owner')).toEqual([]);
-    expect(buttons('olena')).toEqual(['Disable', 'Revoke tokens']);
+    expect(buttons('olena')).toEqual(['Revoke tokens', 'Disable']);
     expect(buttons('sam')).toEqual(['Enable']);
 
-    (el.querySelector('[data-person="olena"] button') as HTMLButtonElement).click();
+    expect(el.querySelector('[data-person="yehor"]')?.textContent).toContain('You cannot disable your own account');
+    expect(el.querySelector('[data-person="owner"]')?.textContent).toContain('Built-in account');
+    expect(el.textContent).not.toContain('Adding people');
+
+    (el.querySelectorAll('[data-person="olena"] button')[1] as HTMLButtonElement).click();
     fixture.detectChanges();
-    expect(el.querySelector('.confirm')?.textContent).toContain('Disable "olena"');
-    (el.querySelectorAll('.confirm button')[0] as HTMLButtonElement).click();
+    expect(el.querySelector('.verify')?.textContent).toContain('Disable "olena"');
+    (el.querySelectorAll('.verify button')[0] as HTMLButtonElement).click();
     http.expectOne({ method: 'POST', url: '/api/admin/people/olena/disable' }).flush(null, { status: 204, statusText: 'No Content' });
     http.expectOne('/api/admin/people').flush([row('yehor', 2), row('owner', 0), { ...row('olena', 1), disabled: true }]);
     fixture.detectChanges();

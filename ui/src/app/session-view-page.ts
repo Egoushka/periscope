@@ -1,97 +1,111 @@
 import { DatePipe } from '@angular/common';
-import { Component, computed, inject, signal } from '@angular/core';
+import { Component, DestroyRef, computed, effect, inject, signal } from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
-import { ActivatedRoute, Router, RouterLink } from '@angular/router';
+import { ActivatedRoute, Router } from '@angular/router';
 import { catchError, of, timer } from 'rxjs';
+import { ShellCrumb } from './app';
 import { ApiService, LiveEvent, POLL_MS, Session, poll } from './api';
 import { Screencast } from './screencast';
 
 @Component({
   selector: 'app-session-view-page',
-  imports: [FormsModule, RouterLink, Screencast, DatePipe],
+  imports: [FormsModule, Screencast, DatePipe],
   template: `
-    <a class="back" routerLink="/">&larr; Sessions</a>
     @if (view(); as s) {
-      <h1>{{ s.purpose }}</h1>
-      <div class="view">
-        <div class="main-col">
-          <div class="stage block" [class.mine]="s.state === 'human' || s.state === 'needs-you'">
-            <div class="stage-head">
-              <span class="who-drives" role="status">{{ driverLabel(s.state, s.driver) }}</span>
-              <span class="url">{{ s.url || 'No page open' }}</span>
-              @if (s.state === 'human' || s.state === 'needs-you') {
-                <button type="button" class="primary" (click)="handback(s.id)">Hand back to the agent</button>
-              } @else {
-                <button type="button" class="primary" (click)="takeover(s.id)" [disabled]="s.state !== 'agent'">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
-                  Take over
-                </button>
-              }
-            </div>
-            <div class="stage-body">
-              <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
-              @switch (s.viewer) {
-                @case ('screencast') {
-                  <app-screencast [sessionId]="s.id" [interactive]="s.state === 'human' || s.state === 'needs-you'" (live)="onLive($event)" />
-                }
-                @default {
-                  <img class="readonly" [src]="api.screenshotUrl(s.id, tick() ?? 0)" alt="Last page screenshot" />
-                  <p class="muted">Read-only session: no live view.</p>
-                }
-              }
-              @if (s.state === 'agent') {
-                <div class="overlay">Take over to use the browser.</div>
-              }
-            </div>
+      <h1 class="sr-only">{{ s.purpose }}</h1>
+      @let mine = s.state === 'human' || s.state === 'needs-you';
+      <div class="session" [class.collapsed]="collapsed()">
+        <div class="stage" [class.mine]="mine">
+          <div class="addr">
+            <span class="url" [attr.title]="s.url">{{ s.url || 'No page open' }}</span>
+            <button type="button" class="icon-btn" (click)="toggleSide()" [attr.aria-expanded]="!collapsed()" aria-controls="side" [attr.aria-label]="collapsed() ? 'Show side panel' : 'Hide side panel'">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>@if (collapsed()) { <path d="m10 9-3 3 3 3"/> } @else { <path d="m7 9 3 3-3 3"/> }</svg>
+            </button>
           </div>
-          <section class="block text-twin">
-            <h2 id="twin-h">Page text</h2>
+          <div class="viewport">
+            @switch (s.viewer) {
+              @case ('screencast') {
+                <app-screencast [sessionId]="s.id" [interactive]="mine" (live)="onLive($event)" />
+              }
+              @default {
+                <img class="readonly" [src]="api.screenshotUrl(s.id, tick() ?? 0)" alt="Last page screenshot" />
+                <p class="viewport-note">Read-only session: no live view.</p>
+              }
+            }
+            @if (s.state === 'agent') {
+              <div class="overlay">Take over to use the browser.</div>
+            }
+          </div>
+          <div class="deck">
+            <span class="who-drives" role="status">{{ driverLabel(s.state, s.driver) }}</span>
+            @if (collapsed() && s.handoffReason) { <span class="deck-reason">{{ s.handoffReason }}</span> }
+            @if (mine) {
+              <button type="button" class="primary" (click)="handback(s.id)">Hand back to the agent</button>
+            } @else {
+              <button type="button" class="primary" (click)="takeover(s.id)" [disabled]="s.state !== 'agent'">Take over</button>
+            }
+          </div>
+          <p class="error" role="alert">{{ error() }}</p>
+        </div>
+        <aside class="side" id="side" aria-label="Session details" [hidden]="collapsed()">
+          <section class="brief" [class.alert]="!!s.handoffReason" aria-labelledby="brief-h">
+            <p class="eyebrow" id="brief-h">{{ s.handoffReason ? 'Why the agent stopped' : stateLabel(s.state) }}</p>
+            @if (s.handoffReason) { <p class="reason" role="status">{{ s.handoffReason }}</p> }
+            <p class="todo">{{ todo(s.state) }}</p>
+          </section>
+          @if (s.driver === 'human' || s.state === 'human') {
+            <section class="part" aria-labelledby="save-h">
+              <h2 id="save-h">Save profile</h2>
+              <div class="row">
+                <input [(ngModel)]="profileName" placeholder="Profile name" aria-label="Profile name" />
+                <button type="button" (click)="save(s.id)" [disabled]="!profileName.trim()">Save</button>
+              </div>
+            </section>
+          }
+          <section class="part log" aria-labelledby="log-h">
+            <h2 id="log-h">Actions</h2>
+            <ol class="actions">
+              @for (a of actions() ?? []; track $index) {
+                <li class="action">
+                  <span class="tool">{{ a.tool }}</span> {{ a.summary }}
+                  <span class="muted">{{ a.at | date: 'mediumTime' }} - {{ a.actor }} - <span class="out">{{ a.outcome }}</span></span>
+                </li>
+              } @empty {
+                <li class="muted">Nothing yet.</li>
+              }
+            </ol>
+          </section>
+          <details class="part twin-box">
+            <summary id="twin-h">Page text</summary>
             @if (page(); as pg) {
               <p class="muted">{{ pg.title || 'Untitled page' }}</p>
               <div class="twin" role="region" aria-labelledby="twin-h" tabindex="0">{{ pg.text }}</div>
             } @else {
               <p class="muted">The page text is not available right now.</p>
             }
-          </section>
-        </div>
-        <aside class="side">
-          <section class="block" aria-labelledby="status-h">
-            <h2 id="status-h">Session <span class="state" [attr.data-state]="s.state">{{ stateLabel(s.state) }}</span></h2>
-            @if (s.handoffReason) { <p class="callout" role="status"><strong>Why the agent stopped</strong>{{ s.handoffReason }}</p> }
-            <dl class="facts">
+          </details>
+          <footer class="foot">
+            <dl class="tech">
               <dt>Browser</dt><dd>{{ s.engine }}</dd>
               <dt>Tier</dt><dd>{{ s.tier }}{{ s.escalatedFrom ? ' (from ' + s.escalatedFrom + ')' : '' }}</dd>
               <dt>Context</dt><dd>{{ s.contextCostMb }} MB</dd>
             </dl>
-            <div class="end"><button type="button" class="danger" (click)="close(s.id)">Close session</button></div>
-          </section>
-          @if (s.driver === 'human' || s.state === 'human') {
-            <section class="block">
-              <h2>Save profile</h2>
-              <div class="row">
-                <input [(ngModel)]="profileName" placeholder="Profile name" aria-label="Profile name" />
-                <button type="button" (click)="save(s.id)" [disabled]="!profileName.trim()">Save profile</button>
+            @if (confirmClose()) {
+              <div class="confirm" role="group" aria-label="Confirm closing">
+                <span>Close this session? The browser is discarded.</span>
+                <button type="button" class="danger" (click)="close(s.id)">Close session</button>
+                <button type="button" class="quiet" (click)="confirmClose.set(false)">Keep it</button>
               </div>
-            </section>
-          }
-          <section class="block">
-            <h2>Actions</h2>
-            @for (a of actions() ?? []; track $index) {
-              <div class="action">
-                <span class="tool">{{ a.tool }}</span> {{ a.summary }}
-                <span class="muted">{{ a.at | date: 'mediumTime' }} - {{ a.actor }} - <span class="out">{{ a.outcome }}</span></span>
-              </div>
-            } @empty {
-              <p class="muted">Nothing yet.</p>
+            } @else {
+              <button type="button" class="danger quiet" (click)="confirmClose.set(true)">Close session</button>
             }
-          </section>
+          </footer>
         </aside>
       </div>
     } @else {
-      <p class="muted">Loading...</p>
+      <p class="muted pad">Loading...</p>
     }
-    <p class="error" role="alert">{{ error() }}</p>
   `,
 })
 export class SessionViewPage {
@@ -111,6 +125,31 @@ export class SessionViewPage {
   protected readonly tick = toSignal(timer(0, POLL_MS * 2));
   protected readonly error = signal('');
   protected profileName = '';
+  protected readonly collapsed = signal(localStorage.getItem('periscope.side') === 'collapsed');
+  protected readonly confirmClose = signal(false);
+  private readonly crumb = inject(ShellCrumb);
+
+  constructor() {
+    effect(() => {
+      const s = this.view();
+      this.crumb.current.set(s ? { title: s.purpose, state: s.state, label: this.stateLabel(s.state) } : null);
+    });
+    inject(DestroyRef).onDestroy(() => this.crumb.current.set(null));
+  }
+
+  protected toggleSide() {
+    this.collapsed.update((c) => !c);
+    localStorage.setItem('periscope.side', this.collapsed() ? 'collapsed' : 'open');
+  }
+  protected todo(state: string) {
+    switch (state) {
+      case 'human':
+      case 'needs-you': return 'Click into the page and type. Press Escape to leave the view, then hand back when you are done.';
+      case 'agent': return 'The agent is working. Take over to use the browser yourself.';
+      case 'closed': return 'This session is closed.';
+      default: return 'The browser is starting.';
+    }
+  }
 
   protected stateLabel(state: string) {
     return state === 'needs-you' ? 'Needs you' : state.charAt(0).toUpperCase() + state.slice(1);

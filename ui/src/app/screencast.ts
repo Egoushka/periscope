@@ -5,7 +5,11 @@ import { ApiService, InputMessage, LiveEvent } from './api';
 @Component({
   selector: 'app-screencast',
   template: `<canvas #cv tabindex="0" role="application" aria-label="Live browser view. The page text is in the Page text section. Press Escape to leave the view." (pointerdown)="click($event)" (wheel)="scroll($event)" (keydown)="key($event)"></canvas>`,
-  styles: `canvas { width: 100%; height: auto; background: var(--stage); display: block; border-radius: 4px; }`,
+  // The host is the size container: the frame is drawn as large as the viewport allows at its own aspect ratio, so the remote page gets the whole area.
+  styles: `
+    :host { display: grid; place-items: center; container-type: size; }
+    canvas { display: block; width: min(100cqw, 100cqh * var(--ar, 1.6)); height: auto; aspect-ratio: var(--ar, 1.6); background: var(--stage); }
+  `,
 })
 export class Screencast implements OnDestroy {
   private readonly api = inject(ApiService);
@@ -43,8 +47,7 @@ export class Screencast implements OnDestroy {
     const cv = this.canvas().nativeElement;
     cv.width = bmp.width;
     cv.height = bmp.height;
-    // One frame pixel per device pixel at most: stretching a small frame past that is what made the view look soft.
-    cv.style.maxWidth = `${bmp.width / window.devicePixelRatio}px`;
+    cv.style.setProperty('--ar', String(bmp.width / bmp.height));
     cv.getContext('2d')?.drawImage(bmp, 0, 0);
     bmp.close();
   }
