@@ -1,25 +1,23 @@
-# Build contract (v0): shared by the three slices
+# Build contract (v0): shared by all slices (final design 2026-12-08; the spec wins on conflict)
 
-Rust workspace (2026-12-08: no .NET, no Playwright, see spec). Layout: `Cargo.toml` (workspace) | `crates/periscope-driver` (CDP + WebDriver BiDi client, JS snapshot walker; public API in `docs/driver-api.md`) | `crates/periscope` (axum control plane, rmcp MCP, bollard) | `crates/periscope-e2e` (needs Docker; spec checks 1-5, 8-10, uses periscope-driver and an rmcp client) | `session/` (session image) | `ui/` (Angular) | `Dockerfile` (control plane + built UI) | `.github/workflows/ci.yml`.
+Rust workspace, no .NET, no Playwright, no Node at runtime, no docker socket, no Neko, no container per session.
+Layout: `Cargo.toml` | `crates/periscope-driver` (CDP + BiDi client, JS walker, snapshot diff; API in `docs/driver-api.md`) | `crates/periscope` (axum control plane, rmcp MCP, fetch engine, profiles, capacity) | `crates/periscope-engined` (supervisor inside each engine container) | `crates/periscope-e2e` (spec checks 1-5, 8-10, 13, UI e2e; uses periscope-driver and an rmcp client; needs the compose engines) | `session/` (engines image) | `deploy/compose.yaml` (control plane + one service per engine; used by CI e2e and as the homelab reference; no docker.sock/neko/UDP) | `ui/` (Angular) | `Dockerfile` | `.github/workflows/ci.yml` | `scripts/`.
 
-## Session container (image `ghcr.io/egoushka/periscope-session`)
-- ONE image, `ENGINE` env picks the engine: `chromium|firefox` (full tier: Neko + the browser headed on Neko's display, Neko client on 8080) or `moli|lightpanda` (light tier: only the engine process, no Xorg/Neko; entrypoint override). Env also: `NEKO_MEMBER_MULTIUSER_USER_PASSWORD`, `NEKO_MEMBER_MULTIUSER_ADMIN_PASSWORD`.
-- Debug endpoint always on container port 9222, reachable on the session network (0.0.0.0): CDP for chromium|moli|lightpanda (`ws://<c>:9222/devtools/...`, discover via `GET /json/version`), WebDriver BiDi for firefox (`ws://<c>:9222/session`). `xdotool` is installed in the full tier (the e2e "human" types through the X display, same input path as Neko).
-- Label `periscope.session=true`. Control plane puts containers on docker network `PERISCOPE_SESSION_NETWORK` (default: bridge), adds `host.docker.internal:host-gateway`.
+## Engine services (image `ghcr.io/egoushka/periscope-session`, one compose service per engine)
+- `ENGINE` = `chromium|firefox|moli|lightpanda`. `periscope-engined` (PID 1) starts the engine headless (chromium-headless-shell with remote debugging; firefox headless with BiDi; moli with --layout; lightpanda serve), forwards **0.0.0.0:9222** to it, and serves `GET :9223/stats` `{rssBytes, limitBytes}` (engine process tree RSS; cgroup limit or null) and `GET :9223/healthz`.
+- Protocol on :9222: CDP for chromium|moli|lightpanda (discover with `GET /json/version`), WebDriver BiDi for firefox (`ws://<host>:9222/session`).
+- Compose service names = engine names; ports are not published except for e2e from the host (`9222`→ per-engine host ports in `deploy/compose.e2e.yaml`).
 
 ## Control plane config (env)
-`PERISCOPE_DOCKER_HOST` (default unix:///var/run/docker.sock; a socket-proxy URL in prod) | `PERISCOPE_SESSION_IMAGE` | `PERISCOPE_DATA_DIR` (/data) | `PERISCOPE_PROFILE_KEY` (base64, 32 bytes; AES-GCM) | `PERISCOPE_OWNER_TOKEN` (act+profile sessions, Yehor's sessions only) | `PERISCOPE_AGENT_TOKEN` (reader tier: read sessions, no profile) | `PERISCOPE_NOTIFY_URL` (POST json on hand-off) | `PERISCOPE_PUBLIC_URL`. Idle RSS of the periscope process is exposed at `GET /api/stats` `{rssMb}` (check 12). Tokens are Bearer on `/mcp`; missing config = that tier is refused (fail closed). Agent name from header `X-Periscope-Agent`.
+`PERISCOPE_ENGINE_CHROMIUM|FIREFOX|MOLI|LIGHTPANDA` (base URL of the engine's :9222; unset = engine not available) | `PERISCOPE_ENGINE_STATS_<NAME>` (url of :9223, default derived) | `PERISCOPE_DATA_DIR` (/data) | `PERISCOPE_PROFILE_KEY` (age identity, secret) | `PERISCOPE_OWNER_TOKEN` (act+profile sessions, Yehor's sessions only) | `PERISCOPE_AGENT_TOKEN` (reader tier: read sessions, no profile) | `PERISCOPE_NOTIFY_URL` (POST json on hand-off) | `PERISCOPE_PUBLIC_URL` | `PERISCOPE_LISTEN` (default 0.0.0.0:8080) | `PERISCOPE_WWWROOT` (default ./wwwroot). Tokens are Bearer on `/mcp`; missing config = that tier refused (fail closed). Agent name from header `X-Periscope-Agent`.
 
-## REST (UI + tests; no auth in-app, lab auth sits in front)
-- `GET /healthz` -> 200 `ok`
-- `GET /api/engines` `[{name, tier:"fetch"|"light"|"full", protocol, footprintMb}]`, `GET /api/sessions`, `GET /api/sessions/{id}`
-- `POST /api/sessions` `{engine:"auto"|<engine>, profile?, purpose, policy:"read"|"act", driver:"agent"|"human"}` -> Session
-- `DELETE /api/sessions/{id}?saveProfile=<name>`
-- `POST /api/sessions/{id}/takeover` ; `POST /api/sessions/{id}/handback` (releases a pending `handoff` call)
-- `GET /api/sessions/{id}/actions` (audit entries `{at, actor, tool, summary, outcome}`) ; `GET /api/sessions/{id}/screenshot` (png)
-- `GET /api/profiles` `[{name, createdAt}]` ; `POST /api/profiles/{name}/save-from/{sessionId}` ; `DELETE /api/profiles/{name}`
-- Light sessions (no Neko): `GET /api/sessions/{id}/screencast` (WebSocket, binary jpeg frames) and `WS /api/sessions/{id}/input` (JSON `{type:"click"|"move"|"key"|"text"|"scroll", x?, y?, key?, text?, dy?}` forwarded where the engine supports it). Escalation to a full engine keeps the session id; the UI follows `viewer` changes.
-- `/neko/{id}/...` reverse proxy (HTTP+WebSocket) to that session's port 8080. The UI iframes `/neko/{id}/?usr=user&pwd=<viewerPassword>` (Session.viewerUrl is already that path).
-- Session: `{id, engine, profile, policy, purpose, state:"starting"|"agent"|"human"|"needs-you"|"closed", driver, url, viewer:"neko"|"screencast"|"none", viewerUrl, escalatedFrom?, handoffReason, createdAt, lastActivityAt, containerMemoryMb}`.
+## REST + WS (UI and tests; no in-app auth, lab auth sits in front)
+- `GET /healthz` -> 200 `ok` ; `GET /api/stats` -> `{rssMb}` (control-plane process RSS) ; `GET /api/engines` `[{name, tier:"fetch"|"light"|"full", protocol, available, footprintMb|null}]`
+- `GET /api/sessions`, `GET /api/sessions/{id}`; `POST /api/sessions` `{engine:"auto"|<engine>, profile?, purpose, policy:"read"|"act", driver:"agent"|"human"}` -> Session; `DELETE /api/sessions/{id}?saveProfile=<name>`
+- `POST /api/sessions/{id}/takeover`, `POST /api/sessions/{id}/handback` (releases a pending `handoff` call)
+- `GET /api/sessions/{id}/actions` (audit `{at, actor, tool, summary, outcome}`); `GET /api/sessions/{id}/screenshot` (png, downscaled)
+- `WS /api/sessions/{id}/live`: ONE socket. Server -> client: binary jpeg frames (screencast), text JSON events `{type:"state"|"url"|"escalated", ...}`. Client -> server: text JSON input `{type:"click"|"move"|"down"|"up"|"key"|"text"|"scroll", x?, y?, key?, text?, dy?}` honoured only while the human drives (state `human` or `needs-you` after take over). Frame size = page viewport; x/y are in frame pixels.
+- `GET /api/profiles` `[{name, createdAt}]`; `POST /api/profiles/{name}/save-from/{sessionId}`; `DELETE /api/profiles/{name}`
+- Session: `{id, engine, tier, profile, policy, purpose, state:"starting"|"agent"|"human"|"needs-you"|"closed", driver, url, viewer:"screencast"|"none", escalatedFrom?, handoffReason, createdAt, lastActivityAt, contextCostMb}`. `viewer` is `none` for the fetch tier.
 
-## MCP: `POST/GET /mcp` Streamable HTTP, tools exactly as in the spec ("Agent tool surface"). Tool results carry page text wrapped in `<untrusted-page-content>` markers.
+## MCP: `/mcp` Streamable HTTP; tools exactly as in the spec. Every tool except session_open takes `session`. Action results carry a snapshot diff by default; `snapshot(session, full?)`; `screenshot` only on request, downscaled. Page text is wrapped in `<untrusted-page-content>`.
