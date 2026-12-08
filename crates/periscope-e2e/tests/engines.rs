@@ -29,7 +29,7 @@ async fn form_submit(engine: &str) {
     let snap = rig.snapshot_full(&id).await;
     let name = ref_for(&snap, &["\"Full name\""]);
     let email = ref_for(&snap, &["\"Email address\""]);
-    let topic = ref_for(&snap, &["\"Topic\""]);
+    let topic = ref_for(&snap, &["combobox", "\"Topic\""]);
     let message = ref_for(&snap, &["\"Message\""]);
     let send = ref_for(&snap, &["\"Send\""]);
     rig.call_ok(

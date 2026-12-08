@@ -158,6 +158,14 @@ pub struct Rig {
     pub http: reqwest::Client,
     client: Arc<RunningService<RoleClient, ()>>,
     _dir: TempDir,
+    // Declared last so the control plane and its engine connection are dropped before the next test may start.
+    _turn: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// Firefox allows one BiDi session per browser, and every rig is its own control plane, so Firefox rigs take turns.
+fn firefox_turn() -> Arc<tokio::sync::Mutex<()>> {
+    static TURN: std::sync::OnceLock<Arc<tokio::sync::Mutex<()>>> = std::sync::OnceLock::new();
+    TURN.get_or_init(Default::default).clone()
 }
 
 impl Rig {
@@ -165,6 +173,7 @@ impl Rig {
         if std::env::var("PERISCOPE_E2E").is_err() {
             panic!("{START_HINT}");
         }
+        let turn = if engine == "firefox" { Some(firefox_turn().lock_owned().await) } else { None };
         let mut vars: HashMap<String, String> = HashMap::new();
         for e in ENGINES {
             let up = e.to_uppercase();
@@ -198,7 +207,7 @@ impl Rig {
         let cfg = StreamableHttpClientTransportConfig::with_uri(format!("{control}/mcp")).auth_header(OWNER_TOKEN);
         let transport = StreamableHttpClientTransport::from_config(cfg);
         let client = ().serve(transport).await.expect("connect the MCP client to /mcp");
-        Rig { engine: engine.to_string(), fixture, control, http: reqwest::Client::new(), client: Arc::new(client), _dir: dir }
+        Rig { engine: engine.to_string(), fixture, control, http: reqwest::Client::new(), client: Arc::new(client), _dir: dir, _turn: turn }
     }
 
     pub fn url(&self, path: &str) -> String {
@@ -224,7 +233,18 @@ impl Rig {
 
     /// Opens a session on this rig's engine and returns its id.
     pub async fn open(&self, policy: &str) -> String {
-        let text = self.call_ok("session_open", json!({"engine": self.engine, "purpose": "e2e check", "policy": policy})).await;
+        let args = json!({"engine": self.engine, "purpose": "e2e check", "policy": policy});
+        // The previous rig's session ends when its socket closes, which Firefox notices a moment after the drop.
+        let mut out = self.call("session_open", args.clone()).await;
+        for _ in 0..60 {
+            if !(out.is_error && out.text.contains("Maximum number of active sessions")) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            out = self.call("session_open", args.clone()).await;
+        }
+        assert!(!out.is_error, "[{}] tool session_open failed: {}", self.engine, out.text);
+        let text = out.text;
         text.lines().find_map(|l| l.strip_prefix("session: ")).unwrap_or_else(|| panic!("[{}] no session id in: {text}", self.engine)).trim().to_string()
     }
 
