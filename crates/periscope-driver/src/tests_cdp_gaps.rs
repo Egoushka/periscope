@@ -187,6 +187,20 @@ async fn new_context_denies_permissions_and_downloads() {
 }
 
 #[tokio::test]
+async fn a_window_a_page_opens_is_closed_and_a_page_we_create_is_not() {
+    let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    b.new_context().await.unwrap();
+    let info = |id: &str, opener: Option<&str>, ctx: &str| json!({"targetInfo": {"targetId": id, "type": "page", "openerId": opener, "browserContextId": ctx}});
+    fake.push(json!({"method": "Target.targetCreated", "params": info("OWN", None, "CTX1")}));
+    fake.push(json!({"method": "Target.targetCreated", "params": info("POP", Some("OWN"), "CTX1")}));
+    fake.push(json!({"method": "Target.targetCreated", "params": info("OTHER", Some("X"), "CTX2")}));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let closed: Vec<String> = fake.calls_of("Target.closeTarget").iter().map(|c| c.params["targetId"].as_str().unwrap().to_string()).collect();
+    assert_eq!(closed, vec!["POP"]);
+}
+
+#[tokio::test]
 async fn an_isolated_context_never_falls_back_to_context_less_cookie_calls() {
     let h = cdp_handler(|_| Ok(Value::Null));
     let fake = start(move |c| match c.method.as_str() {
