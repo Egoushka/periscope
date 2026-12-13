@@ -11,6 +11,7 @@ A browser that an AI agent drives over MCP while a person watches live and can t
 - Devbox has no Docker, no rustfmt and no curl. Release builds and images are built only in CI; images are published on a `v*` tag.
 - Devbox Rust: `source /home/node/work/.devbox/env-rust.sh`, set `CC` and `AR` to the wrappers in `/home/node/work/.devbox/tmp/ccw/`, `CARGO_BUILD_JOBS=2`, and a target dir per crate under `/home/node/work/.devbox/tmp/` (one shared target dir makes the crates rebuild each other).
 - Fast tier: `cargo test -p periscope -p periscope-driver` and `npm test` in `ui/`. The end-to-end suite runs in CI on all four engines.
+- The UI build must fit the served CSP (`security_headers` in `crates/periscope/src/routes.rs`), never the reverse: no inline script or handler, no `media="print"` swap, nothing off-origin. `ui/angular.json` turns off `inlineCritical` and font inlining for that reason (Beasties' onload swap left the UI unstyled, #25). `npm run check:csp` checks `dist/` against the CSP string; `npm test` runs it after the build exists.
 - Lightpanda and moli run on the devbox without Docker, so an engine-specific failure on those two can be reproduced locally.
 
 ## Engine gotchas

@@ -529,3 +529,39 @@ async fn live_socket(st: AppState, c: Caller, id: String, mut sock: WebSocket, s
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    /// Issue #25: the UI build must fit the policy, never the policy bend to the build. `ui/scripts/check-csp.mjs` reads the
+    /// same string and checks the built HTML against it; this pins the scripts side so loosening it fails here.
+    #[tokio::test]
+    async fn csp_allows_scripts_from_this_origin_only() {
+        let app = Router::new().route("/", get(|| async { "ok" })).layer(middleware::from_fn(security_headers));
+        let res = app.oneshot(Request::builder().uri("/").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        let csp = res.headers().get("content-security-policy").unwrap().to_str().unwrap().to_owned();
+        let directives: std::collections::HashMap<&str, Vec<&str>> = csp
+            .split(';')
+            .filter_map(|d| {
+                let mut p = d.split_whitespace();
+                p.next().map(|name| (name, p.collect()))
+            })
+            .collect();
+        assert_eq!(directives["default-src"], ["'self'"], "{csp}");
+        assert!(!directives.contains_key("script-src"), "script-src must fall back to default-src 'self': {csp}");
+        assert!(!directives.contains_key("script-src-elem") && !directives.contains_key("script-src-attr"), "{csp}");
+        for (name, sources) in &directives {
+            if matches!(*name, "default-src" | "script-src") || name.starts_with("script-src-") {
+                for s in sources {
+                    assert!(*s == "'self'", "{name} may only allow 'self', found {s}: {csp}");
+                }
+            }
+        }
+        assert!(!csp.contains("unsafe-eval") && !csp.contains("nonce-") && !csp.contains("sha256-"), "{csp}");
+        // Inline styles stay allowed (Angular component styles); that is the only 'unsafe-inline'.
+        let inline: Vec<_> = directives.iter().filter(|(_, v)| v.contains(&"'unsafe-inline'")).map(|(k, _)| *k).collect();
+        assert_eq!(inline, ["style-src"], "{csp}");
+    }
+}
