@@ -101,11 +101,18 @@ pub struct OpenRequest {
 pub struct Who {
     pub person: String,
     pub tier: Caller,
+    /// May see agent sessions that were started from a saved profile (the profile-reading token). Never set for a plain agent token.
+    pub profiles: bool,
 }
 
 impl Who {
     pub fn new(person: impl Into<String>, tier: Caller) -> Self {
-        Who { person: person.into(), tier }
+        Who { person: person.into(), tier, profiles: false }
+    }
+
+    pub fn with_profiles(mut self, profiles: bool) -> Self {
+        self.profiles = profiles;
+        self
     }
 
     /// The built-in person at the owner tier.
@@ -181,12 +188,13 @@ struct Session {
 
 impl Session {
     fn seen_by(&self, who: &Who) -> bool {
-        self.person == who.person && (who.tier == Caller::Owner || self.owner_tier == Caller::Agent)
+        // A session an agent opened from a saved profile is signed in as the person: only the owner and the profile-reading token see it.
+        self.person == who.person && (who.tier == Caller::Owner || (self.owner_tier == Caller::Agent && (self.profile.is_none() || who.profiles)))
     }
 
     /// The caller identity this session was opened with, for work the control plane does on its behalf.
     fn opener(&self) -> Who {
-        Who { person: self.person.clone(), tier: self.owner_tier }
+        Who { person: self.person.clone(), tier: self.owner_tier, profiles: true }
     }
 }
 

@@ -27,7 +27,7 @@ Opens a browser session and returns its id.
 | `purpose` | yes | Why the session is opened. Shown to the person and kept in the audit trail. |
 | `engine` | no | `auto` (default), `chromium`, `firefox`, `moli`, `lightpanda` or `fetch`. `auto` picks the lightest engine that works. |
 | `policy` | no | `read` (default) cannot type, select or submit. `act` can. |
-| `profile` | no | A saved profile to start from. Owner token, or the profile-reading token (`PERISCOPE_ME_TOKEN`): its session is a `look` session that cannot click, type, select or submit. |
+| `profile` | no | A saved profile to start from. Owner token, or the profile-reading token (`PERISCOPE_ME_TOKEN`): its session is a `look` session that cannot click, type, select or submit, and it needs `allow`. |
 | `allow` | no | Hosts the session may reach: `bank.example`, or `*.example` for subdomains only (not the apex). |
 | `deny` | no | Hosts the session never reaches. Deny beats allow. |
 

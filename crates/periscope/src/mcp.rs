@@ -43,7 +43,7 @@ pub struct Caller {
 
 impl Caller {
     fn who(&self) -> Who {
-        Who::new(self.person.clone(), self.tier)
+        Who::new(self.person.clone(), self.tier).with_profiles(self.read_profiles)
     }
 }
 
@@ -331,6 +331,10 @@ impl Mcp {
         let looking = c.read_profiles && p.profile.is_some();
         c.tier.may_open(policy, p.profile.is_some() && !looking).map_err(|e| e.to_string())?;
         let policy = if looking { Policy::Look } else { policy };
+        // A signed-in page can send what it shows out through a URL it is steered to, so the hosts are named up front.
+        if looking && p.allow.as_deref().unwrap_or(&[]).is_empty() {
+            return Err("a session from a saved profile needs `allow`: the hosts it may reach, such as [\"bank.example\"]".into());
+        }
         let net = NetPolicy::new(p.allow.as_deref().unwrap_or(&[]), p.deny.as_deref().unwrap_or(&[]))?;
         let v = self
             .m
@@ -1161,6 +1165,35 @@ mod tests {
         let id = session_id(&mcp.session_open(&me, open("read")).await.unwrap());
         let err = mcp.session_close(&me, CloseP { session: id, save_profile: Some("p".into()) }).await.unwrap_err();
         assert!(err.contains("profiles"));
+    }
+
+    /// A profile-reading session is signed in as the person: the plain agent token neither sees nor drives it, and it needs `allow`.
+    #[tokio::test]
+    async fn a_profile_session_is_seen_only_by_the_profile_reading_token_and_needs_allow() {
+        let dir = tempfile::tempdir().unwrap();
+        let vars = HashMap::from([("PERISCOPE_ENGINE_CHROMIUM".to_string(), "http://chromium:9222".to_string())]);
+        let store = ProfileStore::new(dir.path(), Some(&crate::profiles::generate_key()));
+        store.save("bank", &periscope_driver::StorageState::default()).unwrap();
+        let m = Arc::new(Manager::new(Arc::new(Registry::from_vars(&vars)), Arc::new(Conn(vec![])), store, CostBook::in_memory(), PathBuf::from(dir.path())).with_private_hosts("shop.test"));
+        let mcp = Mcp::new(m.clone());
+        let me = Caller { read_profiles: true, ..agent() };
+        let with_profile = |allow: Option<Vec<String>>| {
+            let mut o = open("read");
+            o.profile = Some("bank".into());
+            o.allow = allow;
+            o
+        };
+        let err = mcp.session_open(&me, with_profile(None)).await.unwrap_err();
+        assert!(err.contains("needs `allow`"), "{err}");
+        let out = mcp.session_open(&me, with_profile(Some(vec!["shop.test".into()]))).await.unwrap();
+        assert!(format!("{out:?}").contains("Look"), "{out:?}");
+        let id = session_id(&out);
+        // the plain agent token (same person, same tier) gets not-found and an empty list
+        assert!(mcp.navigate(&agent(), NavigateP { session: id.clone(), url: "https://shop.test/".into() }).await.is_err());
+        assert!(m.list(&agent().who()).await.is_empty());
+        assert_eq!(m.list(&me.who()).await.len(), 1);
+        // the profile-reading token cannot act on it
+        assert!(mcp.click(&me, ClickP { session: id, reference: "e1".into() }).await.is_err());
     }
 
     fn agent() -> Caller {

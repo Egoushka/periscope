@@ -56,7 +56,7 @@ Proxy and cookie callers are always Owner, and every non-GET request and WebSock
 
 ## Profile-reading agent token
 
-`PERISCOPE_ME_TOKEN` is the built-in person `owner` at Agent tier, role Member, with one more right: `session_open` may name a saved profile (of the person `owner`). A session started that way has policy `look`, whatever policy was asked for (`act` is still refused): `navigate`, `snapshot`, `screenshot`, `wait_for`, `tabs`, `back`, `handoff` and `session_close` work; `click`, `type`, `select` and `fill_form` are refused. `session_close` with `save_profile` is refused (owner only). On `/api` the token is a plain Agent token. Without a profile its sessions are ordinary `read` sessions.
+`PERISCOPE_ME_TOKEN` is the built-in person `owner` at Agent tier, role Member, with one more right: `session_open` may name a saved profile (of the person `owner`). A session started that way has policy `look`, whatever policy was asked for (`act` is still refused): `navigate`, `snapshot`, `screenshot`, `wait_for`, `tabs`, `back`, `handoff` and `session_close` work; `click`, `type`, `select` and `fill_form` are refused. `session_close` with `save_profile` is refused (owner only). `session_open` with a profile needs a non-empty `allow` (the hosts the session may reach), because a signed-in page can send what it shows out through a URL it is steered to. Such a session is seen only by the owner and by this token: the plain agent token gets not-found for it and does not list it. On `/api` the token is a plain Agent token and sees none of these sessions. Without a profile its sessions are ordinary `read` sessions.
 
 ## Session ownership
 
