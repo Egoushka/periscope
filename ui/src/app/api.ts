@@ -23,7 +23,7 @@ export interface Session {
   engine: string;
   tier: Tier;
   profile: string | null;
-  policy: 'read' | 'act';
+  policy: 'read' | 'act' | 'look';
   purpose: string;
   state: SessionState;
   driver: 'agent' | 'human';

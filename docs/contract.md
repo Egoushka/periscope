@@ -54,6 +54,10 @@ Proxy and cookie callers are always Owner, and every non-GET request and WebSock
 - A hand-off notification goes to the operator's notify URL only for sessions of the built-in person; other people's hand-offs send nothing there.
 - A saved profile records its person inside the encryption and loads for no one else; files from before this rule load only for the built-in person.
 
+## Profile-reading agent token
+
+`PERISCOPE_ME_TOKEN` is the built-in person `owner` at Agent tier, role Member, with one more right: `session_open` may name a saved profile (of the person `owner`). A session started that way has policy `look`, whatever policy was asked for (`act` is still refused): `navigate`, `snapshot`, `screenshot`, `wait_for`, `tabs`, `back`, `handoff` and `session_close` work; `click`, `type`, `select` and `fill_form` are refused. `session_close` with `save_profile` is refused (owner only). On `/api` the token is a plain Agent token. Without a profile its sessions are ordinary `read` sessions.
+
 ## Session ownership
 
 A session records the token tier that opened it. The Agent tier may touch (MCP tools, REST get, actions, snapshot, close) only Agent-opened sessions; on an Owner-opened session it gets the same not-found as for an unknown id. `GET /api/sessions` lists only Agent-opened sessions to an Agent token; Owner sees all. Owner-only whoever opened the session: the live view (WebSocket), REST screenshot, take over, hand back, profiles (Agent gets 403). REST screenshot of a withheld page returns 403, no image.

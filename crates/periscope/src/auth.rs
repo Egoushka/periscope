@@ -110,11 +110,13 @@ pub struct Principal {
     pub role: Role,
     pub tier: Tier,
     pub via: Via,
+    /// May start a session from a saved profile (as a `look` session). Only the `PERISCOPE_ME_TOKEN` holder.
+    pub read_profiles: bool,
 }
 
 impl Principal {
     fn built_in(tier: Tier, via: Via) -> Self {
-        Principal { person: people::BUILT_IN.into(), role: Role::Admin, tier, via }
+        Principal { person: people::BUILT_IN.into(), role: Role::Admin, tier, via, read_profiles: false }
     }
 }
 
@@ -130,6 +132,8 @@ pub enum AuthError {
 pub struct Auth {
     owner: Option<String>,
     agent: Option<String>,
+    /// Agent tier plus saved profiles, opened as `look` sessions only (`PERISCOPE_ME_TOKEN`).
+    me: Option<String>,
     proxy: Option<ProxyConfig>,
     tokens: TokenStore,
     login_life: Duration,
@@ -161,6 +165,7 @@ impl Auth {
         Auth {
             owner: owner.filter(|s| !s.is_empty()),
             agent: agent.filter(|s| !s.is_empty()),
+            me: None,
             proxy: None,
             tokens: TokenStore::default(),
             login_life: Duration::from_secs(DEFAULT_LOGIN_SECS),
@@ -175,9 +180,17 @@ impl Auth {
     pub fn from_env() -> Self {
         let secs = std::env::var("PERISCOPE_LOGIN_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|v| *v > 0).unwrap_or(DEFAULT_LOGIN_SECS);
         Self::new(std::env::var("PERISCOPE_OWNER_TOKEN").ok(), std::env::var("PERISCOPE_AGENT_TOKEN").ok())
+            .with_me_token(std::env::var("PERISCOPE_ME_TOKEN").ok())
             .with_proxy(ProxyConfig::from_env())
             .with_login_life(Duration::from_secs(secs))
             .with_public_url(std::env::var("PERISCOPE_PUBLIC_URL").ok().as_deref())
+    }
+
+    /// The profile-reading agent token: the built-in person at Agent tier, who may start a `look` session from a saved profile.
+    /// Empty counts as unset. It never opens `act` sessions and never saves a profile.
+    pub fn with_me_token(mut self, t: Option<String>) -> Self {
+        self.me = t.filter(|s| !s.is_empty());
+        self
     }
 
     pub fn with_proxy(mut self, p: Option<ProxyConfig>) -> Self {
@@ -220,7 +233,7 @@ impl Auth {
                 return Err(AuthError::Unauthorized);
             }
             let role = if user.1 { Role::Admin } else { Role::Member };
-            return Ok(Principal { person: user.0.to_string(), role, tier: Tier::Owner, via: Via::Ambient });
+            return Ok(Principal { person: user.0.to_string(), role, tier: Tier::Owner, via: Via::Ambient, read_profiles: false });
         }
         if self.session_valid(headers) {
             return Ok(Principal::built_in(Tier::Owner, Via::Ambient));
@@ -338,13 +351,16 @@ impl Auth {
         // Both comparisons always run so timing does not reveal which tier exists.
         let owner = self.owner.as_ref().is_some_and(|t| ct_eq(t.as_bytes(), token.as_bytes()));
         let agent = self.agent.as_ref().is_some_and(|t| ct_eq(t.as_bytes(), token.as_bytes()));
+        let me = self.me.as_ref().is_some_and(|t| ct_eq(t.as_bytes(), token.as_bytes()));
         let person = self.tokens.find(token);
         if owner {
             Ok(Principal::built_in(Tier::Owner, Via::Bearer))
         } else if agent {
             Ok(Principal::built_in(Tier::Agent, Via::Bearer))
+        } else if me {
+            Ok(Principal { person: people::BUILT_IN.into(), role: Role::Member, tier: Tier::Agent, via: Via::Bearer, read_profiles: true })
         } else if let Some(person) = person {
-            Ok(Principal { person, role: Role::Member, tier: Tier::Agent, via: Via::Bearer })
+            Ok(Principal { person, role: Role::Member, tier: Tier::Agent, via: Via::Bearer, read_profiles: false })
         } else {
             Err(AuthError::Unauthorized)
         }
@@ -393,6 +409,17 @@ mod tests {
         assert_eq!(a.authenticate(Some("Bearer anything")), Err(AuthError::Unauthorized));
         let only_agent = Auth::new(None, Some("rdr".into()));
         assert_eq!(only_agent.authenticate(Some("Bearer rdr")), Ok(Tier::Agent));
+    }
+
+    #[test]
+    fn me_token_is_the_built_in_person_at_agent_tier_with_profile_reads() {
+        let a = auth().with_me_token(Some("me".into()));
+        let p = a.authenticate_bearer(Some("Bearer me")).unwrap();
+        assert_eq!((p.person.as_str(), p.tier, p.read_profiles), ("owner", Tier::Agent, true));
+        assert_eq!(a.authenticate_bearer(Some("Bearer own")).unwrap().read_profiles, false);
+        assert_eq!(a.authenticate_bearer(Some("Bearer rdr")).unwrap().read_profiles, false);
+        assert_eq!(auth().authenticate(Some("Bearer me")), Err(AuthError::Unauthorized));
+        assert_eq!(auth().with_me_token(Some(String::new())).authenticate(Some("Bearer ")), Err(AuthError::Unauthorized));
     }
 
     #[test]

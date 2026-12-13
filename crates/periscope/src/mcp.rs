@@ -37,6 +37,8 @@ pub struct Caller {
     pub person: String,
     pub role: Role,
     pub actor: String,
+    /// The caller may start a session from a saved profile, as a `look` session.
+    pub read_profiles: bool,
 }
 
 impl Caller {
@@ -325,7 +327,10 @@ impl Mcp {
             "act" => Policy::Act,
             other => return Err(format!("policy must be read or act, not {other}")),
         };
-        c.tier.may_open(policy, p.profile.is_some()).map_err(|e| e.to_string())?;
+        // The profile-reading token opens a saved profile only as a `look` session, whatever policy it asked for.
+        let looking = c.read_profiles && p.profile.is_some();
+        c.tier.may_open(policy, p.profile.is_some() && !looking).map_err(|e| e.to_string())?;
+        let policy = if looking { Policy::Look } else { policy };
         let net = NetPolicy::new(p.allow.as_deref().unwrap_or(&[]), p.deny.as_deref().unwrap_or(&[]))?;
         let v = self
             .m
@@ -635,7 +640,7 @@ async fn require_bearer(State(auth): State<Arc<Auth>>, mut req: Request, next: N
     let name = req.headers().get("x-periscope-agent").and_then(|v| v.to_str().ok()).map(String::from);
     match auth.authenticate_bearer(authz.as_deref()) {
         Ok(p) => {
-            req.extensions_mut().insert(Caller { tier: p.tier, person: p.person, role: p.role, actor: agent_name(name.as_deref()) });
+            req.extensions_mut().insert(Caller { tier: p.tier, person: p.person, role: p.role, actor: agent_name(name.as_deref()), read_profiles: p.read_profiles });
             next.run(req).await
         }
         Err(e) => (StatusCode::UNAUTHORIZED, e.to_string()).into_response(),
@@ -762,7 +767,7 @@ mod tests {
     }
 
     fn owner() -> Caller {
-        Caller { tier: Tier::Owner, person: "owner".into(), role: Role::Admin, actor: "t".into() }
+        Caller { tier: Tier::Owner, person: "owner".into(), role: Role::Admin, actor: "t".into(), read_profiles: false }
     }
 
     fn open(policy: &str) -> OpenP {
@@ -1123,7 +1128,7 @@ mod tests {
     #[tokio::test]
     async fn tiers_limit_what_can_be_opened() {
         let (_m, mcp, _d) = setup();
-        let agent = Caller { tier: Tier::Agent, person: "owner".into(), role: Role::Admin, actor: "a".into() };
+        let agent = Caller { tier: Tier::Agent, person: "owner".into(), role: Role::Admin, actor: "a".into(), read_profiles: false };
         assert!(mcp.session_open(&agent, open("act")).await.is_err());
         let mut with_profile = open("read");
         with_profile.profile = Some("bank".into());
@@ -1133,8 +1138,33 @@ mod tests {
         assert!(err.contains("profiles"));
     }
 
+    #[tokio::test]
+    async fn profile_reading_token_opens_a_profile_only_and_never_acts_or_saves() {
+        let (_m, mcp, _d) = setup();
+        let me = Caller { read_profiles: true, ..agent() };
+        // act is still refused, with or without a profile
+        assert!(mcp.session_open(&me, open("act")).await.is_err());
+        let mut act_profile = open("act");
+        act_profile.profile = Some("bank".into());
+        assert!(mcp.session_open(&me, act_profile).await.unwrap_err().contains("read sessions"));
+        // a profile is reached (the store has no such profile), where the plain agent is refused before it
+        let with_profile = || {
+            let mut o = open("read");
+            o.profile = Some("bank".into());
+            o
+        };
+        let plain = mcp.session_open(&agent(), with_profile()).await.unwrap_err();
+        assert!(plain.contains("may not use profiles"), "{plain}");
+        let reached = mcp.session_open(&me, with_profile()).await.unwrap_err();
+        assert!(!reached.contains("may not use profiles"), "{reached}");
+        // without a profile it is a plain agent session, and it cannot save one
+        let id = session_id(&mcp.session_open(&me, open("read")).await.unwrap());
+        let err = mcp.session_close(&me, CloseP { session: id, save_profile: Some("p".into()) }).await.unwrap_err();
+        assert!(err.contains("profiles"));
+    }
+
     fn agent() -> Caller {
-        Caller { tier: Tier::Agent, person: "owner".into(), role: Role::Admin, actor: "a".into() }
+        Caller { tier: Tier::Agent, person: "owner".into(), role: Role::Admin, actor: "a".into(), read_profiles: false }
     }
 
     fn sess(id: &str) -> SessionP {

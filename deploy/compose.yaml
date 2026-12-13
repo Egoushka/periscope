@@ -6,7 +6,7 @@
 #
 #   docker compose -f deploy/compose.yaml up -d
 #
-# Secrets (PERISCOPE_PROFILE_KEY, PERISCOPE_OWNER_TOKEN, PERISCOPE_AGENT_TOKEN) are passed through from the
+# Secrets (PERISCOPE_PROFILE_KEY, PERISCOPE_OWNER_TOKEN, PERISCOPE_AGENT_TOKEN, PERISCOPE_ME_TOKEN) are passed through from the
 # environment of `docker compose`; an unset token means that tier is refused.
 # PERISCOPE_ENGINE_TOKEN is the shared secret for every engine's debugging port: set it, or the engines refuse to start.
 #
@@ -75,6 +75,7 @@ services:
       PERISCOPE_PROFILE_KEY:
       PERISCOPE_OWNER_TOKEN:
       PERISCOPE_AGENT_TOKEN:
+      PERISCOPE_ME_TOKEN:
       PERISCOPE_PROXY_USER_HEADER:
       PERISCOPE_PROXY_USERS:
       PERISCOPE_PROXY_SECRET:

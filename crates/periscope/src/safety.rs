@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 pub enum Policy {
     Read,
     Act,
+    /// A session started from a saved profile by the profile-reading agent token: it can navigate, snapshot and wait, and
+    /// nothing else. No click, type, select or fill, because the page is signed in as the person.
+    Look,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,6 +284,9 @@ pub fn mask_sensitive(mut snap: periscope_driver::Snapshot) -> periscope_driver:
 }
 
 pub fn check_write(policy: Policy, kind: Write, node: &Node) -> Result<(), Refusal> {
+    if policy == Policy::Look {
+        return Err(Refusal("this session was opened from a saved profile and is signed in as the person: it can navigate, snapshot and wait, and cannot click, type, select or submit.".into()));
+    }
     if policy == Policy::Read {
         let submits = node.input_type.as_deref().is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "submit" | "image"));
         let refused = match kind {
@@ -305,6 +311,15 @@ mod tests {
 
     fn input(ty: &str) -> Node {
         Node { tag: "input".into(), input_type: Some(ty.into()), reference: Some("e1".into()), ..Default::default() }
+    }
+
+    #[test]
+    fn look_policy_refuses_every_write_even_a_plain_click() {
+        let link = Node { tag: "a".into(), reference: Some("e1".into()), ..Default::default() };
+        for kind in [Write::Click, Write::Type, Write::FillForm, Write::Select] {
+            assert!(check_write(Policy::Look, kind, &link).is_err());
+        }
+        assert!(check_write(Policy::Read, Write::Click, &link).is_ok());
     }
 
     #[test]

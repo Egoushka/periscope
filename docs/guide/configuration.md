@@ -37,6 +37,7 @@ periscope is configured only through environment variables. The control plane re
 |---|---|---|
 | `PERISCOPE_OWNER_TOKEN` | unset | Bearer token for the owner tier: `act` sessions, profiles, the UI. Secret. Unset: the tier is refused. |
 | `PERISCOPE_AGENT_TOKEN` | unset | Bearer token for the agent tier: `read` sessions, no profiles. Secret. Unset: the tier is refused. |
+| `PERISCOPE_ME_TOKEN` | unset | Bearer token for an agent that browses signed in as the owner: the agent tier, and on `session_open` it may name a saved `profile`. That session is a `look` session: it can navigate, snapshot, screenshot and wait, and cannot click, type, select or submit. It never opens `act` sessions and never saves a profile. Secret. Unset: the token is refused. |
 | `PERISCOPE_LOGIN_SECS` | `28800` | Lifetime of a cookie sign-in, in seconds. A value that is not a positive integer falls back to the default. |
 | `PERISCOPE_PROXY_USER_HEADER` | unset | Name of the header a trusted proxy puts the signed-in user in. |
 | `PERISCOPE_PROXY_USERS` | unset | Comma list of the user names allowed to sign in through the proxy. |

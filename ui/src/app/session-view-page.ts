@@ -103,7 +103,7 @@ import { Screencast } from './screencast';
           <section class="part" aria-labelledby="facts-h">
             <h2 id="facts-h">This session</h2>
             <dl class="facts">
-              <dt>Agent may</dt><dd>{{ s.policy === 'act' ? 'Read, click and type' : 'Read only' }}</dd>
+              <dt>Agent may</dt><dd>{{ s.policy === 'act' ? 'Read, click and type' : s.policy === 'look' ? 'Look only (signed in as you)' : 'Read only' }}</dd>
               <dt>Profile</dt><dd>{{ s.profile || 'None: nothing is kept after closing' }}</dd>
               <dt>Started</dt><dd>{{ s.createdAt | date: 'd MMM, HH:mm' }}</dd>
             </dl>
