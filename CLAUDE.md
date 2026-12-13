@@ -30,3 +30,11 @@ A browser that an AI agent drives over MCP while a person watches live and can t
 ## UI design check
 
 `ui-gate check` reads a screenshot and a source directory (pass `--src ui/src`, a single `.ts` file is not read). Rules that have failed before: clipped text counts as truncation (`.sr-only` uses clip-path, no `overflow: hidden`); no `margin: auto` on flex children; at most two small monospace labels per screen; spacing on a 4 px grid (a checkbox needs `margin: 0`). Teal means only "the person is in control".
+
+## Landing
+
+This repo lands directly through the landing service (`land = true` in the workspace `repos.toml`, chargehand `land serve`, D-274): `ws ship` hands the commit to the service, which merges it onto its own main, runs the check once on the merged tree, pushes GitHub (the saved copy) and answers with one verdict; no PR, no rebase turn. A change to a workflow, CODEOWNERS or a guard or secrets-policy path stays a PR (a second reader).
+- Check: `cargo test -p periscope -p periscope-driver` and the UI's `npm test` (`npm ci` in `ui/` only when `ui/package-lock.json` changed). The end-to-end crate needs the engines and stays in CI. Cold about 5 min on a loaded box, warm well under a minute.
+- A merge never deployed anything here: images are built on a `v*` tag and pinned by hand in homelab, so `merge_policy` is `green` like every active personal repo. After a landing only `readme` runs on `main`.
+- Gotcha: `ci` runs on pull requests and tags only, so `land_gate = "ci"` never trips until `ci` gets a push-to-main trigger (a workflow change, so a PR). `/target` is in `.gitignore` for the service's checkout.
+- Measured in the service checkout (`.devbox/land/work/egoushka_periscope/merged`): the tier passes in 2 min 45 s warm on a loaded box (137 + 33 + 62 + 3 Rust tests, 10 UI tests).
