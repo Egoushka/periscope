@@ -103,7 +103,13 @@ pub struct EngineInfo {
     pub name: &'static str,
     pub tier: Tier,
     pub protocol: &'static str,
+    /// An address is set for it. Says nothing about whether it answers.
+    pub configured: bool,
+    /// A session can be opened on it now: configured, and the last probe reached it.
     pub available: bool,
+    /// Why a configured engine is not available, in the words `session_open` would use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub footprint_mb: Option<u64>,
 }
 
@@ -155,14 +161,19 @@ impl Registry {
         self.engines.iter().find(|c| c.engine == e)
     }
 
-    /// Fetch is always there; the rest need a configured URL.
-    pub fn available(&self, e: Engine) -> bool {
+    /// Fetch is always there; the rest need a configured URL. Configured is not reachable: `Manager::engines` probes.
+    pub fn configured(&self, e: Engine) -> bool {
         e == Engine::Fetch || self.config(e).is_some_and(|c| c.base_url.is_some())
     }
 
-    pub fn infos(&self, costs: &CostBook) -> Vec<EngineInfo> {
+    /// `unreachable` holds, per configured engine that a probe could not reach, the reason.
+    pub fn infos(&self, costs: &CostBook, unreachable: &HashMap<Engine, String>) -> Vec<EngineInfo> {
         ALL.into_iter()
-            .map(|e| EngineInfo { name: e.name(), tier: e.tier(), protocol: e.protocol(), available: self.available(e), footprint_mb: costs.get(e).map(|b| b / (1024 * 1024)) })
+            .map(|e| {
+                let configured = self.configured(e);
+                let reason = if configured { unreachable.get(&e).cloned() } else { None };
+                EngineInfo { name: e.name(), tier: e.tier(), protocol: e.protocol(), configured, available: configured && reason.is_none(), reason, footprint_mb: costs.get(e).map(|b| b / (1024 * 1024)) }
+            })
             .collect()
     }
 
@@ -172,12 +183,12 @@ impl Registry {
             Driver::Agent => &[Engine::Moli, Engine::Lightpanda, Engine::Chromium, Engine::Firefox, Engine::Fetch],
             Driver::Human => &[Engine::Chromium, Engine::Moli, Engine::Firefox],
         };
-        order.iter().copied().filter(|e| self.available(*e)).collect()
+        order.iter().copied().filter(|e| self.configured(*e)).collect()
     }
 
     /// Available full-tier engines in escalation preference.
     pub fn full_engines(&self) -> Vec<Engine> {
-        [Engine::Chromium, Engine::Firefox].into_iter().filter(|e| self.available(*e)).collect()
+        [Engine::Chromium, Engine::Firefox].into_iter().filter(|e| self.configured(*e)).collect()
     }
 }
 
@@ -246,10 +257,10 @@ mod tests {
     #[test]
     fn availability_from_env() {
         let r = Registry::from_vars(&vars(&[("PERISCOPE_ENGINE_CHROMIUM", "http://chromium:9222"), ("PERISCOPE_ENGINE_MOLI", "")]));
-        assert!(r.available(Engine::Fetch));
-        assert!(r.available(Engine::Chromium));
-        assert!(!r.available(Engine::Moli));
-        assert!(!r.available(Engine::Firefox));
+        assert!(r.configured(Engine::Fetch));
+        assert!(r.configured(Engine::Chromium));
+        assert!(!r.configured(Engine::Moli));
+        assert!(!r.configured(Engine::Firefox));
         assert_eq!(r.config(Engine::Chromium).unwrap().stats_url.as_deref(), Some("http://chromium:9223"));
     }
 
@@ -289,11 +300,21 @@ mod tests {
         let r = Registry::from_vars(&vars(&[("PERISCOPE_ENGINE_LIGHTPANDA", "http://l:9222")]));
         let mut costs = CostBook::in_memory();
         costs.record(Engine::Lightpanda, 50 * 1024 * 1024);
-        let v = serde_json::to_value(r.infos(&costs)).unwrap();
+        let v = serde_json::to_value(r.infos(&costs, &HashMap::new())).unwrap();
         let lp = v.as_array().unwrap().iter().find(|e| e["name"] == "lightpanda").unwrap();
         assert_eq!(lp["tier"], "light");
         assert_eq!(lp["footprintMb"], 50);
         assert_eq!(lp["available"], true);
+        assert!(lp.get("reason").is_none());
+        // Configured but not answering (issue 24): never "available".
+        let down = HashMap::from([(Engine::Lightpanda, "lightpanda is unreachable: connect: /json/version answered 403".to_string()), (Engine::Moli, "x".to_string())]);
+        let v = serde_json::to_value(r.infos(&costs, &down)).unwrap();
+        let lp = v.as_array().unwrap().iter().find(|e| e["name"] == "lightpanda").unwrap();
+        assert_eq!((lp["configured"].clone(), lp["available"].clone()), (true.into(), false.into()));
+        assert_eq!(lp["reason"], "lightpanda is unreachable: connect: /json/version answered 403");
+        let moli = v.as_array().unwrap().iter().find(|e| e["name"] == "moli").unwrap();
+        assert_eq!((moli["configured"].clone(), moli["available"].clone()), (false.into(), false.into()));
+        assert!(moli.get("reason").is_none());
         let f = v.as_array().unwrap().iter().find(|e| e["name"] == "fetch").unwrap();
         assert_eq!(f["protocol"], "none");
         assert!(f["footprintMb"].is_null());

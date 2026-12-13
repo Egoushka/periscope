@@ -130,6 +130,9 @@ pub struct SessionView {
     pub viewer: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub escalated_from: Option<&'static str>,
+    /// Present when the session runs on a weaker engine than it should: say it to whoever reads the session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<String>,
     pub handoff_reason: Option<String>,
     pub created_at: String,
     pub last_activity_at: String,
@@ -168,6 +171,8 @@ struct Session {
     last_activity: u64,
     cost: Option<u64>,
     escalated_from: Option<Engine>,
+    /// Set when `auto` had to settle for the fetch tier: what the session lacks and which engines refused it.
+    degraded: Option<String>,
     url_at_handoff: String,
     /// Pages the person clicked or typed on since they got control; kept from the agent at hand-back
     /// when the hand-off was sensitive, the person asked for it, or the agent never asked for the take-over.
@@ -205,6 +210,8 @@ pub struct Manager {
     costs: Mutex<CostBook>,
     data_dir: std::path::PathBuf,
     guard: NetGuard,
+    /// The last answer of the engine probe and when it began, so callers that waited for one probe share it.
+    probed: Mutex<Option<(std::time::Instant, HashMap<Engine, String>)>>,
     notify_url: Option<String>,
     public_url: Option<String>,
     sessions: Mutex<HashMap<String, Session>>,
@@ -222,10 +229,27 @@ pub fn estimate_tokens(bytes: usize) -> u64 {
     bytes.div_ceil(4) as u64
 }
 
+/// The one sentence a caller gets when `auto` settled for fetch because the browser engines refused.
+/// The fixed words for a driver error. A `&'static str`, so nothing from the error itself (an address, a
+/// debugging path, a service name) can ride along to an agent.
+fn unreachable_why(err: &periscope_driver::Error) -> &'static str {
+    match err {
+        periscope_driver::Error::Timeout(_) => "it did not answer in time",
+        periscope_driver::Error::Closed => "it closed the connection",
+        periscope_driver::Error::Connect(m) if m.contains("403") || m.contains("401") => "it refused the control plane",
+        periscope_driver::Error::Connect(m) if m.contains("not configured") => "it is not configured",
+        _ => "it could not be connected to",
+    }
+}
+
+fn degraded_note(passed: &[String]) -> String {
+    format!("opened on the fetch tier (plain HTTP: no JavaScript, no click or type, no screenshot) because no browser engine took the session: {}", passed.join("; "))
+}
+
 impl Manager {
     pub fn new(registry: Arc<Registry>, connector: Arc<dyn Connector>, profiles: ProfileStore, costs: CostBook, data_dir: std::path::PathBuf) -> Self {
         let guard = NetGuard::from_env().with_services(registry.service_hosts());
-        Self { registry, connector, profiles, costs: Mutex::new(costs), data_dir, guard, notify_url: None, public_url: None, sessions: Mutex::new(HashMap::new()), tokens: Default::default(), snapshots: Default::default(), limits: Limits::default(), barred: Default::default() }
+        Self { registry, connector, profiles, costs: Mutex::new(costs), data_dir, guard, probed: Default::default(), notify_url: None, public_url: None, sessions: Mutex::new(HashMap::new()), tokens: Default::default(), snapshots: Default::default(), limits: Limits::default(), barred: Default::default() }
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -271,8 +295,38 @@ impl Manager {
         &self.registry
     }
 
+    /// What can take a session now. Each configured engine is dialled (a live connection is reused), so the
+    /// answer and `open` cannot disagree: an engine that would refuse a session is not listed as available.
     pub async fn engines(&self) -> Vec<EngineInfo> {
-        self.registry.infos(&*self.costs.lock().await)
+        // One probe at a time. A caller that waited for a probe which began after it asked takes that answer, so
+        // a client asking in a loop cannot make the control plane dial faster than one round at a time.
+        let asked = std::time::Instant::now();
+        let mut probed = self.probed.lock().await;
+        if let Some((began, unreachable)) = probed.as_ref().filter(|(began, _)| *began >= asked) {
+            let _ = began;
+            return self.registry.infos(&*self.costs.lock().await, unreachable);
+        }
+        let began = std::time::Instant::now();
+        let mut unreachable = HashMap::new();
+        for e in crate::registry::ALL {
+            if e == Engine::Fetch || !self.registry.configured(e) {
+                continue;
+            }
+            if let Err(err) = self.connector.host(e).await {
+                unreachable.insert(e, self.unreachable(e, &err));
+            }
+        }
+        let infos = self.registry.infos(&*self.costs.lock().await, &unreachable);
+        *probed = Some((began, unreachable));
+        infos
+    }
+
+    /// Why an engine cannot be reached, in fixed words. The driver's own error names the engine's address and
+    /// its debugging path, which no agent or signed-in reader should see: that text goes to the log only.
+    fn unreachable(&self, engine: Engine, err: &periscope_driver::Error) -> String {
+        eprintln!("engine {} is unreachable: {err}", engine.name());
+        let why = unreachable_why(err);
+        format!("{} is unreachable: {why}", engine.name())
     }
 
     // ---- capacity ----
@@ -283,7 +337,7 @@ impl Manager {
         }
         let host = match self.connector.host(engine).await {
             Ok(h) => h,
-            Err(e) => return Decision::Refuse(format!("{} is unreachable: {e}", engine.name())),
+            Err(e) => return Decision::Refuse(self.unreachable(engine, &e)),
         };
         let (rss, limit) = host.stats().await.unwrap_or((None, None));
         let same: Vec<&Session> = sessions.values().filter(|s| s.engine == engine && Some(s.id.as_str()) != exclude).collect();
@@ -417,7 +471,7 @@ impl Manager {
         }
         let order = match pinned_engine {
             Some(e) => {
-                if !self.registry.available(e) {
+                if !self.registry.configured(e) {
                     return Err(ManagerError::Invalid(format!("engine {} is not available", e.name())));
                 }
                 vec![e]
@@ -427,19 +481,21 @@ impl Manager {
         if order.is_empty() {
             return Err(ManagerError::Invalid("no engine is available".into()));
         }
-        let mut refusal = None;
+        // Every engine passed over on the way to the one chosen, with why: `auto` never lands on a weaker
+        // engine without saying so (issue 24: all four engines were down and sessions quietly opened on fetch).
+        let mut passed: Vec<String> = Vec::new();
         let mut chosen = None;
         for e in order {
             if e.tier() == Tier::Fetch && (req.profile.is_some() || req.driver == Driver::Human) {
-                refusal.get_or_insert_with(|| "the fetch tier cannot hold a profile or be driven by a person".to_string());
+                passed.push("the fetch tier cannot hold a profile or be driven by a person".to_string());
                 continue;
             }
             if e.tier() == Tier::Fetch && !req.net.is_empty() {
-                refusal.get_or_insert_with(|| "the fetch tier cannot enforce a domain policy at the network level".to_string());
+                passed.push("the fetch tier cannot enforce a domain policy at the network level".to_string());
                 continue;
             }
             if req.driver == Driver::Human && !e.can_host_input() {
-                refusal.get_or_insert_with(|| format!("{} cannot show a page to a person", e.name()));
+                passed.push(format!("{} cannot show a page to a person", e.name()));
                 continue;
             }
             match self.decision_for(&sessions, e, None, &Who::new(req.person.clone(), req.owner_tier)).await {
@@ -451,15 +507,14 @@ impl Manager {
                     chosen = Some((e, ids));
                     break;
                 }
-                Decision::Refuse(r) => {
-                    refusal.get_or_insert(r);
-                }
+                Decision::Refuse(r) => passed.push(r),
             }
         }
         let Some((engine, close)) = chosen else {
-            let msg = refusal.unwrap_or_else(|| "no engine could take the session".into());
-            return Err(if pinned_engine.is_some() && msg.contains("memory") { ManagerError::Capacity(msg) } else if msg.contains("memory") { ManagerError::Capacity(msg) } else { ManagerError::Invalid(msg) });
+            let msg = if passed.is_empty() { "no engine could take the session".to_string() } else { passed.join("; ") };
+            return Err(if msg.contains("memory") { ManagerError::Capacity(msg) } else { ManagerError::Invalid(msg) });
         };
+        let degraded = (engine == Engine::Fetch && !passed.is_empty()).then(|| degraded_note(&passed));
         for id in close {
             self.close_inner(&mut sessions, &id, "closed to make room for a new session").await;
         }
@@ -491,6 +546,10 @@ impl Manager {
         }
         let mut audit = AuditLog::persisted(&people::data_root(&self.data_dir, &req.person), &id);
         audit.record(&req.actor, "session_open", format!("engine={} policy={:?} purpose={}", engine.name(), req.policy, req.purpose), "ok");
+        if let Some(d) = &degraded {
+            audit.record(&req.actor, "engine_fallback", d.clone(), "degraded");
+            eprintln!("session {id}: {d}");
+        }
         if !net.is_empty() {
             audit.record(&req.actor, "net_policy", format!("{net:?}"), "enforced");
         }
@@ -517,6 +576,7 @@ impl Manager {
                 last_activity: now,
                 cost,
                 escalated_from: None,
+                degraded,
                 url_at_handoff: String::new(),
                 acted_on: Vec::new(),
                 unasked: req.driver == Driver::Human,
@@ -582,6 +642,7 @@ impl Manager {
             url,
             viewer: if s.engine.tier() == Tier::Fetch { "none" } else { "screencast" },
             escalated_from: s.escalated_from.map(|e| e.name()),
+            degraded: s.degraded.clone(),
             handoff_reason: s.handoff.reason().map(String::from),
             created_at: util::iso_from_unix(s.created),
             last_activity_at: util::iso_from_unix(s.last_activity),
@@ -928,6 +989,7 @@ impl Manager {
                 let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
                 s.page = page;
                 s.escalated_from = Some(engine);
+                s.degraded = None;
                 s.engine = target;
                 s.cost = cost;
                 s.last_activity = util::unix_now();
@@ -937,5 +999,23 @@ impl Manager {
                 Ok(Some(self.view(s, Caller::Agent).await))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use periscope_driver::Error;
+
+    /// The driver's error carries the engine's pinned address and debugging path. What an agent is told does not.
+    #[test]
+    fn the_reason_an_engine_is_unreachable_never_carries_the_drivers_own_text() {
+        let raw = "ws://10.89.0.7:9222/devtools/browser/3f1c: HTTP error: 403 Forbidden";
+        assert_eq!(unreachable_why(&Error::Connect(raw.into())), "it refused the control plane");
+        assert_eq!(unreachable_why(&Error::Connect("tcp connect error: periscope-chromium:9222".into())), "it could not be connected to");
+        assert_eq!(unreachable_why(&Error::Timeout(raw.into())), "it did not answer in time");
+        assert_eq!(unreachable_why(&Error::Closed), "it closed the connection");
+        let note = degraded_note(&[format!("chromium is unreachable: {}", unreachable_why(&Error::Connect(raw.into())))]);
+        assert!(!note.contains("10.89") && !note.contains("devtools") && !note.contains("://"), "{note}");
     }
 }

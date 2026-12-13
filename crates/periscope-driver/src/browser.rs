@@ -65,6 +65,11 @@ pub struct Context {
 }
 
 impl Browser {
+    /// True once the connection to the engine is gone (the engine restarted or closed it); such a handle never works again.
+    pub fn is_closed(&self) -> bool {
+        self.inner.conn.is_closed()
+    }
+
     pub fn engine(&self) -> Engine {
         self.inner.engine
     }

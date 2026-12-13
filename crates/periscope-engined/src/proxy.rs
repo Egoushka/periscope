@@ -47,8 +47,11 @@ pub fn allowed_hosts() -> Vec<String> {
 
 /// Why a request must not reach the debugging port, if it must not.
 /// A page inside the engine is the attacker here: a browser always sends `Origin` on a WebSocket, and a
-/// DNS-rebinding page arrives with its own host name in `Host`. The control plane sends neither.
-pub fn refusal(headers: &HeaderMap, allowed: &[String]) -> Option<&'static str> {
+/// DNS-rebinding page arrives with its own host name in `Host`. The control plane sends neither: it pins the
+/// engine's name to an address and sends that address as `Host` (Chromium's own port takes nothing else), so an
+/// IP literal is answered when it is the very address this connection was accepted on (`local`). A rebinding
+/// page cannot produce that: its `Host` is a name. Any other IP literal is as unknown as any other name.
+pub fn refusal(headers: &HeaderMap, allowed: &[String], local: Option<std::net::IpAddr>) -> Option<&'static str> {
     if headers.contains_key(hyper::header::ORIGIN) {
         return Some("requests from a web page are refused");
     }
@@ -57,10 +60,15 @@ pub fn refusal(headers: &HeaderMap, allowed: &[String]) -> Option<&'static str> 
         Some(i) if !host.ends_with(']') => &host[..i],
         _ => host.as_str(),
     };
-    if !allowed.iter().any(|a| a == name) {
-        return Some("unknown host name");
+    if allowed.iter().any(|a| a == name) {
+        return None;
     }
-    None
+    let literal = name.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().ok().map(|ip| ip.to_canonical());
+    match (literal, local) {
+        (Some(ip), Some(l)) if ip == l.to_canonical() => None,
+        (Some(_), _) => Some("host address is not this engine's"),
+        _ => Some("unknown host name"),
+    }
 }
 
 /// Constant-time equality: the comparison time does not depend on where the inputs first differ.
@@ -135,12 +143,13 @@ impl Drop for OpenClient {
 
 pub async fn handle(
     mut req: Request<Incoming>,
+    local: Option<std::net::IpAddr>,
     upstream_port: u16,
     allowed: std::sync::Arc<Vec<String>>,
     token: std::sync::Arc<Option<String>>,
     clients: Option<std::sync::Arc<ClientWatch>>,
 ) -> Result<Response<Body>, hyper::Error> {
-    if let Some(why) = refusal(req.headers(), &allowed) {
+    if let Some(why) = refusal(req.headers(), &allowed, local) {
         return Ok(status(StatusCode::FORBIDDEN, why));
     }
     if !authorized(req.headers(), token.as_deref()) {
@@ -221,12 +230,31 @@ mod tests {
     #[test]
     fn pages_and_rebound_names_are_refused() {
         let allowed = vec!["chromium".to_string(), "127.0.0.1".to_string(), "[::1]".to_string()];
-        assert!(refusal(&h(&[("host", "chromium:9222")]), &allowed).is_none());
-        assert!(refusal(&h(&[("host", "127.0.0.1:9222")]), &allowed).is_none());
-        assert!(refusal(&h(&[("host", "[::1]:9222")]), &allowed).is_none());
-        assert!(refusal(&h(&[("host", "chromium:9222"), ("origin", "https://evil.test")]), &allowed).is_some());
-        assert!(refusal(&h(&[("host", "evil.test:9222")]), &allowed).is_some());
-        assert!(refusal(&h(&[]), &allowed).is_some());
+        assert!(refusal(&h(&[("host", "chromium:9222")]), &allowed, None).is_none());
+        assert!(refusal(&h(&[("host", "127.0.0.1:9222")]), &allowed, None).is_none());
+        assert!(refusal(&h(&[("host", "[::1]:9222")]), &allowed, None).is_none());
+        assert!(refusal(&h(&[("host", "chromium:9222"), ("origin", "https://evil.test")]), &allowed, None).is_some());
+        assert!(refusal(&h(&[("host", "evil.test:9222")]), &allowed, None).is_some());
+        assert!(refusal(&h(&[]), &allowed, None).is_some());
+    }
+
+    /// The control plane dials the engine by address and sends that address as Host (issue 24): it must pass, and
+    /// only for the address the connection came in on.
+    #[test]
+    fn answers_to_its_own_address_and_to_no_other() {
+        let allowed = vec!["chromium".to_string(), "127.0.0.1".to_string(), "[::1]".to_string()];
+        let me: std::net::IpAddr = "10.220.89.2".parse().unwrap();
+        assert!(refusal(&h(&[("host", "10.220.89.2:9222")]), &allowed, Some(me)).is_none());
+        assert!(refusal(&h(&[("host", "10.220.89.2")]), &allowed, Some(me)).is_none());
+        assert_eq!(refusal(&h(&[("host", "10.220.89.3:9222")]), &allowed, Some(me)), Some("host address is not this engine's"));
+        assert_eq!(refusal(&h(&[("host", "10.220.89.2:9222")]), &allowed, None), Some("host address is not this engine's"));
+        assert!(refusal(&h(&[("host", "10.220.89.2:9222"), ("origin", "http://10.220.89.2:9222")]), &allowed, Some(me)).is_some());
+        assert_eq!(refusal(&h(&[("host", "evil.test:9222")]), &allowed, Some(me)), Some("unknown host name"));
+        let v6: std::net::IpAddr = "fd00::2".parse().unwrap();
+        assert!(refusal(&h(&[("host", "[fd00::2]:9222")]), &allowed, Some(v6)).is_none());
+        assert!(refusal(&h(&[("host", "[fd00::3]:9222")]), &allowed, Some(v6)).is_some());
+        let mapped: std::net::IpAddr = "::ffff:10.220.89.2".parse().unwrap();
+        assert!(refusal(&h(&[("host", "10.220.89.2:9222")]), &allowed, Some(mapped)).is_none());
     }
 
     #[test]

@@ -7,8 +7,8 @@ use periscope_driver::{Browser, Context, Error, MouseButton, Page, Screencast, S
 use tokio::sync::Mutex;
 
 use crate::driver_seam::{ContextHost, DriverResult, InputEvent, PageDriver};
-use crate::fetch::FetchPage;
-use crate::netpolicy::NetPolicy;
+use crate::fetch::{FetchLimits, FetchPage};
+use crate::netpolicy::{NetGuard, NetPolicy};
 use crate::registry::{Engine, Registry};
 
 /// Hands out one connection per engine.
@@ -21,8 +21,12 @@ pub trait Connector: Send + Sync {
 
 pub struct DriverConnector {
     registry: Arc<Registry>,
-    hosts: Mutex<HashMap<Engine, Arc<dyn ContextHost>>>,
+    /// One slot per engine. Dialling holds only that engine's slot, so an engine that does not answer delays
+    /// nobody who wants another one.
+    hosts: Mutex<HashMap<Engine, Slot>>,
 }
+
+type Slot = Arc<Mutex<Option<Arc<dyn ContextHost>>>>;
 
 impl DriverConnector {
     pub fn new(registry: Arc<Registry>) -> Self {
@@ -33,27 +37,33 @@ impl DriverConnector {
 #[async_trait]
 impl Connector for DriverConnector {
     async fn shutdown(&self) {
-        let hosts: Vec<_> = self.hosts.lock().await.drain().map(|(_, h)| h).collect();
-        for h in hosts {
-            h.disconnect().await;
+        let slots: Vec<Slot> = self.hosts.lock().await.drain().map(|(_, s)| s).collect();
+        for s in slots {
+            if let Some(h) = s.lock().await.take() {
+                h.disconnect().await;
+            }
         }
     }
 
     async fn host(&self, engine: Engine) -> DriverResult<Arc<dyn ContextHost>> {
         if engine == Engine::Fetch {
-            return Ok(Arc::new(FetchHost));
+            return Ok(Arc::new(FetchHost(NetGuard::from_env().with_services(self.registry.service_hosts()))));
         }
-        let mut hosts = self.hosts.lock().await;
-        if let Some(h) = hosts.get(&engine) {
+        let slot = self.hosts.lock().await.entry(engine).or_default().clone();
+        let mut held = slot.lock().await;
+        // An engine that restarted leaves a dead connection behind: drop it and dial again, or the engine stays
+        // "unreachable" until the control plane itself restarts.
+        if let Some(h) = held.as_ref().filter(|h| !h.closed()) {
             return Ok(h.clone());
         }
+        *held = None;
         let cfg = self.registry.config(engine).ok_or_else(|| Error::Connect(format!("{} is not configured", engine.name())))?;
         let base = cfg.base_url.clone().ok_or_else(|| Error::Connect(format!("{} is not configured", engine.name())))?;
         let de: periscope_driver::Engine = engine.name().parse().map_err(|_| Error::Connect(format!("no driver for {}", engine.name())))?;
         let token = cfg.token.as_ref().map(|t| t.expose().to_string());
         let browser = periscope_driver::connect_with(&base, de, periscope_driver::ConnectOptions { token: token.clone(), ..Default::default() }).await?;
         let host: Arc<dyn ContextHost> = Arc::new(DriverHost { browser, stats_url: cfg.stats_url.clone(), token, http: reqwest::Client::new() });
-        hosts.insert(engine, host.clone());
+        *held = Some(host.clone());
         Ok(host)
     }
 }
@@ -76,6 +86,10 @@ async fn finally<T>(first: DriverResult<T>, cleanup: impl std::future::Future<Ou
 
 #[async_trait]
 impl ContextHost for DriverHost {
+    fn closed(&self) -> bool {
+        self.browser.is_closed()
+    }
+
     async fn new_page(&self, state: Option<&StorageState>) -> DriverResult<Box<dyn PageDriver>> {
         let ctx = self.browser.new_context().await?;
         // Defence in depth: a context shared with other sessions would leak one person's state to another.
@@ -195,12 +209,13 @@ impl PageDriver for DriverPage {
 }
 
 /// The no-JS fetch tier as a host: no browser, no screencast, no stats.
-pub struct FetchHost;
+/// Holds the same address guard `navigate` uses, engine service hosts included: a followed link is a navigation.
+pub struct FetchHost(pub NetGuard);
 
 #[async_trait]
 impl ContextHost for FetchHost {
     async fn new_page(&self, _state: Option<&StorageState>) -> DriverResult<Box<dyn PageDriver>> {
-        Ok(Box::new(FetchDriver(Mutex::new(FetchPage::new()))))
+        Ok(Box::new(FetchDriver(Mutex::new(FetchPage::with_config(self.0.clone(), FetchLimits::from_env())))))
     }
     async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)> {
         Ok((None, None))
@@ -208,6 +223,8 @@ impl ContextHost for FetchHost {
 }
 
 struct FetchDriver(Mutex<FetchPage>);
+
+const FETCH_READS_ONLY: &str = "this session is on the fetch tier (plain HTTP, no JavaScript): it reads pages and follows links but cannot type or select. Open a session on a browser engine (engine chromium) for that";
 
 fn fe(e: crate::fetch::FetchError) -> Error {
     Error::Unsupported(e.to_string())
@@ -224,10 +241,8 @@ impl PageDriver for FetchDriver {
     async fn url(&self) -> DriverResult<String> {
         Ok(self.0.lock().await.url().unwrap_or("").to_string())
     }
-    /// No node tree: callers use `snapshot_text`.
     async fn snapshot(&self) -> DriverResult<Snapshot> {
-        let url = self.0.lock().await.url().unwrap_or("").to_string();
-        Ok(Snapshot { url, ..Default::default() })
+        Ok(self.0.lock().await.snapshot())
     }
     async fn snapshot_text(&self) -> DriverResult<String> {
         self.0.lock().await.snapshot_text().map_err(fe)
@@ -236,10 +251,10 @@ impl PageDriver for FetchDriver {
         self.0.lock().await.click(r).await.map_err(fe)
     }
     async fn type_text(&self, _r: &str, _t: &str) -> DriverResult<()> {
-        Err(Error::Unsupported("the fetch tier reads only".into()))
+        Err(Error::Unsupported(FETCH_READS_ONLY.into()))
     }
     async fn select(&self, _r: &str, _v: &str) -> DriverResult<()> {
-        Err(Error::Unsupported("the fetch tier reads only".into()))
+        Err(Error::Unsupported(FETCH_READS_ONLY.into()))
     }
     async fn screenshot_png(&self) -> DriverResult<Vec<u8>> {
         Err(Error::Unsupported("the fetch tier has no screenshot".into()))
@@ -268,6 +283,29 @@ mod tests {
         .await;
         assert!(ran.load(Ordering::SeqCst));
         assert!(r.unwrap_err().to_string().contains("first"));
+    }
+
+    /// Issue 26, at the seam every agent action goes through: a ref the fetch tier listed is found, a link is
+    /// followed, and what the tier cannot do is refused in words that say which tier this is and what to open instead.
+    #[tokio::test]
+    async fn the_fetch_tier_follows_listed_links_and_says_what_it_cannot_do() {
+        use crate::driver_seam::{guarded_click, guarded_type, GuardError};
+        use crate::safety::Policy;
+        let base = crate::fetch::tests::serve(vec![("/", "<title>One</title><a href=\"/two\">go</a><input name=q>".into()), ("/two", "<title>Two</title><h2>Second</h2>".into())]).await;
+        let d = FetchDriver(Mutex::new(FetchPage::with_config(NetGuard::default().with_exempt("127.0.0.1"), FetchLimits::default())));
+        d.goto(&format!("{base}/")).await.unwrap();
+        assert!(d.snapshot().await.unwrap().text().contains("go"));
+
+        let typed = guarded_type(&d, Policy::Act, "e2", "x").await.unwrap_err();
+        assert!(!matches!(typed, GuardError::Driver(Error::ElementNotFound(_))), "a listed ref was not found");
+        assert!(typed.to_string().contains("fetch tier") && typed.to_string().contains("engine chromium"), "{typed}");
+        let pressed = guarded_click(&d, Policy::Act, "e2").await.unwrap_err();
+        assert!(pressed.to_string().contains("fetch tier") && pressed.to_string().contains("engine chromium"), "{pressed}");
+        assert!(matches!(guarded_click(&d, Policy::Act, "e9").await, Err(GuardError::Driver(Error::ElementNotFound(_)))));
+
+        guarded_click(&d, Policy::Read, "e1").await.unwrap();
+        assert!(d.snapshot().await.unwrap().text().contains("Second"));
+        assert_eq!(d.snapshot().await.unwrap().title, "Two");
     }
 
     #[tokio::test]

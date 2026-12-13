@@ -213,6 +213,7 @@ struct Builder<'a> {
     base: &'a Url,
     items: Vec<Item>,
     title: String,
+    titled: bool,
     buf: String,
     coll: Option<(Coll, String)>,
     counter: usize,
@@ -235,7 +236,13 @@ impl Builder<'_> {
         let Some((c, raw)) = self.coll.take() else { return };
         let text = squash(&raw);
         match c {
-            Coll::Title => self.title = text,
+            // The document title is the first one. A later `<title>` sits inside an inline SVG and labels a picture.
+            Coll::Title => {
+                if !self.titled {
+                    self.title = text;
+                    self.titled = true;
+                }
+            }
             Coll::Heading(level) => {
                 if !text.is_empty() {
                     self.items.push(Item::Heading { level, text });
@@ -264,7 +271,7 @@ impl Builder<'_> {
 const BLOCKS: &[&str] = &["p", "div", "li", "ul", "ol", "br", "tr", "table", "section", "article", "header", "footer", "nav", "main", "form", "hr", "aside", "pre", "blockquote", "dl", "dt", "dd"];
 
 pub fn parse_html(html: &str, base: &Url) -> (String, Vec<Item>) {
-    let mut b = Builder { base, items: vec![], title: String::new(), buf: String::new(), coll: None, counter: 0 };
+    let mut b = Builder { base, items: vec![], title: String::new(), titled: false, buf: String::new(), coll: None, counter: 0 };
     let mut skip_until: Option<String> = None;
     for tok in tokenize(html) {
         if let Some(s) = &skip_until {
@@ -346,7 +353,7 @@ pub fn parse_html(html: &str, base: &Url) -> (String, Vec<Item>) {
 
 /// Compact text in the same shape as the browser snapshot: `- link "x" [ref=e1]`.
 pub fn render(url: &str, title: &str, items: &[Item]) -> String {
-    let mut out = format!("page {url}\ntitle {title}\n");
+    let mut out = format!("page {}\ntitle {title}\n", crate::safety::redact_url(url));
     for it in items {
         match it {
             Item::Heading { level, text } => out.push_str(&format!("{} {text}\n", "#".repeat(*level as usize))),
@@ -380,7 +387,7 @@ pub enum FetchError {
     NoPage,
     #[error("no element {0} on this page")]
     NoRef(String),
-    #[error("the fetch tier reads only: {0} cannot be used here")]
+    #[error("this session is on the fetch tier (plain HTTP, no JavaScript): it follows links but cannot press or fill a {0}. Open a session on a browser engine (engine chromium) for that")]
     ReadOnly(String),
     #[error("nothing to go back to")]
     NoHistory,
@@ -563,10 +570,29 @@ impl FetchPage {
         let c = self.current.as_ref().ok_or(FetchError::NoPage)?;
         Ok(render(&c.url, &c.title, &c.items))
     }
+
+    /// The page as the node tree every engine gives, with the same refs `snapshot_text` shows. Ref lookups and
+    /// `wait_for` read this tree: without it a ref the agent was just shown is "not found" and text on the page
+    /// is never seen (issue 26).
+    pub fn snapshot(&self) -> periscope_driver::Snapshot {
+        use periscope_driver::Node;
+        let Some(c) = self.current.as_ref() else { return Default::default() };
+        let nodes = c
+            .items
+            .iter()
+            .map(|i| match i {
+                Item::Heading { level, text } => Node { role: "heading".into(), name: text.clone(), level: Some(u32::from(*level)), ..Default::default() },
+                Item::Text(t) => Node { role: "text".into(), name: t.clone(), ..Default::default() },
+                Item::Link { reference, text, href } => Node { reference: Some(reference.clone()), role: "link".into(), name: text.clone(), tag: "a".into(), href: Some(href.clone()), ..Default::default() },
+                Item::Control { reference, role, name, input_type } => Node { reference: Some(reference.clone()), role: role.clone(), name: name.clone(), input_type: input_type.clone(), ..Default::default() },
+            })
+            .collect();
+        periscope_driver::Snapshot { url: c.url.clone(), title: c.title.clone(), nodes }
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -626,7 +652,7 @@ mod tests {
         }
     }
 
-    async fn serve(routes: Vec<(&'static str, String)>) -> String {
+    pub(crate) async fn serve(routes: Vec<(&'static str, String)>) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
@@ -646,6 +672,34 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    /// Issue 26: an inline SVG's `<title>` (a picture label) replaced the document title.
+    #[test]
+    fn the_document_title_is_the_first_title_not_a_later_svg_label() {
+        let base = Url::parse("https://example.test/").unwrap();
+        let (title, items) = parse_html("<html><head><title>Search results</title></head><body><p>Hello</p><svg><title>frameless image layout</title></svg></body></html>", &base);
+        assert_eq!(title, "Search results");
+        assert!(items.iter().any(|i| matches!(i, Item::Text(t) if t == "Hello")));
+    }
+
+    /// Issue 26: the node tree carries the refs and the text the rendered snapshot shows.
+    #[tokio::test]
+    async fn the_node_tree_has_the_refs_and_text_the_rendered_snapshot_shows() {
+        let base = serve(vec![("/", "<title>One</title><h1>Top</h1><p>Wikipedia is here</p><a href=\"/two\">go</a><input name=q>".into())]).await;
+        let mut p = FetchPage::with_config(NetGuard::default().with_exempt("127.0.0.1"), FetchLimits::default());
+        assert!(p.snapshot().nodes.is_empty());
+        p.goto(&format!("{base}/")).await.unwrap();
+        let (shown, tree) = (p.snapshot_text().unwrap(), p.snapshot());
+        assert_eq!(tree.title, "One");
+        for n in tree.nodes.iter().filter_map(|n| n.reference.as_deref()) {
+            assert!(shown.contains(&format!("[ref={n}]")), "{n} is in the tree and not in {shown}");
+        }
+        let link = tree.find("e1").unwrap();
+        assert_eq!((link.role.as_str(), link.name.as_str(), link.href.as_deref().map(|h| h.ends_with("/two"))), ("link", "go", Some(true)));
+        assert!(tree.find("e2").is_some());
+        assert!(tree.text().contains("Wikipedia is here"));
+        assert!(tree.nodes.iter().any(|n| n.role == "heading" && n.level == Some(1) && n.name == "Top"));
     }
 
     #[tokio::test]

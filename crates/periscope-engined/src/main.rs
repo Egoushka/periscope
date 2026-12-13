@@ -54,16 +54,25 @@ async fn control(
 
 async fn serve<F, Fut>(addr: &str, handler: F) -> std::io::Result<()>
 where
-    F: Fn(Request<hyper::body::Incoming>) -> Fut + Clone + Send + 'static,
+    F: Fn(Request<hyper::body::Incoming>, Option<std::net::IpAddr>) -> Fut + Clone + Send + 'static,
     Fut: std::future::Future<Output = Result<Response<Full<Bytes>>, hyper::Error>> + Send + 'static,
 {
-    let listener = TcpListener::bind(addr).await?;
+    serve_on(TcpListener::bind(addr).await?, handler).await
+}
+
+async fn serve_on<F, Fut>(listener: TcpListener, handler: F) -> std::io::Result<()>
+where
+    F: Fn(Request<hyper::body::Incoming>, Option<std::net::IpAddr>) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = Result<Response<Full<Bytes>>, hyper::Error>> + Send + 'static,
+{
     loop {
         let (sock, _) = listener.accept().await?;
         let h = handler.clone();
+        // The address the client dialled: the one IP-literal `Host` the proxy may answer to on this connection.
+        let local = sock.local_addr().ok().map(|a| a.ip().to_canonical());
         tokio::spawn(async move {
             let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(TokioIo::new(sock), service_fn(h))
+                .serve_connection(TokioIo::new(sock), service_fn(move |req| h(req, local)))
                 .with_upgrades()
                 .await;
         });
@@ -138,13 +147,18 @@ async fn main() {
     let p = pid_rx;
     let ctl_token = token.clone();
     tokio::spawn(async move {
-        let r = serve("0.0.0.0:9223", move |req| control(req, p.clone(), ctl_token.clone(), egress.clone())).await;
+        let r = serve("0.0.0.0:9223", move |req, _| control(req, p.clone(), ctl_token.clone(), egress.clone())).await;
         eprintln!("control server stopped: {r:?}");
         std::process::exit(1);
     });
     tokio::spawn(async move {
         let allowed = std::sync::Arc::new(proxy::allowed_hosts());
-        let r = serve("0.0.0.0:9222", move |req| proxy::handle(req, engine::ENGINE_PORT, allowed.clone(), token.clone(), clients.clone())).await;
+        let r = serve("0.0.0.0:9222", move |req, local| {
+            // With no token the Host rule is the only gate, so it stays names-only: a page in another browser on
+            // the network can send a blind GET to this address, and its Host would be the address it dialled.
+            let local = local.filter(|_| token.is_some());
+            proxy::handle(req, local, engine::ENGINE_PORT, allowed.clone(), token.clone(), clients.clone())
+        }).await;
         eprintln!("proxy stopped: {r:?}");
         std::process::exit(1);
     });
@@ -172,5 +186,43 @@ async fn main() {
     if let Err(e) = supervisor::run(make, pid_tx, sd_rx, restart_rx, Duration::from_millis(500)).await {
         eprintln!("supervisor: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn get(addr: &str, host: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("GET /json/version HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer t\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        out
+    }
+
+    /// Issue 24, through real sockets: the control plane dials the engine container by address and sends that
+    /// address as Host. Every 127.x address is this machine, so 127.0.0.2 stands in for the container address
+    /// (it is not in the allowed names).
+    #[tokio::test]
+    async fn a_client_that_dials_the_address_is_served_and_a_foreign_address_is_not() {
+        let engine = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine_port = engine.local_addr().unwrap().port();
+        tokio::spawn(serve_on(engine, |_req, _| async { Ok(Response::new(Full::new(Bytes::from_static(b"{\"Browser\":\"fake\"}")))) }));
+        let front = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let port = front.local_addr().unwrap().port();
+        let allowed = std::sync::Arc::new(vec!["localhost".to_string(), "127.0.0.1".to_string()]);
+        let token = std::sync::Arc::new(Some("t".to_string()));
+        tokio::spawn(serve_on(front, move |req, local| proxy::handle(req, local, engine_port, allowed.clone(), token.clone(), None)));
+
+        let dialled = format!("127.0.0.2:{port}");
+        let ok = get(&dialled, &dialled).await;
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        assert!(ok.contains("fake"), "{ok}");
+        let foreign = get(&dialled, &format!("127.0.0.3:{port}")).await;
+        assert!(foreign.starts_with("HTTP/1.1 403"), "{foreign}");
+        let rebound = get(&dialled, &format!("evil.test:{port}")).await;
+        assert!(rebound.starts_with("HTTP/1.1 403"), "{rebound}");
     }
 }

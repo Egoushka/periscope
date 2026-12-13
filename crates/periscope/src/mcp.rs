@@ -332,7 +332,8 @@ impl Mcp {
             .open(OpenRequest { engine: p.engine.unwrap_or_else(|| "auto".into()), profile: p.profile, purpose: p.purpose, policy, driver: Driver::Agent, actor: c.actor.clone(), net, person: c.person.clone(), owner_tier: c.tier })
             .await
             .map_err(mgr)?;
-        let out = text(format!("session: {}\nengine: {}\npolicy: {:?}\nstate: {:?}", v.id, v.engine, v.policy, v.state));
+        let note = v.degraded.as_deref().map(|d| format!("\nwarning: {d}")).unwrap_or_default();
+        let out = text(format!("session: {}\nengine: {}\npolicy: {:?}\nstate: {:?}{note}", v.id, v.engine, v.policy, v.state));
         Ok(self.metered(&v.id, "", out))
     }
 

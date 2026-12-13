@@ -70,6 +70,10 @@ pub trait ContextHost: Send + Sync {
     async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)>;
     /// Says goodbye to the engine so it frees whatever this connection held (a BiDi session).
     async fn disconnect(&self) {}
+    /// True when the connection behind this host is gone and a new one must be made.
+    fn closed(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

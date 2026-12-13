@@ -1085,3 +1085,68 @@ async fn revoking_all_tokens_empties_one_persons_list_only() {
     assert_eq!(as_user(&st, "yehor", "DELETE", "/api/admin/people/yehor/tokens", None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(as_user(&st, "yehor", "GET", "/api/tokens", None).await.1, serde_json::json!([]));
 }
+
+/// Issue 24: engines that are configured but refuse the control plane. `down` engines get an address and no host.
+fn rig_down(up: &[Engine], down: &[Engine]) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vars = HashMap::new();
+    let mut hosts = HashMap::new();
+    let mut shared = HashMap::new();
+    for e in up.iter().chain(down) {
+        vars.insert(format!("PERISCOPE_ENGINE_{}", e.name().to_ascii_uppercase()), "http://127.0.0.1:1".to_string());
+    }
+    for e in up {
+        let sh = Arc::new(Shared::default());
+        shared.insert(*e, sh.clone());
+        hosts.insert(*e, Arc::new(FakeHost { shared: sh, stats: (Some(200 << 20), Some(4 * GIB)) }));
+    }
+    let manager = Manager::new(Arc::new(Registry::from_vars(&vars)), Arc::new(FakeConnector(hosts)), ProfileStore::new(dir.path(), Some(&generate_key())), CostBook::in_memory(), dir.path().to_path_buf());
+    let state = AppState { manager: Arc::new(manager), auth: Arc::new(Auth::new(Some(OWNER.into()), Some(AGENT.into()))), wwwroot: dir.path().join("www") };
+    Rig { state, shared, _dir: dir }
+}
+
+#[tokio::test]
+async fn an_engine_that_refuses_the_control_plane_is_not_listed_as_available() {
+    let r = rig_down(&[Engine::Chromium, Engine::Fetch], &[Engine::Moli, Engine::Firefox]);
+    let (s, v) = json(&r.state, "GET", "/api/engines", Some(OWNER), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let by = |n: &str| v.as_array().unwrap().iter().find(|e| e["name"] == n).unwrap().clone();
+    assert_eq!(by("chromium")["available"], true);
+    assert!(by("chromium").get("reason").is_none());
+    for n in ["moli", "firefox"] {
+        assert_eq!(by(n)["configured"], true, "{n}");
+        assert_eq!(by(n)["available"], false, "{n}");
+        assert!(by(n)["reason"].as_str().unwrap().starts_with(&format!("{n} is unreachable: ")), "{}", by(n));
+    }
+    assert_eq!((by("lightpanda")["configured"].clone(), by("lightpanda")["available"].clone()), (false.into(), false.into()));
+    assert_eq!(by("fetch")["available"], true);
+    // The list and `open` agree: the engine listed as unavailable refuses with the same words.
+    let (s, body) = json(&r.state, "POST", "/api/sessions", Some(OWNER), Some(serde_json::json!({"engine": "moli", "policy": "read", "purpose": "t"}))).await;
+    assert!(s.is_client_error() || s.is_server_error(), "{s}");
+    assert!(body.to_string().contains("moli is unreachable"), "{body}");
+}
+
+#[tokio::test]
+async fn auto_that_settles_for_fetch_says_so_and_names_every_engine_that_refused() {
+    let r = rig_down(&[Engine::Fetch], &[Engine::Moli, Engine::Lightpanda, Engine::Chromium, Engine::Firefox]);
+    let (s, v) = json(&r.state, "POST", "/api/sessions", Some(AGENT), Some(serde_json::json!({"engine": "auto", "policy": "read", "purpose": "t"}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["engine"], "fetch");
+    let d = v["degraded"].as_str().expect("a fetch fallback carries a degraded note");
+    assert!(d.contains("no JavaScript"), "{d}");
+    for n in ["moli", "lightpanda", "chromium", "firefox"] {
+        assert!(d.contains(&format!("{n} is unreachable")), "{d}");
+    }
+    // The note stays on the session, so a later reader of the session sees it too.
+    let (_, got) = json(&r.state, "GET", &format!("/api/sessions/{}", v["id"].as_str().unwrap()), Some(AGENT), None).await;
+    assert_eq!(got["degraded"], v["degraded"]);
+
+    // Healthy engines: no note. Asking for fetch by name: no note either, it is what was asked for.
+    let ok = rig_down(&[Engine::Chromium, Engine::Fetch], &[]);
+    let (_, v) = json(&ok.state, "POST", "/api/sessions", Some(AGENT), Some(serde_json::json!({"engine": "auto", "policy": "read", "purpose": "t"}))).await;
+    assert_eq!(v["engine"], "chromium");
+    assert!(v.get("degraded").is_none(), "{v}");
+    let (_, v) = json(&r.state, "POST", "/api/sessions", Some(AGENT), Some(serde_json::json!({"engine": "fetch", "policy": "read", "purpose": "t"}))).await;
+    assert_eq!(v["engine"], "fetch");
+    assert!(v.get("degraded").is_none(), "{v}");
+}
