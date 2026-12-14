@@ -8,6 +8,8 @@ node shoot.mjs [screen] # writes shots/<screen>-dark.png and -light.png (Playwri
 node /home/node/Projects/skills/ui-design/scripts/ui-gate.mjs check shots/X-dark.png --url "file://$PWD/X.html#dark" --src .
 ```
 
+If the gate stops with "not a PNG", one of the shared board images in the ui-gate home is another format; run it with `UI_GATE_HOME` pointing at a copy where that image is converted.
+
 A page follows the system theme; `#dark` or `#light` in the address forces one.
 
 ## Screens

@@ -332,12 +332,11 @@ out('first-run', page('First run: pair this Mac', win(sidebar({
   url: { host: '', path: 'Search or type an address', icon: 'search' }, ess: ['-', '-', '-', '-', '-', '-'],
   items: [newTab], footRight: '',
 }), `<main class="frame app"><div class="fr"><div>
-<h1 class="sr">Connect to your hub</h1>
-<div class="stack" style="max-width: none"><h1 aria-hidden="true">Connect this Mac to your hub</h1><p>Hub tabs run on your box, where agents can work while you watch and take over. Tabs on this Mac work with or without it.</p></div>
+<div class="stack" style="max-width: none"><h1>Connect this Mac to your hub</h1><p>Hub tabs run on your box, where agents can work while you watch and take over. Tabs on this Mac work with or without it.</p></div>
 <ol class="steps">
 <li class="done"><span class="num">${ic('check', 's')}</span><span><b>Hub address</b><p>The box that runs your hub tabs.</p><span class="field">${ic('server', 's')}<span>nickel.example.ts.net</span></span></span></li>
 <li class="done"><span class="num">${ic('check', 's')}</span><span><b>Sign in on the hub</b><p>Opens the hub's sign-in in a tab on this Mac. You type your password there; no agent sees or types it.</p></span></li>
-<li><span class="num">3</span><span><b>Check the code</b><p>Your hub shows a code too. Pair only if the two match.</p><span class="code">K7F 29Q</span></span></li>
+<li><span class="num">3</span><span><b>Check the code</b><p>Your hub shows a code too. Pair only if the two match.</p><span class="code">482 913</span></span></li>
 </ol>
 <div class="fr-acts"><span class="btn ink lg">${ic('link', 's')}<span>Pair this Mac</span></span><span class="btn ghost lg">Not now, use this Mac only</span></div>
 </div>

@@ -163,3 +163,6 @@ Not approved by the owner; each can be overturned.
 - Spaces tint only the chrome, with a small chroma, so the page frame stays the brightest or darkest thing.
 - The hub-offline screen has one action (Try again); local tabs are not touched.
 - SF Pro is not on the build machine; the shots use Inter in its place.
+- Prices in the mockups use "грн", not the hryvnia sign: the sign has no glyph in the fonts on the build machine, and the app uses the system's currency format anyway.
+- Key symbols (Command, Option, Shift, Return) are drawn as Lucide icons in the mockups, because the stand-in fonts lack those glyphs. The app uses the system's own glyphs.
+- The Look setting previews the option under the pointer, not only the one selected, so a person can see a size before picking it.
