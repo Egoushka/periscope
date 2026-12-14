@@ -1,0 +1,123 @@
+/* Periscope Browser for Mac: design tokens. Normative copy and roles: /DESIGN.md.
+   One name, two values: light-dark(LIGHT, DARK). The app follows the system theme;
+   a mockup opened as X.html#dark or X.html#light forces one (the empty #dark / #light markers in each page).
+   Contrast (WCAG 2) is written next to each text pair as light / dark, measured from these OKLCH values.
+   Every colour in the mockups comes from this file: no hex anywhere else. */
+
+@font-face { font-family: "Inter"; font-style: normal; font-weight: 100 900; font-display: block;
+  src: url("../../../ui/src/fonts/inter-latin.woff2") format("woff2"); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+2074, U+20AC, U+2122, U+2190-21FF, U+2212, U+2215, U+2318, U+232B, U+238B, U+2325, U+21E7; }
+@font-face { font-family: "Inter"; font-style: normal; font-weight: 100 900; font-display: block;
+  src: url("../../../ui/src/fonts/inter-cyrillic.woff2") format("woff2"); unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+
+:root {
+  color-scheme: light dark;
+
+  /* ---------- Neutral ramp (Radix roles: 1-2 bg, 3-5 component, 6-8 border, 9-10 solid, 11-12 text) ---------- */
+  --n-1:  light-dark(oklch(0.995 0.002 260), oklch(0.165 0.005 260));
+  --n-2:  light-dark(oklch(0.980 0.003 260), oklch(0.190 0.005 260));
+  --n-3:  light-dark(oklch(0.955 0.003 260), oklch(0.225 0.005 260));
+  --n-4:  light-dark(oklch(0.930 0.004 260), oklch(0.255 0.005 260));
+  --n-5:  light-dark(oklch(0.905 0.004 260), oklch(0.285 0.005 260));
+  --n-6:  light-dark(oklch(0.875 0.004 260), oklch(0.320 0.005 260));
+  --n-7:  light-dark(oklch(0.830 0.005 260), oklch(0.380 0.005 260));
+  --n-8:  light-dark(oklch(0.740 0.005 260), oklch(0.470 0.005 260));
+  --n-9:  light-dark(oklch(0.600 0.005 260), oklch(0.600 0.005 260));
+  --n-10: light-dark(oklch(0.550 0.005 260), oklch(0.660 0.005 260));
+  --n-11: light-dark(oklch(0.460 0.005 260), oklch(0.790 0.005 260)); /* muted text: 7.02 on n-1, 6.25 on n-3 / 9.97, 8.85 */
+  --n-12: light-dark(oklch(0.210 0.005 260), oklch(0.955 0.004 260)); /* text: 17.5 on n-1 / 16.9 */
+
+  /* ---------- Meaning hues: each owns one meaning and nothing else ---------- */
+  /* You: teal. Only "the person is in control" and the control that gives it to him. */
+  --you-3:  light-dark(oklch(0.950 0.030 190), oklch(0.250 0.040 190));
+  --you-6:  light-dark(oklch(0.820 0.070 190), oklch(0.420 0.070 190));
+  --you-8:  light-dark(oklch(0.640 0.110 188), oklch(0.640 0.110 188));
+  --you-9:  light-dark(oklch(0.720 0.120 185), oklch(0.780 0.120 185));
+  --you-on: oklch(0.200 0.010 190);                                                                                         /* on --you-9: 7.5 / 10.1 */
+  --you-11: light-dark(oklch(0.450 0.090 190), oklch(0.820 0.100 185));                                                    /* 6.09 on --you-3, 5.76 on --win / 9.4, 10.5 */
+  /* Agent: violet. An agent holds or acts in this tab. */
+  --agent-3:  light-dark(oklch(0.955 0.025 295), oklch(0.250 0.050 295));
+  --agent-6:  light-dark(oklch(0.820 0.070 295), oklch(0.450 0.100 295));
+  --agent-8:  light-dark(oklch(0.620 0.150 295), oklch(0.600 0.150 295));
+  --agent-9:  light-dark(oklch(0.550 0.180 295), oklch(0.700 0.150 295));
+  --agent-on: light-dark(oklch(0.990 0.005 295), oklch(0.180 0.020 295));                                                   /* on --agent-9: 5.1 / 6.7 */
+  --agent-11: light-dark(oklch(0.470 0.160 295), oklch(0.800 0.100 295));                                                  /* 6.40 on --agent-3, 6.07 on --win / 8.4, 9.1 */
+  /* Ask: amber. Something waits for the person. */
+  --ask-3:  light-dark(oklch(0.960 0.040 85), oklch(0.270 0.050 75));
+  --ask-6:  light-dark(oklch(0.850 0.090 80), oklch(0.480 0.090 75));
+  --ask-9:  light-dark(oklch(0.800 0.150 80), oklch(0.820 0.140 80));
+  --ask-on: oklch(0.200 0.010 80);                                                                                          /* on --ask-9: 9.3 / 10.9 */
+  --ask-11: light-dark(oklch(0.500 0.110 65), oklch(0.850 0.120 80));                                                      /* 5.50 on --ask-3, 5.11 on --win / 9.5, 11.0 */
+  /* Trouble: red. Crashed, unreachable, refused. */
+  --bad-3:  light-dark(oklch(0.955 0.025 25), oklch(0.260 0.050 25));
+  --bad-6:  light-dark(oklch(0.830 0.080 25), oklch(0.450 0.110 25));
+  --bad-9:  light-dark(oklch(0.570 0.200 25), oklch(0.580 0.190 25));
+  --bad-on: oklch(0.995 0 0);                                                                                               /* on --bad-9: 4.87 / 4.64 */
+  --bad-11: light-dark(oklch(0.500 0.170 25), oklch(0.800 0.100 25));                                                      /* 6.46 on --n-1 / 9.9 */
+
+  /* ---------- Window furniture drawn by macOS ---------- */
+  --tl-close: oklch(0.690 0.190 25); --tl-min: oklch(0.830 0.150 80); --tl-zoom: oklch(0.740 0.170 145);
+  --scrim: light-dark(oklch(0.300 0.010 260 / 0.18), oklch(0.050 0.010 260 / 0.45));
+  --shadow-c: light-dark(oklch(0.300 0.020 260 / 0.14), oklch(0.020 0.010 260 / 0.55));
+  --edge-lit: light-dark(oklch(1 0 0 / 0.9), oklch(1 0 0 / 0.10));                                                       /* key-cap top edge */
+
+  /* ---------- Type: one family. SF Pro on the Mac; Inter (self-hosted in ui/src/fonts) stands in on Linux;
+     Liberation Sans is the installed fallback (fc-list). ---------- */
+  --font: -apple-system, "SF Pro Text", "Inter", "Liberation Sans", sans-serif;
+  --font-mono: "SF Mono", ui-monospace, "JetBrains Mono", "Liberation Mono", monospace;
+  /* Role scale. The text-size control moves every role up one step: Default 15 body, Larger 17, Largest 20. */
+  --t-meta: 12px;  --lh-meta: 16px;   /* floor: nothing smaller, ever */
+  --t-small: 13px; --lh-small: 20px;  /* second lines, captions, kbd */
+  --t-body: 15px;  --lh-body: 24px;   /* tab titles, menus, body */
+  --t-head: 17px;  --lh-head: 28px;   /* panel headings, space name */
+  --t-title: 20px; --lh-title: 28px;  /* sheet and card titles */
+  --t-page: 28px;  --lh-page: 32px;   /* internal page titles */
+  --t-display: 40px; --lh-display: 44px;
+  --w-body: 400; --w-label: 500; --w-strong: 600; --w-figure: 700;
+
+  /* ---------- Space, size, shape ---------- */
+  --s-1: 4px; --s-2: 8px; --s-3: 12px; --s-4: 16px; --s-5: 20px; --s-6: 24px; --s-8: 32px; --s-10: 40px; --s-12: 48px; --s-16: 64px;
+  --row: 40px;          /* tab row, Roomy. Snug 36, Compact 32. */
+  --row-two: 56px;      /* tab row with a state line */
+  --sidebar: 280px;
+  --frame-gap: 8px;     /* the page frame's margin from the window edge */
+  --r-ctl: 8px; --r-tab: 10px; --r-frame: 10px; --r-panel: 14px; --r-pill: 999px;
+  --e-1: 0 1px 2px var(--shadow-c), 0 0 0 1px light-dark(oklch(0.300 0.020 260 / 0.06), oklch(1 0 0 / 0.04));
+  --e-2: 0 4px 16px var(--shadow-c), 0 0 0 1px light-dark(oklch(0.300 0.020 260 / 0.08), oklch(1 0 0 / 0.06));
+  --e-3: 0 16px 48px var(--shadow-c), 0 2px 8px var(--shadow-c), 0 0 0 1px light-dark(oklch(0.300 0.020 260 / 0.08), oklch(1 0 0 / 0.08));
+  --dur: 160ms; --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* ---------- Page content stand-ins (the sites, not the app) ---------- */
+  --page-bg:    light-dark(oklch(0.995 0 0), oklch(0.185 0.004 260));
+  --page-text:  light-dark(oklch(0.240 0.004 260), oklch(0.900 0.004 260)); /* 14.9 / 13.0 */
+  --page-muted: light-dark(oklch(0.480 0.006 260), oklch(0.720 0.006 260)); /* 6.6 / 7.4 */
+  --page-link:  light-dark(oklch(0.480 0.150 260), oklch(0.760 0.110 260)); /* 6.0 / 7.6 */
+  --page-line:  light-dark(oklch(0.900 0.003 260), oklch(0.300 0.004 260));
+  --page-well:  light-dark(oklch(0.970 0.003 260), oklch(0.225 0.004 260));
+  --page-field: light-dark(oklch(0.995 0 0), oklch(0.205 0.004 260));
+  --page-btn:   light-dark(oklch(0.420 0.080 55), oklch(0.720 0.090 60));
+  --page-btn-on: light-dark(oklch(0.990 0 0), oklch(0.180 0.010 60));
+  --site-wiki: oklch(0.520 0 0); --site-gh: oklch(0.250 0.010 260); --site-coffee: oklch(0.480 0.080 55);
+  --site-yt: oklch(0.600 0.230 28); --site-mail: oklch(0.600 0.180 255); --site-cal: oklch(0.620 0.150 160);
+  --site-music: oklch(0.680 0.170 145); --site-air: oklch(0.560 0.150 240); --site-docs: oklch(0.560 0.120 40);
+  --site-news: oklch(0.450 0.120 20); --site-mono: oklch(0.990 0 0);
+  --page-ok: light-dark(oklch(0.560 0.130 150), oklch(0.720 0.150 150)); --page-bad: light-dark(oklch(0.560 0.190 25), oklch(0.700 0.160 25)); --page-run: light-dark(oklch(0.700 0.150 75), oklch(0.800 0.140 80));
+}
+
+/* Space tint: re-derived wherever a space is set, so a [data-space] subtree gets its own window colours. */
+:root, [data-space] {
+  --win:       light-dark(oklch(0.935 var(--space-c) var(--space-h)), oklch(0.215 var(--space-c) var(--space-h)));
+  --win-hover: light-dark(oklch(0.905 var(--space-c) var(--space-h)), oklch(0.255 var(--space-c) var(--space-h)));
+  --win-well:  light-dark(oklch(0.965 calc(var(--space-c) * 0.6) var(--space-h)), oklch(0.255 var(--space-c) var(--space-h))); /* URL pill, essentials */
+  --win-sel:   light-dark(oklch(0.995 0.004 var(--space-h)), oklch(0.305 var(--space-c) var(--space-h)));                    /* selected tab */
+  --win-line:  light-dark(oklch(0.860 var(--space-c) var(--space-h)), oklch(0.315 var(--space-c) var(--space-h)));
+  --win-text:  var(--n-12);                                                                                                /* 14.7 on --win / 15.4 */
+  --win-muted: light-dark(oklch(0.450 0.030 var(--space-h)), oklch(0.760 0.020 var(--space-h)));                         /* 6.14 on --win, 7.31 on --win-sel / 8.17, 6.24 */
+  --win-ring:  light-dark(oklch(0.560 0.120 var(--space-h)), oklch(0.720 0.110 var(--space-h)));                         /* focus ring and the current space mark */
+}
+:root, [data-space="personal"] { --space-h: 250; --space-c: 0.018; } /* Personal: slate */
+[data-space="work"]    { --space-h: 150; --space-c: 0.030; }            /* Work: moss */
+[data-space="reading"] { --space-h: 45;  --space-c: 0.030; }            /* Reading: clay */
+[data-space="errands"] { --space-h: 330; --space-c: 0.022; }            /* Errands: rose */
+
+:root:has(#dark:target)  { color-scheme: dark; }
+:root:has(#light:target) { color-scheme: light; }
