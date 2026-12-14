@@ -111,6 +111,22 @@ macro_rules! locator_builders {
             self.chain(Step::Placeholder { text })
         }
 
+        pub fn get_by_title(&self, text: &str) -> Locator {
+            self.chain(Step::Title { text: TextMatch::contains(text).ignoring_case() })
+        }
+
+        pub fn get_by_title_matching(&self, text: TextMatch) -> Locator {
+            self.chain(Step::Title { text })
+        }
+
+        pub fn get_by_alt_text(&self, text: &str) -> Locator {
+            self.chain(Step::Alt { text: TextMatch::contains(text).ignoring_case() })
+        }
+
+        pub fn get_by_alt_text_matching(&self, text: TextMatch) -> Locator {
+            self.chain(Step::Alt { text })
+        }
+
         /// The element whose test-id attribute (`data-testid` unless configured) equals `id`.
         pub fn get_by_test_id(&self, id: &str) -> Locator {
             self.chain(Step::TestId { id: id.to_string() })

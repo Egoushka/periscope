@@ -286,6 +286,43 @@ impl Locator {
         Ok(self.page.inner.page.evaluate_trusted(&expr, self.limit()).await?)
     }
 
+    /// The element's box in viewport coordinates, or `None` when it is not shown. Waits for it to be attached.
+    pub async fn bounding_box(&self) -> Result<Option<Value>> {
+        let a = self.act("bounding_box", READ, json!({"name": "box"})).await?;
+        Ok(if a.value.is_null() { None } else { Some(a.value) })
+    }
+
+    pub async fn scroll_into_view_if_needed(&self) -> Result<()> {
+        self.act("scroll_into_view_if_needed", READ, json!({"name": "scrollIntoView"})).await.map(|_| ())
+    }
+
+    /// Gives the element keyboard focus.
+    pub async fn focus(&self) -> Result<()> {
+        self.act("focus", READ, json!({"name": "focus"})).await.map(|_| ())
+    }
+
+    /// Runs a function in the page with the array of every matching element (no strictness, no waiting), such as
+    /// `(els, n) => els.length + n`.
+    pub async fn evaluate_all(&self, function: &str, arg: Option<Value>) -> Result<Value> {
+        self.page.peek(&self.steps, json!({"name": "holdAll"}), &self.describe()).await.map_err(|e| self.prefixed("evaluate_all", e))?;
+        let expr = format!("({function})(globalThis.__periscopeTest.heldAll, {})", arg.map(|a| a.to_string()).unwrap_or_default());
+        Ok(self.page.inner.page.evaluate_trusted(&expr, self.limit()).await?)
+    }
+
+    /// Either this locator's matches or `other`'s, both read from the document.
+    pub fn or(&self, other: &Locator) -> Locator {
+        Locator::new(self.page.clone(), vec![Step::Or { left: self.steps.clone(), right: other.steps.clone() }])
+    }
+
+    /// Keeps the elements that contain a match of `inner`.
+    pub fn filter_has(&self, inner: &Locator) -> Locator {
+        self.chain(Step::Has { steps: inner.steps.clone(), negate: false })
+    }
+
+    pub fn filter_has_not(&self, inner: &Locator) -> Locator {
+        self.chain(Step::Has { steps: inner.steps.clone(), negate: true })
+    }
+
     /// A PNG of the element, once it is visible and stable.
     pub async fn screenshot(&self) -> Result<Vec<u8>> {
         let need = Need { visible: true, stable: true, ..READ };

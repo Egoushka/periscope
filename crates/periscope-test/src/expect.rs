@@ -36,7 +36,7 @@ fn received(kind: &str, last: &Value) -> String {
     let got = &last["received"];
     match (kind, got) {
         (_, Value::Null) => "<not set>".to_string(),
-        ("text" | "value" | "attribute" | "url" | "title", Value::String(s)) => format!("{s:?}"),
+        ("text" | "value" | "attribute" | "class" | "url" | "title", Value::String(s)) => format!("{s:?}"),
         (_, Value::String(s)) => s.clone(),
         (_, other) => other.to_string(),
     }
@@ -148,6 +148,23 @@ impl Expect {
     pub async fn to_have_value(&self, expected: impl Into<TextMatch>) -> Result<()> {
         let m: TextMatch = expected.into();
         self.check("to_have_value", "value", json!({"expected": m}), m.expected()).await
+    }
+
+    pub async fn to_have_class(&self, expected: impl Into<TextMatch>) -> Result<()> {
+        let m: TextMatch = expected.into();
+        self.check("to_have_class", "class", json!({"expected": m}), m.expected()).await
+    }
+
+    /// The element holds keyboard focus (also through open shadow roots).
+    pub async fn to_be_focused(&self) -> Result<()> {
+        self.check("to_be_focused", "focused", json!({}), "focused".into()).await
+    }
+
+    /// One text per matching element, in order; with `contain`, the texts need only appear in that order.
+    pub async fn to_have_texts(&self, expected: Vec<TextMatch>, contain: bool) -> Result<()> {
+        let shown = format!("[{}]", expected.iter().map(TextMatch::expected).collect::<Vec<_>>().join(", "));
+        let method = if contain { "to_contain_text" } else { "to_have_text" };
+        self.check(method, "texts", json!({"expected": expected, "contain": contain}), shown).await
     }
 
     pub async fn to_have_count(&self, expected: usize) -> Result<()> {
