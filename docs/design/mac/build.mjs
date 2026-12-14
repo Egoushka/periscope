@@ -3,7 +3,9 @@
 import { writeFileSync } from 'node:fs';
 import icons from './icons.mjs';
 
-const out = (name, html) => writeFileSync(new URL(`${name}.html`, import.meta.url), html);
+// Linux has no font with the Mac key symbols, so the mockups draw them as icons.
+const keyIcons = { '&#8984;': 'command', '&#8997;': 'option', '&#8679;': 'arrow-big-up', '&#8617;': 'corner-down-left' };
+const out = (name, html) => writeFileSync(new URL(`${name}.html`, import.meta.url), html.replace(/&#(8984|8997|8679|8617);/g, (e) => ic(keyIcons[e], 'key')));
 const ic = (n, c = '') => {
   if (!icons[n]) throw new Error(`no icon ${n}`);
   return `<svg class="i ${c}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[n]}</svg>`;
@@ -110,11 +112,11 @@ const wiki = () => `<div class="wk-top"><span class="wk-logo">Wikipedia</span><s
 </div>`;
 
 const summary = `<aside class="sum"><h2>Your order</h2>
-<div class="row"><span>Ethiopia Guji, washed<br><span class="muted">250 g, whole bean</span></span><span class="fig">420 UAH</span></div>
-<div class="row"><span>Colombia Huila<br><span class="muted">1 kg, whole bean</span></span><span class="fig">1 380 UAH</span></div>
-<div class="row"><span class="muted">Delivery, Nova Poshta</span><span class="fig">70 UAH</span></div>
-<div class="row tot"><span>Total</span><span class="fig">1 870 UAH</span></div>
-<div class="pbtn">Pay 1 870 UAH</div></aside>`;
+<div class="row"><span>Ethiopia Guji, washed<br><span class="muted">250 g, whole bean</span></span><span class="fig">420&nbsp;грн</span></div>
+<div class="row"><span>Colombia Huila<br><span class="muted">1 kg, whole bean</span></span><span class="fig">1 380&nbsp;грн</span></div>
+<div class="row"><span class="muted">Delivery, Nova Poshta</span><span class="fig">70&nbsp;грн</span></div>
+<div class="row tot"><span>Total</span><span class="fig">1 870&nbsp;грн</span></div>
+<div class="pbtn">Pay 1 870&nbsp;грн</div></aside>`;
 
 const shopTop = `<div class="shop-top"><span class="shop-logo">${ic('coffee', 'l')}<span>Kavarnia</span></span><span class="muted" style="color: var(--page-muted)">Roasted in Lviv, shipped on Mondays</span></div>`;
 
@@ -122,7 +124,7 @@ const shop = (st) => {
   const delivery = st === 'agent'
     ? `<h2>Delivery</h2><div class="form">
 <label><span class="lbl">Full name</span><span class="inp">Taras Melnyk</span></label>
-<label><span class="lbl">Phone</span><span class="inp fig">+380 44 123 4567</span></label>
+<label><span class="lbl">Phone</span><span class="inp fig">067 123 4567</span></label>
 <label class="wide"><span class="lbl">Street and house</span><span class="inp agent-at">vul. Sahaidachnoho 2<span class="caret"></span>${pointer('left: 196px; top: 22px')}</span></label>
 <label><span class="lbl">Apartment</span><span class="inp ph">Optional</span></label>
 <label><span class="lbl">City</span><span class="inp ph">City</span></label>
@@ -163,7 +165,7 @@ for _ in 0..10 {
 <p>Unlike <code>Rc</code>, <code>Arc</code> counts its references with atomic operations, so a value can be shared between threads. Atomic operations cost more than plain memory access, so keep <code>Rc</code> for data that stays on one thread.</p></div>`;
 
 const product = () => `${shopTop}<div class="prod"><div class="pic">${ic('coffee')}</div><div>
-<span class="muted">Single origin, washed</span><h1>Ethiopia Guji</h1><span class="price fig">420 UAH</span> <span class="muted">for 250 g</span>
+<span class="muted">Single origin, washed</span><h1>Ethiopia Guji</h1><span class="price fig">420&nbsp;грн</span> <span class="muted">for 250 g</span>
 <div class="notes"><span>Peach</span><span>Jasmine</span><span>Black tea</span></div>
 <p class="muted" style="margin: 0">Grown at 2 100 m by smallholders around Shakiso, washed and dried on raised beds. Roasted light for filter.</p>
 <div class="pbtn">Add to cart</div></div></div>`;
@@ -281,7 +283,7 @@ out('spaces-move', page('Move a tab between this Mac and the box', win(sidebar({
 <div class="mi">${ic('copy')}<span>Copy link</span><span class="k">&#8679;&#8984;C</span></div>
 <div class="msep"></div>
 <div class="mi two hl">${ic('server')}<span><span>Move to the box</span><span class="sub">Runs on nickel and keeps going while this Mac sleeps. Takes the address and this site's sign-in; passkeys stay here.</span></span><span class="k"></span></div>
-<div class="mi">${ic('bot')}<span>Share with an agent</span><span class="k"></span></div>
+<div class="mi">${ic('bot')}<span>Move to the box and share</span><span class="k"></span></div>
 <div class="mi">${ic('layers')}<span>Move to space</span><span class="k">${ic('chevron-right', 's')}</span></div>
 <div class="msep"></div>
 <div class="mi">${ic('x')}<span>Close tab</span><span class="k">&#8984;W</span></div>
@@ -316,11 +318,10 @@ out('agents', page('Agents', win(sidebar({
 <li><time>14:01</time><span>Opened <span class="o">kavarnia.ua/beans/ethiopia-guji</span></span></li>
 <li><time>14:02</time><span>Clicked Add to cart</span></li>
 <li><time>14:03</time><span>Opened <span class="o">kavarnia.ua/checkout</span></span></li>
-<li><time>14:03</time><span>Typed into Full name</span></li>
-<li><time>14:04</time><span>Typed into Phone</span></li>
+<li><time>14:04</time><span>Typed into Full name and Phone</span></li>
 <li class="now"><time>14:04</time><span>Typing into Street and house</span></li>
 </ul>
-<p class="note" style="margin: var(--s-3) 0 0; color: var(--win-muted)">Addresses show the site and path only. What an agent types is not kept.</p>
+<p class="note" style="margin: var(--s-3) 0 0; color: var(--win-muted)">Sites and paths only; typed text is not kept.</p>
 </div>
 <div class="ap-foot"><span class="btn sm">Stop sharing</span><span class="btn sm ghost" style="color: var(--bad-11)">Stop agent</span></div>
 </aside>`,
@@ -362,16 +363,16 @@ out('hub-offline', page('Hub offline', win(sidebar({
 </div></div></main>`)));
 
 // 10 settings: look
-const seg = (opts, on) => `<span class="seg">${opts.map((o, i) => `<span${i === on ? ' class="on"' : ''}>${o}</span>`).join('')}</span>`;
+const seg = (opts, on, hov = -1) => `<span class="seg">${opts.map((o, i) => `<span${i === on ? ' class="on"' : i === hov ? ' class="hov"' : ''}>${o}</span>`).join('')}${hov >= 0 ? `<span class="cursor">${ic('mouse-pointer-2')}</span>` : ''}</span>`;
 const row = (b, note, ctl) => `<div class="set-row"><span><b>${b}</b>${note ? `<span class="note">${note}</span>` : ''}</span><span class="ctl">${ctl}</span></div>`;
 out('settings-look', page('Settings: look', win(sidebar({
   url: { host: 'Settings', path: ' / Look', icon: 'settings' }, ess: personalEss,
   items: [...personal({ leaf: null }).slice(0, 5), tab({ s: 'set', t1: 'Settings: Look', sel: true }), ...personal({ leaf: null, tram: null }).slice(5)],
 }), `<main class="frame app"><div class="set"><div>
 <h1 style="font-size: var(--t-page); line-height: var(--lh-page); font-weight: var(--w-figure); margin: 0">Look</h1>
-<p style="margin: var(--s-2) 0 0; color: var(--n-11)">Changes show at once, here and in the preview.</p>
+<p style="margin: var(--s-2) 0 0; color: var(--n-11)">A setting changes the whole app at once; point at an option to preview it.</p>
 <div class="set-rows">
-${row('Text size', 'Every label and tab title', seg([`${ic('a-large-small', 's')}Default`, 'Larger', 'Largest'], 1))}
+${row('Text size', 'Every label and tab title', seg([`${ic('a-large-small', 's')}Default`, 'Larger', 'Largest'], 0, 1))}
 ${row('Contrast', '', seg(['Standard', 'More'], 0))}
 ${row('Density', 'Space between tabs and rows', seg(['Roomy', 'Snug', 'Compact'], 0))}
 ${row('Sidebar side', '', seg([`${ic('panel-left', 's')}Left`, 'Right'], 0))}
@@ -380,7 +381,7 @@ ${row('Reduce motion', 'Follows macOS unless you set it here', seg(['Follow macO
 ${row('Theme', '', seg([`${ic('monitor', 's')}System`, `${ic('sun', 's')}Light`, `${ic('moon', 's')}Dark`], 0))}
 ${row('Space tint', 'For Personal', `<span class="sw on" data-space="personal"></span><span class="sw" data-space="work"></span><span class="sw" data-space="reading"></span><span class="sw" data-space="errands"></span><span class="btn sm">${ic('palette', 's')}<span>Custom</span></span>`)}
 </div></div>
-<aside class="pv"><div class="pv-h"><b>Preview</b><span class="note">Larger, Roomy</span></div>
+<aside class="pv"><div class="pv-h"><b>Preview</b><span class="note">Pointing at Larger</span></div>
 <div class="pv-win">${url({ host: 'kavarnia.ua', path: '/checkout', hub: true })}
 ${tab({ s: 'wiki', t1: 'Periscope - Wikipedia' })}
 ${tab({ s: 'coffee', t1: 'Checkout - Kavarnia', hub: true, t2: 'Claude is filling in the address', t2c: 'agent', st: 'agent', sel: true })}
@@ -423,8 +424,8 @@ ${vig('Camera permission', 'Asked from the address pill; never in a tab on the b
 ${vig('Password fill offer', 'Passwords fill only on this Mac. A tab on the box asks you to take over.', `<span class="lbl" style="color: var(--win-muted)">Username or email</span><span class="field focus">${ic('user', 's')}<span></span></span>
 <div class="pop" style="margin-top: var(--s-2)"><div class="mi two hl">${ic('key-round')}<span><span>egoushka</span><span class="sub">github.com, from Passwords</span></span><span class="k"></span></div><div class="mi">${ic('list')}<span>Other passwords</span><span class="k"></span></div></div>
 <p class="fnote" style="color: var(--win-muted)">${ic('lock', 's')}<span>On a tab on nickel: Take over and type it, or move the tab here.</span></p>`)}
-${vig('Long content', 'Titles fade at the edge and show in full on hover; record lines wrap.', `<div class="space" style="margin: 0">${ic('book-marked')}<b class="longname">Ukrainian translation of the periscope docs and glossary</b></div>
-${tab({ s: 'guide', t1: 'How to build and align a two-mirror periscope at home from cardboard, a ruler and two pocket mirrors', sel: true })}
+${vig('Long content', 'Titles fade at the edge; hovering shows the whole title. Record lines wrap.', `${tab({ s: 'guide', t1: 'How to build and align a two-mirror periscope at home from cardboard, a ruler and two pocket mirrors', sel: true })}
+<div class="pop tip">How to build and align a two-mirror periscope at home from cardboard, a ruler and two pocket mirrors</div>
 ${tab({ s: 'gh', t1: 'Actions - egoushka/periscope - design: Mac app mockups, run 142, job e2e on lightpanda', hub: true, t2: 'Claude is reading the log of the lightpanda job, step 14 of 22', t2c: 'agent', st: 'agent' })}
 <ul class="rec" style="margin-top: var(--s-2); padding: 0 var(--s-2)"><li><time>14:12</time><span>Opened <span class="o">github.com/egoushka/periscope/actions/runs/142/job/e2e-lightpanda/steps/14/log</span></span></li></ul>`)}
 ${vig('Ask while the sidebar is hidden', 'In compact mode the ask floats at the sidebar edge.', `<div class="stub" style="height: 200px; background: var(--page-bg)"><div class="askcard" style="position: absolute; left: var(--s-2); bottom: var(--s-2); width: 300px; margin: 0">${askCard.replace('<div class="askcard">', '').replace(/<\/div>$/, '')}</div></div>`)}

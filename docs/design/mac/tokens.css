@@ -63,6 +63,7 @@
   /* ---------- Type: one family. SF Pro on the Mac; Inter (self-hosted in ui/src/fonts) stands in on Linux;
      Liberation Sans is the installed fallback (fc-list). ---------- */
   --font: -apple-system, "SF Pro Text", "Inter", "Liberation Sans", sans-serif;
+  --font-serif: "New York", "Liberation Serif", Georgia, serif;   /* the wiki page stand-in only */
   --font-mono: "SF Mono", ui-monospace, "JetBrains Mono", "Liberation Mono", monospace;
   /* Role scale. The text-size control moves every role up one step: Default 15 body, Larger 17, Largest 20. */
   --t-meta: 12px;  --lh-meta: 16px;   /* floor: nothing smaller, ever */

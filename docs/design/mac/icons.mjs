@@ -1,5 +1,7 @@
 // Lucide icons (ISC licence, lucide.dev), lucide-react 1.76.0 path data, extracted for the mockups.
-export default {"arrow-left":"<path d=\"m12 19-7-7 7-7\"/><path d=\"M19 12H5\"/>",
+export default {"arrow-big-up":"<path d=\"M9 18v-6H5l7-7 7 7h-4v6H9z\"/>",
+"option":"<path d=\"M3 3h6l6 18h6\"/><path d=\"M14 3h7\"/>",
+"arrow-left":"<path d=\"m12 19-7-7 7-7\"/><path d=\"M19 12H5\"/>",
 "arrow-right":"<path d=\"M5 12h14\"/><path d=\"m12 5 7 7-7 7\"/>",
 "rotate-cw":"<path d=\"M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8\"/><path d=\"M21 3v5h-5\"/>",
 "panel-left":"<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M9 3v18\"/>",
