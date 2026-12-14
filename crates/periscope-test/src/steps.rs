@@ -137,6 +137,29 @@ pub enum Step {
     Nth {
         index: i64,
     },
+    /// By the `title` attribute.
+    Title {
+        text: TextMatch,
+    },
+    /// By the `alt` attribute.
+    Alt {
+        text: TextMatch,
+    },
+    /// Keeps (or with `negate`, drops) the elements that contain a match of `steps`, a chain read from the element.
+    Has {
+        steps: Vec<Step>,
+        #[serde(default)]
+        negate: bool,
+    },
+    /// Everything either whole chain finds, in document order. Each chain starts at the document.
+    Or {
+        left: Vec<Step>,
+        right: Vec<Step>,
+    },
+}
+
+fn chain_describe(steps: &[Step]) -> String {
+    steps.iter().map(Step::describe).collect::<Vec<_>>().join(".")
 }
 
 impl Step {
@@ -172,6 +195,11 @@ impl Step {
             Step::TestId { id } => format!("getByTestId({id:?})"),
             Step::HasText { text, negate: false } => format!("filter({{ hasText: {} }})", text.argument()),
             Step::HasText { text, negate: true } => format!("filter({{ hasNotText: {} }})", text.argument()),
+            Step::Title { text } => format!("getByTitle({})", text.argument()),
+            Step::Alt { text } => format!("getByAltText({})", text.argument()),
+            Step::Has { steps, negate: false } => format!("filter({{ has: {} }})", chain_describe(steps)),
+            Step::Has { steps, negate: true } => format!("filter({{ hasNot: {} }})", chain_describe(steps)),
+            Step::Or { left, right } => format!("{}.or({})", chain_describe(left), chain_describe(right)),
             Step::Nth { index: 0 } => "first()".to_string(),
             Step::Nth { index: -1 } => "last()".to_string(),
             Step::Nth { index } => format!("nth({index})"),

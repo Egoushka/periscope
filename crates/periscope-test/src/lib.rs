@@ -11,6 +11,7 @@ mod options;
 mod page;
 pub mod rpc;
 mod script;
+mod session;
 mod steps;
 
 pub use browser::{Browser, Context};
@@ -19,5 +20,7 @@ pub use expect::{expect, expect_page, Expect, PageExpect};
 pub use locator::Locator;
 pub use options::{LaunchOptions, Timeouts};
 pub use page::Page;
+pub use periscope_driver::{PageEvent, PageEvents};
 pub use periscope_engines::Lookup;
+pub use session::{LoadState, RouteAnswer};
 pub use steps::{MatchKind, RoleOptions, Step, TextMatch, WaitState};

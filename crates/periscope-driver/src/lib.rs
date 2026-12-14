@@ -26,6 +26,6 @@ mod tests_test_support;
 pub use browser::{connect, connect_with, Browser, Context, ONE_SESSION};
 pub use engine::{Engine, Protocol};
 pub use error::{Error, Result};
-pub use page::{Page, Screencast, WALKER_JS};
+pub use page::{Page, PageEvent, PageEvents, Screencast, WALKER_JS};
 pub use snapshot::{snapshot_diff, Node, Snapshot};
 pub use types::{ConnectOptions, Cookie, Frame, JsError, LayoutMode, MouseButton, OriginStorage, StorageState};

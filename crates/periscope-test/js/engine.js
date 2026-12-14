@@ -215,6 +215,8 @@
       case 'role': return byRole(root, st);
       case 'label': { const t = matcher(st.text, true); return Array.from(deepElements(root)).filter((el) => labelsOf(el).some(t)); }
       case 'placeholder': { const t = matcher(st.text, true); return Array.from(deepElements(root)).filter((el) => el.hasAttribute('placeholder') && t(el.getAttribute('placeholder'))); }
+      case 'title': { const t = matcher(st.text, true); return Array.from(deepElements(root)).filter((el) => el.hasAttribute('title') && t(el.getAttribute('title'))); }
+      case 'alt': { const t = matcher(st.text, true); return Array.from(deepElements(root)).filter((el) => el.hasAttribute('alt') && t(el.getAttribute('alt'))); }
       case 'testId': return queryDeep(root, '[' + cfg.testId + ']').filter((el) => el.getAttribute(cfg.testId) === st.id);
       default: throw new Fail('invalid', 'unknown locator step "' + st.kind + '"');
     }
@@ -229,6 +231,11 @@
       const t = matcher(st.text, true);
       return cur.filter((el) => t(el.textContent) !== !!st.negate);
     }
+    if (st.kind === 'has') return cur.filter((el) => (resolve(st.steps, [el]).length > 0) !== !!st.negate);
+    if (st.kind === 'or') {
+      const both = new Set([...resolve(st.left), ...resolve(st.right)]);
+      return Array.from(both).sort((a, b) => (a === b ? 0 : a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
+    }
     const found = [];
     for (const root of cur) for (const el of searchStep(root, st)) found.push(el);
     const unique = Array.from(new Set(found));
@@ -236,8 +243,8 @@
     return unique;
   }
 
-  function resolve(steps) {
-    let cur = [document];
+  function resolve(steps, roots) {
+    let cur = roots || [document];
     for (const st of steps) cur = applyStep(cur, st);
     return cur;
   }
@@ -377,6 +384,12 @@
       case 'fill': return fillPrepare(el, op.text);
       case 'select': return selectOptions(el, op.values);
       case 'hold': api.held = el; return null;
+      case 'scrollIntoView': scrollIfNeeded(el); return null;
+      case 'box': {
+        if (!isVisible(el)) return null;
+        const r = el.getBoundingClientRect();
+        return { x: r.left, y: r.top, width: r.width, height: r.height };
+      }
       case 'rect': {
         const r = el.getBoundingClientRect();
         return { x: r.left + scrollX, y: r.top + scrollY, width: r.width, height: r.height };
@@ -487,7 +500,28 @@
     });
   }
 
+  function activeDeep() {
+    let a = document.activeElement;
+    while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+    return a;
+  }
+
+  // A list of texts against the elements, in order: all of them (`contain` false) or as a run of them (`contain`).
+  function judgeTexts(spec, els) {
+    const got = els.map((e) => norm(e.textContent));
+    const want = spec.expected.map((m) => matcher(m, true));
+    if (!spec.contain) return { pass: got.length === want.length && want.every((w, i) => w(got[i])), received: got };
+    let at = 0;
+    for (const w of want) {
+      while (at < got.length && !w(got[at])) at++;
+      if (at === got.length) return { pass: false, received: got };
+      at++;
+    }
+    return { pass: true, received: got };
+  }
+
   function judge(spec, els) {
+    if (spec.kind === 'texts') return judgeTexts(spec, els);
     const el = els[0];
     switch (spec.kind) {
       case 'count': return { pass: els.length === spec.expected, received: els.length };
@@ -507,6 +541,8 @@
         if (!/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) throw new Fail('invalid', 'element is not an <input>, <textarea> or <select>: ' + describeEl(el));
         return { pass: matcher(spec.expected, false)(el.value), received: el.value };
       }
+      case 'class': { const c = el.getAttribute('class') || ''; return { pass: matcher(spec.expected, false)(c), received: c }; }
+      case 'focused': { const on = el === activeDeep(); return { pass: on, received: on ? 'focused' : 'inactive' }; }
       case 'attribute': {
         const v = el.getAttribute(spec.name);
         return { pass: v !== null && matcher(spec.expected, false)(v), received: v };
@@ -523,7 +559,7 @@
       else if (spec.kind === 'title') r = { pass: matcher(spec.expected, false)(document.title), received: document.title };
       else {
         const els = resolve(spec.steps);
-        if (els.length > 1 && spec.kind !== 'count') return strict(els);
+        if (els.length > 1 && spec.kind !== 'count' && spec.kind !== 'texts') return strict(els);
         r = judge(spec, els);
       }
       if (r.pass !== !!spec.not) return { status: 'ok' };
@@ -545,6 +581,7 @@
     try {
       const els = resolve(steps);
       if (what.name === 'count') return { status: 'ok', value: els.length };
+      if (what.name === 'holdAll') { api.heldAll = els; return { status: 'ok', value: els.length }; }
       if (els.length > 1) return strict(els);
       if (what.name === 'visible') return { status: 'ok', value: els.length === 1 && isVisible(els[0]) };
       if (els.length === 0) return { status: 'gone' };
@@ -554,6 +591,6 @@
     }
   }
 
-  const api = { v: 1, held: null, waitAct, waitAssert, cancel, peek };
+  const api = { v: 1, held: null, heldAll: null, waitAct, waitAssert, cancel, peek };
   Object.defineProperty(globalThis, NS, { value: api, enumerable: false, configurable: true, writable: false });
 })

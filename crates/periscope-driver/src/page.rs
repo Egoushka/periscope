@@ -124,6 +124,34 @@ pub(crate) fn parse_screencast_frame(params: &Value) -> Option<(Frame, u64)> {
 }
 
 /// Stream of JPEG frames. Dropping it, or `stop()`, ends the screencast.
+/// One protocol event of a page's session.
+#[derive(Debug, Clone)]
+pub struct PageEvent {
+    pub method: String,
+    pub params: Value,
+}
+
+/// The events of one page. `next` ends with `None` when the page or the connection closes.
+pub struct PageEvents {
+    rx: broadcast::Receiver<Event>,
+    session: String,
+}
+
+impl PageEvents {
+    pub async fn next(&mut self) -> Option<PageEvent> {
+        loop {
+            match self.rx.recv().await {
+                Ok(ev) if ev.method == CLOSED_EVENT => return None,
+                Ok(ev) if ev.method == "Target.detachedFromTarget" && ev.params["sessionId"] == self.session.as_str() => return None,
+                Ok(ev) if ev.session_id.as_deref() == Some(self.session.as_str()) => return Some(PageEvent { method: ev.method, params: ev.params }),
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
 pub struct Screencast {
     rx: mpsc::Receiver<Frame>,
     page: Page,
@@ -273,6 +301,29 @@ impl Page {
         }
         self.cdp("Page.addScriptToEvaluateOnNewDocument", json!({"source": source})).await?;
         self.evaluate_trusted(source, self.timeout()).await.map(|_| ())
+    }
+
+    /// Registers `source` for every document this page loads afterwards, before the page's own scripts, and leaves
+    /// the current document alone. CDP only.
+    pub async fn add_init_script_for_new_documents(&self, source: &str) -> Result<()> {
+        if self.inner.browser.engine.protocol() == Protocol::Bidi {
+            return Err(Error::Unsupported("init scripts are not wired for WebDriver BiDi".into()));
+        }
+        self.cdp("Page.addScriptToEvaluateOnNewDocument", json!({"source": source})).await.map(|_| ())
+    }
+
+    /// One raw protocol call on this page's session, for a caller that owns the page (a test of its own app). Not
+    /// reached from any agent path: those go through the typed calls above. CDP only.
+    pub async fn protocol_call(&self, method: &str, params: Value) -> Result<Value> {
+        if self.inner.browser.engine.protocol() == Protocol::Bidi {
+            return Err(Error::Unsupported("raw protocol calls are CDP only".into()));
+        }
+        self.cdp(method, params).await
+    }
+
+    /// The protocol events of this page's session from now on, with the page's own close as the end of the stream.
+    pub fn events(&self) -> PageEvents {
+        PageEvents { rx: self.inner.browser.conn.subscribe(), session: self.inner.session.clone() }
     }
 
     async fn evaluate_raw(&self, expression: &str) -> Result<Value> {
