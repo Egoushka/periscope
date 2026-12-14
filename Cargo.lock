@@ -1429,7 +1429,29 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "periscope-engines",
  "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "periscope-engines"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "periscope-test"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "periscope-driver",
+ "periscope-engines",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

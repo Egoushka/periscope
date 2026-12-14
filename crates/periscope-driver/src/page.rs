@@ -8,13 +8,14 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::browser::BrowserInner;
 use crate::conn::{Event, CLOSED_EVENT};
-use crate::engine::Engine;
+use crate::engine::{Engine, Protocol};
 use crate::error::{Error, Result};
 use crate::input::{self, Mods};
 use crate::snapshot::Snapshot;
 use crate::types::{Frame, JsError, LayoutMode, MouseButton};
 
-const WALKER_JS: &str = include_str!("../js/walker.js");
+/// The page script as one expression that evaluates to its object (`roleOf` and `nameOf` among its members).
+pub const WALKER_JS: &str = include_str!("../js/walker.js");
 
 #[derive(Clone)]
 pub struct Page {
@@ -254,15 +255,31 @@ impl Page {
         }
     }
 
+    /// `evaluate` for a caller that owns the page it drives (a test of its own app): a script error keeps the page's
+    /// own message and stack text, which is what the person reading a failed test needs. Never use it on a page the
+    /// caller does not control, where that text is untrusted. `timeout` bounds this one call, so a wait written in
+    /// page script can run as long as the caller allows.
+    pub async fn evaluate_trusted(&self, expression: &str, timeout: Duration) -> Result<Value> {
+        let params = json!({"expression": expression, "awaitPromise": true, "returnByValue": true, "userGesture": true});
+        let r = self.inner.browser.conn.call_timeout("Runtime.evaluate", params, Some(&self.inner.session), timeout).await?;
+        script_result(r)
+    }
+
+    /// Runs `source` in the current document and in every document this page loads afterwards, before the page's
+    /// own scripts. CDP only: the BiDi preload script call is not wired.
+    pub async fn add_init_script(&self, source: &str) -> Result<()> {
+        if self.inner.browser.engine.protocol() == Protocol::Bidi {
+            return Err(Error::Unsupported("init scripts are not wired for WebDriver BiDi".into()));
+        }
+        self.cdp("Page.addScriptToEvaluateOnNewDocument", json!({"source": source})).await?;
+        self.evaluate_trusted(source, self.timeout()).await.map(|_| ())
+    }
+
     async fn evaluate_raw(&self, expression: &str) -> Result<Value> {
         let r = self
             .cdp("Runtime.evaluate", json!({"expression": expression, "awaitPromise": true, "returnByValue": true, "userGesture": true}))
             .await?;
-        if let Some(d) = r.get("exceptionDetails") {
-            let msg = d["exception"]["description"].as_str().or_else(|| d["exception"]["value"].as_str()).or_else(|| d["text"].as_str()).unwrap_or("exception");
-            return Err(Error::Script(msg.to_string()));
-        }
-        Ok(r["result"].get("value").cloned().unwrap_or(Value::Null))
+        script_result(r)
     }
 
     /// Calls `<walker>.<op>(args)`. The script is injected on every call and never looked up on the page, where a
@@ -460,6 +477,14 @@ impl Page {
         base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| Error::protocol(format!("bad screenshot data: {e}")))
     }
 
+    /// PNG of one rectangle in document coordinates, also when it lies below the fold.
+    pub async fn screenshot_clip(&self, x: f64, y: f64, width: f64, height: f64) -> Result<Vec<u8>> {
+        let clip = json!({"x": x, "y": y, "width": width, "height": height, "scale": 1});
+        let r = self.cdp("Page.captureScreenshot", json!({"format": "png", "clip": clip, "captureBeyondViewport": true})).await?;
+        let data = r["data"].as_str().ok_or_else(|| Error::protocol("captureScreenshot returned no data"))?;
+        base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| Error::protocol(format!("bad screenshot data: {e}")))
+    }
+
     /// CDP: `Page.startScreencast` with ack. BiDi (Firefox): polls `browsingContext.captureScreenshot` (JPEG).
     /// `Unsupported` on Lightpanda and on moli without `--layout`.
     pub async fn screencast(&self) -> Result<Screencast> {
@@ -605,6 +630,14 @@ impl Page {
             Err(e) => Err(e),
         }
     }
+}
+
+fn script_result(r: Value) -> Result<Value> {
+    if let Some(d) = r.get("exceptionDetails") {
+        let msg = d["exception"]["description"].as_str().or_else(|| d["exception"]["value"].as_str()).or_else(|| d["text"].as_str()).unwrap_or("exception");
+        return Err(Error::Script(msg.to_string()));
+    }
+    Ok(r["result"].get("value").cloned().unwrap_or(Value::Null))
 }
 
 const SCRIPT_FAILED: &str = "the page script failed";

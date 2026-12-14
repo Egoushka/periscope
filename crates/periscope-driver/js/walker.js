@@ -247,6 +247,9 @@
     return [x, y];
   }
 
+  // Shared with the test library's locator engine, so a role or a name means the same in both.
+  S.roleOf = roleOf;
+  S.nameOf = nameOf;
   S.snapshot = snapshot;
   S.has = (ref) => !!find(ref);
   S.hasText = (t) => !!document.body && document.body.innerText !== undefined

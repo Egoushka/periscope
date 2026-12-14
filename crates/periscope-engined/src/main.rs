@@ -2,7 +2,6 @@ mod egress;
 mod engine;
 mod proxy;
 mod stats;
-mod supervisor;
 
 use bytes::Bytes;
 use http_body_util::Full;
@@ -183,7 +182,7 @@ async fn main() {
         c.args(&launch.args).envs(launch.env.iter().map(|(k, v)| (k, v)));
         Ok(c)
     };
-    if let Err(e) = supervisor::run(make, pid_tx, sd_rx, restart_rx, Duration::from_millis(500)).await {
+    if let Err(e) = periscope_engines::supervisor::run(make, pid_tx, sd_rx, restart_rx, Duration::from_millis(500), periscope_engines::supervisor::Reap::Any).await {
         eprintln!("supervisor: {e}");
         std::process::exit(1);
     }

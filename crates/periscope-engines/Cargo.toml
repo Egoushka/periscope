@@ -1,0 +1,14 @@
+[package]
+name = "periscope-engines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Finds, starts, supervises and stops a browser engine on this machine"
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "io-util", "process", "signal"] }
+libc = "0.2"
+tempfile = "3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
