@@ -3078,6 +3078,499 @@ mod tests {
         serde_json::from_str(txt).expect("resource json")
     }
 
+    struct RenderHost {
+        state: Arc<std::sync::Mutex<periscope_driver::StorageState>>,
+        plan: Arc<std::sync::Mutex<crate::driver_seam::fake::RenderPlan>>,
+    }
+    #[async_trait]
+    impl ContextHost for RenderHost {
+        async fn new_page(
+            &self,
+            _s: Option<&periscope_driver::StorageState>,
+        ) -> DriverResult<Box<dyn PageDriver>> {
+            let mut p = crate::driver_seam::fake::FakePage::default();
+            p.state = self.state.clone();
+            p.render_plan = Some(self.plan.clone());
+            Ok(Box::new(p))
+        }
+        async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)> {
+            Ok((None, None))
+        }
+    }
+    struct RenderConn {
+        state: Arc<std::sync::Mutex<periscope_driver::StorageState>>,
+        plan: Arc<std::sync::Mutex<crate::driver_seam::fake::RenderPlan>>,
+    }
+    #[async_trait]
+    impl Connector for RenderConn {
+        async fn host(&self, _e: Engine) -> DriverResult<Arc<dyn ContextHost>> {
+            Ok(Arc::new(RenderHost {
+                state: self.state.clone(),
+                plan: self.plan.clone(),
+            }))
+        }
+    }
+
+    fn request_setup_render(
+        cookie: &str,
+        plan: Arc<std::sync::Mutex<crate::driver_seam::fake::RenderPlan>>,
+        limits: crate::manager::Limits,
+    ) -> (
+        Arc<Manager>,
+        Mcp,
+        tempfile::TempDir,
+        Arc<std::sync::Mutex<periscope_driver::StorageState>>,
+    ) {
+        let state = Arc::new(std::sync::Mutex::new(cookie_state(cookie)));
+        let (m, mcp, dir) = request_setup_connector(
+            Arc::new(RenderConn {
+                state: state.clone(),
+                plan,
+            }),
+            limits,
+        );
+        (m, mcp, dir, state)
+    }
+
+    fn rendered_page(url: &str, status: u16, html: &str) -> crate::driver_seam::RenderedPage {
+        crate::driver_seam::RenderedPage {
+            url: url.into(),
+            status,
+            content_type: Some("text/html; charset=utf-8".into()),
+            html: html.into(),
+            headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+        }
+    }
+
+    async fn wait_for_state(m: &Manager, id: &str, want: crate::handoff::State) -> bool {
+        for _ in 0..400 {
+            if let Ok(v) = m.get(&Who::owner(), id).await {
+                if v.state == want {
+                    return true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn k5_render_and_auto_extract_dom_with_session_jar_and_no_secret_leak() {
+        use crate::driver_seam::fake::RenderPlan;
+        let srv = crate::request::test_server::start_with_delay(10).await;
+        let plan = Arc::new(std::sync::Mutex::new(RenderPlan::default()));
+        let shell_url = format!("{}/shell", srv.base);
+        let render_url = format!("{}/render-page", srv.base);
+        plan.lock().unwrap().set(
+            &shell_url,
+            rendered_page(
+                &shell_url,
+                200,
+                r#"<!doctype html><html><head><title>Auto Rendered</title></head><body><article><h1>Auto Rendered Page</h1><p>This page body came from the rendered DOM after the shell ran its script, with enough words for the readable extractor to keep it in the extracted text.</p><p>leak=secret-cookie</p></article></body></html>"#,
+            ),
+        );
+        plan.lock().unwrap().set(
+            &render_url,
+            rendered_page(
+                &render_url,
+                200,
+                r#"<!doctype html><html><head><title>Explicit Rendered</title></head><body><article><h1>Rendered Explicit Page</h1><p>This explicit render result came from the browser DOM with enough words for the readable extractor to keep it in the extracted text.</p></article></body></html>"#,
+            ),
+        );
+        let (m, mcp, _d, _state) = request_setup_render(
+            "secret-cookie",
+            plan.clone(),
+            crate::manager::Limits::default(),
+        );
+        let id = session_id(&mcp.session_open(&owner(), open("read")).await.unwrap());
+
+        // Explicit render uses the session page, extracts the rendered DOM and never calls HTTP upstream.
+        let mut render = request_p(&id, None, render_url.clone());
+        render.mode = Some("render".into());
+        let out = mcp.request(&owner(), render).await.unwrap();
+        let res = resource_json(&out);
+        assert_eq!(res["status"], 200);
+        assert_eq!(res["kind"], "html");
+        assert_eq!(res["finalUrl"], render_url);
+        let text = res["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("explicit render result came from the browser DOM"),
+            "{res}"
+        );
+        assert!(
+            res["title"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Explicit Rendered"),
+            "{res}"
+        );
+        assert!(
+            plan.lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|c| *c == &render_url)
+                .count()
+                == 1
+        );
+        assert_eq!(
+            srv.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path == "/render-page")
+                .count(),
+            0
+        );
+        let mut render2 = request_p(&id, None, render_url.clone());
+        render2.mode = Some("render".into());
+        let out2 = mcp.request(&owner(), render2).await.unwrap();
+        assert_eq!(resource_json(&out2)["fromCache"], true);
+        assert!(
+            plan.lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|c| *c == &render_url)
+                .count()
+                == 1
+        );
+
+        // Auto: the HTTP shell sees the session jar cookie, needs render, and escalates to the browser DOM.
+        let mut auto = request_p(&id, None, shell_url.clone());
+        auto.mode = Some("auto".into());
+        let out = mcp.request(&owner(), auto).await.unwrap();
+        let res = resource_json(&out);
+        assert_eq!(res["kind"], "html");
+        assert_eq!(res["fromCache"], false);
+        let text = res["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("rendered DOM after the shell ran its script"),
+            "{res}"
+        );
+        assert!(text.contains("REDACTED"), "{res}");
+        assert!(!text.contains("secret-cookie"), "{res}");
+        {
+            let seen = srv.seen.lock().unwrap();
+            let hits: Vec<_> = seen.iter().filter(|r| r.path == "/shell").collect();
+            assert_eq!(hits.len(), 1);
+            assert!(
+                hits[0]
+                    .headers
+                    .get("cookie")
+                    .is_some_and(|c| c.contains("sid=secret-cookie")),
+                "{:?}",
+                hits[0].headers
+            );
+        }
+        let mut auto2 = request_p(&id, None, shell_url.clone());
+        auto2.mode = Some("auto".into());
+        let out2 = mcp.request(&owner(), auto2).await.unwrap();
+        assert_eq!(resource_json(&out2)["fromCache"], true);
+        assert_eq!(
+            srv.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path == "/shell")
+                .count(),
+            1
+        );
+        assert!(
+            plan.lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|c| *c == &shell_url)
+                .count()
+                == 1
+        );
+
+        // Explicit http never renders: the shell comes back marked needsRender.
+        let mut http = request_p(&id, None, shell_url.clone());
+        http.mode = Some("http".into());
+        let res = resource_json(&mcp.request(&owner(), http).await.unwrap());
+        assert_eq!(res["needsRender"], true);
+        assert!(
+            plan.lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|c| *c == &shell_url)
+                .count()
+                == 1
+        );
+        assert_eq!(
+            srv.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path == "/shell")
+                .count(),
+            2
+        );
+
+        // Render supports only plain GET; auto with caller headers does not render.
+        let mut bad = request_p(&id, Some("POST"), render_url);
+        bad.mode = Some("render".into());
+        let err = mcp.request(&owner(), bad).await.unwrap_err();
+        assert!(
+            err.contains(
+                "render mode supports only GET requests without caller headers, body or auth references"
+            ),
+            "{err}"
+        );
+        let mut with_header = request_p(&id, None, shell_url.clone());
+        with_header.mode = Some("auto".into());
+        with_header.headers = Some(std::collections::BTreeMap::from([(
+            "X-Test".into(),
+            "1".into(),
+        )]));
+        let res = resource_json(&mcp.request(&owner(), with_header).await.unwrap());
+        assert_eq!(res["needsRender"], true);
+        assert!(
+            plan.lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|c| *c == &shell_url)
+                .count()
+                == 1
+        );
+        let _ = m;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn k5_person_handoff_resumes_with_fresh_cookies_and_keeps_withheld_page_blocked() {
+        use crate::driver_seam::fake::RenderPlan;
+        let srv = crate::request::test_server::start_with_delay(10).await;
+        let plan = Arc::new(std::sync::Mutex::new(RenderPlan::default()));
+        let target = format!("{}/protected", srv.base);
+        let login_url = format!("{}/login", srv.base);
+        plan.lock().unwrap().set(
+            &target,
+            rendered_page(
+                &login_url,
+                200,
+                r#"<!doctype html><html><head><title>Sign in</title></head><body><form><input type="email" name="email"><input type="password" name="password" value="hunter2-card-secret"><button>Sign in</button></form></body></html>"#,
+            ),
+        );
+        let (m, mcp, _d, state) = request_setup_render(
+            "owner-cookie",
+            plan.clone(),
+            crate::manager::Limits::default(),
+        );
+        let id = session_id(&mcp.session_open(&owner(), open("read")).await.unwrap());
+
+        let task = {
+            let (mcp, id, target) = (mcp.clone(), id.clone(), target.clone());
+            tokio::spawn(async move {
+                let mut p = request_p(&id, None, target);
+                p.mode = Some("render".into());
+                mcp.request(&owner(), p).await
+            })
+        };
+        assert!(
+            wait_for_state(&m, &id, crate::handoff::State::NeedsYou).await,
+            "the request did not pause for a person"
+        );
+
+        // The person signs in: the session cookie changes and the protected page renders authenticated.
+        {
+            let mut st = state.lock().unwrap();
+            for c in &mut st.cookies {
+                if c.name == "sid" {
+                    c.value = "alice-cookie".into();
+                }
+            }
+        }
+        plan.lock().unwrap().set(
+            &target,
+            rendered_page(
+                &target,
+                200,
+                r#"<!doctype html><html><head><title>Signed In</title></head><body><article><h1>Signed In Account</h1><p>Welcome to your account with enough words for the readable extractor to keep this signed-in content after hand-back.</p><p>cookie=alice-cookie</p></article></body></html>"#,
+            ),
+        );
+        let (view, _readback) = m.handback(&Who::owner(), &id, "person").await.unwrap();
+        assert_eq!(view.state, crate::handoff::State::Agent);
+
+        let out = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let res = resource_json(&out);
+        assert_eq!(res["status"], 200);
+        assert_eq!(res["kind"], "html");
+        let text = res["text"].as_str().unwrap_or("");
+        assert!(text.contains("Signed In Account"), "{res}");
+        assert!(text.contains("REDACTED"), "{res}");
+        for secret in ["hunter2-card-secret", "owner-cookie", "alice-cookie"] {
+            assert!(!text.contains(secret), "leaked {secret}: {res}");
+        }
+        assert!(
+            plan.lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|c| *c == &target)
+                .count()
+                == 2,
+            "expected the original render and one resumed render"
+        );
+
+        // Fresh scope: HTTP requests after hand-back carry the new session cookie.
+        let out = mcp
+            .request(
+                &owner(),
+                request_p(&id, None, format!("{}/cache-user", srv.base)),
+            )
+            .await
+            .unwrap();
+        let data = resource_json(&out);
+        assert!(
+            data["data"]["user"]
+                .as_str()
+                .is_some_and(|s| s.contains("alice")),
+            "{data}"
+        );
+
+        // The resumed rendered result is cached under the fresh jar's key.
+        let mut again = request_p(&id, None, target.clone());
+        again.mode = Some("render".into());
+        let res2 = resource_json(&mcp.request(&owner(), again).await.unwrap());
+        assert_eq!(res2["fromCache"], true);
+        assert_eq!(
+            plan.lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|c| *c == &target)
+                .count(),
+            2
+        );
+
+        // The login page the person acted on stays withheld from requests and reads.
+        assert!(m.is_blocked(&Who::owner(), &id, &login_url).await.unwrap());
+        let err = mcp
+            .request(&owner(), request_p(&id, None, login_url.clone()))
+            .await
+            .unwrap_err();
+        assert!(err.contains("withheld"), "{err}");
+        m.page(&Who::owner(), &id)
+            .await
+            .unwrap()
+            .goto(&login_url)
+            .await
+            .unwrap();
+        let snap = mcp
+            .snapshot(
+                &owner(),
+                SnapshotP {
+                    session: id.clone(),
+                    full: Some(true),
+                    reference: None,
+                    depth: None,
+                },
+            )
+            .await
+            .unwrap();
+        let shown = first_text(&snap);
+        assert!(
+            shown.contains("withheld") && !shown.contains("hunter2") && !shown.contains("Sign in"),
+            "{shown}"
+        );
+        let log = format!("{:?}", m.actions(&Who::owner(), &id).await.unwrap());
+        for secret in ["hunter2-card-secret", "owner-cookie", "alice-cookie"] {
+            assert!(!log.contains(secret), "{secret} leaked into {log}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn k5_handoff_wait_is_bounded_and_timeout_closes_session() {
+        use crate::driver_seam::fake::RenderPlan;
+        let srv = crate::request::test_server::start_with_delay(10).await;
+        let plan = Arc::new(std::sync::Mutex::new(RenderPlan::default()));
+        let target = format!("{}/protected", srv.base);
+        let login_url = format!("{}/login", srv.base);
+        plan.lock().unwrap().set(
+            &target,
+            rendered_page(
+                &login_url,
+                200,
+                r#"<!doctype html><html><head><title>Sign in</title></head><body><form><input type="password" name="password"></form></body></html>"#,
+            ),
+        );
+        let limits = crate::manager::Limits {
+            handoff_secs: 1,
+            ..crate::manager::Limits::default()
+        };
+        let (m, mcp, _d, _state) = request_setup_render("owner-cookie", plan, limits);
+        let id = session_id(&mcp.session_open(&owner(), open("read")).await.unwrap());
+        let task = {
+            let (mcp, id, target) = (mcp.clone(), id.clone(), target.clone());
+            tokio::spawn(async move {
+                let mut p = request_p(&id, None, target);
+                p.mode = Some("render".into());
+                mcp.request(&owner(), p).await
+            })
+        };
+        assert!(
+            wait_for_state(&m, &id, crate::handoff::State::NeedsYou).await,
+            "the request did not pause for a person"
+        );
+        let err = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            err.contains("hand-off timed out") && err.contains("session is closed"),
+            "{err}"
+        );
+        assert!(m.get(&Who::owner(), &id).await.is_err());
+        assert!(!m.has_request_state(&id));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn k5_render_refuses_fetch_tier_and_auto_stays_http_there() {
+        let srv = crate::request::test_server::start_with_delay(10).await;
+        let (m, mcp, _d) = request_setup("secret-cookie");
+        let fetch_open = OpenP {
+            engine: Some("fetch".into()),
+            profile: None,
+            purpose: "test".into(),
+            policy: Some("act".into()),
+            allow: None,
+            deny: None,
+        };
+        let id = session_id(&mcp.session_open(&owner(), fetch_open).await.unwrap());
+        let mut render = request_p(&id, None, format!("{}/page", srv.base));
+        render.mode = Some("render".into());
+        let err = mcp.request(&owner(), render).await.unwrap_err();
+        assert!(
+            err.contains("render mode is not available on the HTTP request kernel"),
+            "{err}"
+        );
+        assert!(srv.seen.lock().unwrap().is_empty());
+
+        let mut auto = request_p(&id, None, format!("{}/shell", srv.base));
+        auto.mode = Some("auto".into());
+        let res = resource_json(&mcp.request(&owner(), auto).await.unwrap());
+        assert_eq!(res["needsRender"], true);
+        assert_eq!(
+            srv.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path == "/shell")
+                .count(),
+            1
+        );
+        let _ = m;
+    }
+
     #[tokio::test]
     async fn k2_session_request_uses_jar_and_never_leaks_secrets_or_bypasses_read_policy() {
         let srv = crate::request::test_server::start().await;

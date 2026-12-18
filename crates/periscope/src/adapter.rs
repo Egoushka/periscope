@@ -1,6 +1,7 @@
 //! The seam over `periscope-driver` (real engines) and the fetch tier.
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use periscope_driver::{
@@ -8,7 +9,7 @@ use periscope_driver::{
 };
 use tokio::sync::Mutex;
 
-use crate::driver_seam::{ContextHost, DriverResult, InputEvent, PageDriver};
+use crate::driver_seam::{ContextHost, DriverResult, InputEvent, PageDriver, RenderedPage};
 use crate::fetch::{FetchLimits, FetchPage};
 use crate::netpolicy::{NetGuard, NetPolicy};
 use crate::registry::{Engine, Registry};
@@ -257,6 +258,41 @@ impl PageDriver for DriverPage {
             *cast = Some(self.page.screencast().await?);
         }
         Ok(cast.as_mut().unwrap().next().await.map(|f| f.jpeg))
+    }
+    async fn render_page(&self, url: &str) -> DriverResult<RenderedPage> {
+        let nav = self.page.goto_with_response(url).await?;
+        match self.page.wait_network_idle(Duration::from_secs(10)).await {
+            Ok(()) | Err(Error::Timeout(_)) => {}
+            Err(e) => return Err(e),
+        }
+        let html = self
+            .page
+            .evaluate(
+                "document.documentElement ? document.documentElement.outerHTML : (document.body ? document.body.outerHTML : '')",
+            )
+            .await?
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let cur = self.page.url().await.unwrap_or_else(|_| url.to_string());
+        let (status, content_type, headers) = match nav {
+            Some(r) => {
+                let ct = r
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, v)| v.clone());
+                (r.status, ct, r.headers)
+            }
+            None => (200, Some("text/html".to_string()), Vec::new()),
+        };
+        Ok(RenderedPage {
+            url: if cur.is_empty() { url.to_string() } else { cur },
+            status,
+            content_type,
+            html,
+            headers,
+        })
     }
 }
 

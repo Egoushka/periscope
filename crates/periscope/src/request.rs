@@ -365,6 +365,10 @@ pub struct Resource {
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needs_render: Option<bool>,
+    /// Internal: the response is an HTML login/card/one-time-code step that needs a person.
+    /// Never serialized; used only to pick the render/hand-off transport in auto mode.
+    #[serde(skip)]
+    pub(crate) needs_person: bool,
     /// Response cache hints stay internal to the scope cache and are never serialized to agents.
     #[serde(skip)]
     pub(crate) last_modified: Option<String>,
@@ -455,6 +459,12 @@ pub enum RequestError {
     UnknownCredential(String),
     #[error("render mode is not available on the HTTP request kernel")]
     RenderUnavailable,
+    #[error(
+        "render mode supports only GET requests without caller headers, body or auth references"
+    )]
+    RenderOptions,
+    #[error("the page still needs a person after hand-back")]
+    NeedsPerson,
     #[error("invalid header: {0}")]
     InvalidHeader(String),
     #[error("invalid request method: {0}")]
@@ -701,6 +711,74 @@ impl GuardCell {
     }
 }
 
+/// Parse and normalize a caller URL: http(s) only, no user info, fragment removed.
+pub(crate) fn parse_request_url(raw: &str) -> Result<Url, RequestError> {
+    let mut url = Url::parse(raw).map_err(|_| RequestError::BadUrl("invalid url".into()))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(RequestError::Scheme);
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(RequestError::BadUrl(
+            "user info in a URL is not allowed".into(),
+        ));
+    }
+    url.set_fragment(None);
+    Ok(url)
+}
+
+/// Network-boundary and session domain-policy check for one hop of a rendered navigation.
+pub(crate) fn check_request_hop(
+    guard: &NetGuard,
+    scope: &RequestScope,
+    url: &Url,
+) -> Result<(), RequestError> {
+    guard
+        .check_request(url.as_str())
+        .map_err(RequestError::Refused)?;
+    scope
+        .net
+        .check_lists(url.as_str())
+        .map_err(RequestError::BlockedByPolicy)?;
+    Ok(())
+}
+
+fn push_secret<'a>(out: &mut Vec<&'a str>, value: &'a str) {
+    if !value.is_empty() && !out.contains(&value) {
+        out.push(value);
+    }
+}
+
+fn push_credential_secret<'a>(out: &mut Vec<&'a str>, value: &'a str) {
+    push_secret(out, value);
+    if let Some((_, tail)) = value.split_once(' ') {
+        if tail.len() >= 4 {
+            push_secret(out, tail);
+        }
+    }
+}
+
+fn scope_secrets<'a>(scope: &'a RequestScope, credential: Option<&'a Credential>) -> Vec<&'a str> {
+    let mut secrets = Vec::new();
+    for c in &scope.cookies {
+        push_secret(&mut secrets, &c.value);
+    }
+    if let Some(c) = credential {
+        push_credential_secret(&mut secrets, &c.value);
+    }
+    secrets
+}
+
+fn all_scope_secrets<'a>(scope: &'a RequestScope) -> Vec<&'a str> {
+    let mut secrets = Vec::new();
+    for c in &scope.cookies {
+        push_secret(&mut secrets, &c.value);
+    }
+    for c in scope.credentials.values() {
+        push_credential_secret(&mut secrets, &c.value);
+    }
+    secrets
+}
+
 struct KernelResolver {
     guard: GuardCell,
     resolver: TokioResolver,
@@ -781,17 +859,7 @@ impl Kernel {
         if is_write && scope.policy == Policy::Read {
             return Err(RequestError::ReadOnly);
         }
-        let mut url =
-            Url::parse(&req.url).map_err(|_| RequestError::BadUrl("invalid url".into()))?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(RequestError::Scheme);
-        }
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err(RequestError::BadUrl(
-                "user info in a URL is not allowed".into(),
-            ));
-        }
-        url.set_fragment(None);
+        let url = parse_request_url(&req.url)?;
 
         // Resolve the credential reference before any network work, so a bad reference is a named
         // error and never falls through to an unauthenticated request.
@@ -917,22 +985,7 @@ impl Kernel {
             }
         }
 
-        let mut secrets: Vec<&str> = scope
-            .cookies
-            .iter()
-            .filter(|c| !c.value.is_empty())
-            .map(|c| c.value.as_str())
-            .collect();
-        if let Some(c) = credential {
-            if !c.value.is_empty() {
-                secrets.push(c.value.as_str());
-                if let Some((_, tail)) = c.value.split_once(' ') {
-                    if tail.len() >= 4 && !secrets.contains(&tail) {
-                        secrets.push(tail);
-                    }
-                }
-            }
-        }
+        let secrets = scope_secrets(scope, credential);
         scrub_resource(&mut resource, &secrets);
         Ok(resource)
     }
@@ -1073,14 +1126,7 @@ impl Kernel {
 
     fn check_hop(&self, url: &Url, scope: &RequestScope) -> Result<(), RequestError> {
         let guard = self.guard.snapshot();
-        guard
-            .check_request(url.as_str())
-            .map_err(RequestError::Refused)?;
-        scope
-            .net
-            .check_lists(url.as_str())
-            .map_err(RequestError::BlockedByPolicy)?;
-        Ok(())
+        check_request_hop(&guard, scope, url)
     }
 }
 
@@ -1781,6 +1827,7 @@ fn parse_feed(bytes: &[u8], final_url: &Url, extract: &Extract) -> Option<Resour
         bytes: bytes.len(),
         truncated: false,
         needs_render: None,
+        needs_person: false,
         last_modified: None,
         cache_control: None,
         vary: None,
@@ -1794,6 +1841,8 @@ fn build_resource(raw: RawResponse, extract: &Extract) -> Result<Resource, Reque
     let mut data: Option<Value> = None;
     let mut links: Vec<ResourceLink> = Vec::new();
     let mut text = String::new();
+    let mut needs_render = false;
+    let mut needs_person = false;
 
     if kind == Kind::Feed {
         if let Some(mut r) = parse_feed(&raw.bytes, &raw.final_url, extract) {
@@ -1813,6 +1862,8 @@ fn build_resource(raw: RawResponse, extract: &Extract) -> Result<Resource, Reque
     match kind {
         Kind::Html => {
             let body = String::from_utf8_lossy(&raw.bytes).into_owned();
+            needs_render = html_needs_render(&body);
+            needs_person = html_needs_person(&body, raw.status);
             let (parsed_title, items) = parse_html(&body, &raw.final_url);
             let readable =
                 dom_smoothie::Readability::new(body.clone(), Some(raw.final_url.as_str()), None)
@@ -1901,7 +1952,12 @@ fn build_resource(raw: RawResponse, extract: &Extract) -> Result<Resource, Reque
         }
         Kind::Feed | Kind::Error => {}
     }
-    finish(raw, kind, title, data, links, text)
+    let mut resource = finish(raw, kind, title, data, links, text)?;
+    if needs_render {
+        resource.needs_render = Some(true);
+    }
+    resource.needs_person = needs_person;
+    Ok(resource)
 }
 
 fn finish(
@@ -1929,10 +1985,429 @@ fn finish(
         bytes: raw.bytes.len(),
         truncated: false,
         needs_render: None,
+        needs_person: false,
         last_modified: raw.last_modified,
         cache_control: raw.cache_control,
         vary: raw.vary,
     })
+}
+
+/// True when a raw HTML body is a JavaScript shell: it has a `<noscript>` hint, or after removing
+/// script/style/template/noscript blocks its body has no visible text or media elements.
+pub(crate) fn html_needs_render(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    if lower.contains("<noscript") {
+        return true;
+    }
+    let (start, end) = if let Some(b) = lower.find("<body") {
+        let s = lower[b..]
+            .find('>')
+            .map(|i| b + i + 1)
+            .unwrap_or(html.len());
+        let e = lower[s..]
+            .find("</body")
+            .map(|i| s + i)
+            .unwrap_or(html.len());
+        (s, e)
+    } else {
+        (0, html.len())
+    };
+    let stripped = strip_html_blocks(&lower, html, start, end);
+    let stripped_lower = stripped.to_ascii_lowercase();
+    if [
+        "<img", "<svg", "<canvas", "<video", "<iframe", "<object", "<embed",
+    ]
+    .iter()
+    .any(|tag| stripped_lower.contains(tag))
+    {
+        return false;
+    }
+    let mut text = String::new();
+    let mut in_tag = false;
+    for c in stripped.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => text.push(c),
+            _ => {}
+        }
+    }
+    text.chars().all(|c| c.is_whitespace())
+}
+
+fn strip_html_blocks(lower: &str, html: &str, start: usize, end: usize) -> String {
+    let mut out = String::new();
+    let mut i = start;
+    while i < end {
+        if lower[i..end].starts_with("<!--") {
+            if let Some(k) = lower[i + 4..end].find("-->") {
+                i += 4 + k + 3;
+                continue;
+            }
+            break;
+        }
+        let mut skipped = false;
+        for tag in ["script", "style", "template", "noscript"] {
+            let needle = format!("<{tag}");
+            if lower[i..end].starts_with(&needle) {
+                let after = i + needle.len();
+                let boundary = after >= lower.len()
+                    || matches!(
+                        lower.as_bytes()[after],
+                        b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/'
+                    );
+                if boundary {
+                    let close = format!("</{tag}");
+                    if let Some(k) = lower[after..end].find(&close) {
+                        let after_close = after + k + close.len();
+                        i = lower[after_close..end]
+                            .find('>')
+                            .map(|x| after_close + x + 1)
+                            .unwrap_or(after_close);
+                    } else {
+                        i = end;
+                    }
+                    skipped = true;
+                    break;
+                }
+            }
+        }
+        if skipped {
+            continue;
+        }
+        let Some(ch) = html[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn normalized_field_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    let mut prev_lower = false;
+    for c in name.chars() {
+        if c.is_ascii_uppercase() && prev_lower {
+            out.push(' ');
+        }
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(' ');
+        }
+        prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+    }
+    out
+}
+
+fn sensitive_field_name(name: &str) -> bool {
+    let normalized = normalized_field_name(name);
+    if [
+        "one time code",
+        "credit card",
+        "card number",
+        "security code",
+        "verification code",
+    ]
+    .iter()
+    .any(|p| normalized.contains(p))
+    {
+        return true;
+    }
+    normalized.split_whitespace().any(|w| {
+        matches!(
+            w,
+            "password"
+                | "passwd"
+                | "passcode"
+                | "otp"
+                | "otpcode"
+                | "totp"
+                | "2fa"
+                | "mfa"
+                | "cvc"
+                | "cvv"
+                | "ccnum"
+                | "ccnumber"
+                | "cardnumber"
+                | "card"
+                | "pin"
+        ) || (w.starts_with("password") && w.len() <= 32)
+            || (w.starts_with("passcode") && w.len() <= 32)
+            || (w.starts_with("cardnumber") && w.len() <= 32)
+    })
+}
+
+fn attr_lower(attrs: &[(String, String)], key: &str) -> String {
+    attrs
+        .iter()
+        .find(|(n, _)| n == key)
+        .map(|(_, v)| v.trim().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// True when an input element is a field a person, not the agent, must fill (password/card/OTP).
+fn input_is_sensitive(attrs: &[(String, String)]) -> bool {
+    let ty = attr_lower(attrs, "type");
+    let auto = attr_lower(attrs, "autocomplete");
+    let name = format!("{} {}", attr_lower(attrs, "name"), attr_lower(attrs, "id"));
+    ty == "password"
+        || auto.contains("password")
+        || auto.contains("cc-number")
+        || auto.contains("cc-csc")
+        || auto.contains("cc-exp")
+        || auto.contains("one-time-code")
+        || sensitive_field_name(&name)
+}
+
+/// True when an HTML page is a sign-in/card/one-time-code/captcha step that a person must complete.
+pub(crate) fn html_needs_person(html: &str, status: u16) -> bool {
+    if matches!(status, 401 | 403) {
+        return true;
+    }
+    for attrs in html_tag_attrs(html, "input") {
+        if input_is_sensitive(&attrs) {
+            return true;
+        }
+    }
+    let lower = html.to_ascii_lowercase();
+    [
+        "g-recaptcha",
+        "h-captcha",
+        "cf-turnstile",
+        "recaptcha/api",
+        "hcaptcha.com",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Replace the value attribute of sensitive input tags in rendered HTML with a fixed hidden marker.
+fn mask_value_in_tag(tag: &str) -> String {
+    let bytes = tag.as_bytes();
+    let lower = tag.to_ascii_lowercase();
+    let mut k = 1usize;
+    while k < bytes.len() && !bytes[k].is_ascii_whitespace() && bytes[k] != b'>' && bytes[k] != b'/'
+    {
+        k += 1;
+    }
+    let mut out = String::with_capacity(tag.len());
+    let mut last = 0usize;
+    let mut replaced = false;
+    while k < bytes.len() {
+        while k < bytes.len() && (bytes[k].is_ascii_whitespace() || bytes[k] == b'/') {
+            k += 1;
+        }
+        if k >= bytes.len() || bytes[k] == b'>' {
+            break;
+        }
+        let ns = k;
+        while k < bytes.len()
+            && !bytes[k].is_ascii_whitespace()
+            && bytes[k] != b'='
+            && bytes[k] != b'/'
+            && bytes[k] != b'>'
+        {
+            k += 1;
+        }
+        let name = &lower[ns..k];
+        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        if k < bytes.len() && bytes[k] == b'=' {
+            k += 1;
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            let vs = k;
+            if k < bytes.len() && (bytes[k] == b'"' || bytes[k] == b'\'') {
+                let q = bytes[k];
+                k += 1;
+                while k < bytes.len() && bytes[k] != q {
+                    k += 1;
+                }
+                if k < bytes.len() {
+                    k += 1;
+                }
+            } else {
+                while k < bytes.len()
+                    && !bytes[k].is_ascii_whitespace()
+                    && bytes[k] != b'>'
+                    && bytes[k] != b'/'
+                {
+                    k += 1;
+                }
+            }
+            if name == "value" {
+                out.push_str(&tag[last..vs]);
+                out.push_str("\"[value-hidden]\"");
+                last = k;
+                replaced = true;
+            }
+        }
+    }
+    if !replaced {
+        return tag.to_string();
+    }
+    out.push_str(&tag[last..]);
+    out
+}
+
+fn mask_input_tags(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while let Some(rel) = lower[i..].find("<input") {
+        let start = i + rel;
+        let after = start + "<input".len();
+        if after < bytes.len()
+            && !bytes[after].is_ascii_whitespace()
+            && bytes[after] != b'>'
+            && bytes[after] != b'/'
+        {
+            i = after;
+            continue;
+        }
+        let mut j = after;
+        let mut quote: Option<u8> = None;
+        let mut end = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => {
+                    end = Some(j);
+                    break;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        let Some(end) = end else { break };
+        let tag = &html[start..=end];
+        let attrs = html_tag_attrs(tag, "input").pop().unwrap_or_default();
+        out.push_str(&html[cursor..start]);
+        if input_is_sensitive(&attrs) {
+            out.push_str(&mask_value_in_tag(tag));
+        } else {
+            out.push_str(tag);
+        }
+        cursor = end + 1;
+        i = end + 1;
+    }
+    out.push_str(&html[cursor..]);
+    out
+}
+
+fn mask_textarea_tags(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while let Some(rel) = lower[i..].find("<textarea") {
+        let start = i + rel;
+        let after = start + "<textarea".len();
+        if after < bytes.len()
+            && !bytes[after].is_ascii_whitespace()
+            && bytes[after] != b'>'
+            && bytes[after] != b'/'
+        {
+            i = after;
+            continue;
+        }
+        let Some(end_rel) = lower[after..].find('>') else {
+            break;
+        };
+        let end = after + end_rel;
+        let tag = &html[start..=end];
+        let attrs = html_tag_attrs(tag, "textarea").pop().unwrap_or_default();
+        if input_is_sensitive(&attrs) {
+            let Some(close_rel) = lower[end..].find("</textarea") else {
+                i = end + 1;
+                continue;
+            };
+            let close = end + close_rel;
+            out.push_str(&html[cursor..=end]);
+            out.push_str("[value-hidden]");
+            cursor = close;
+            i = close;
+        } else {
+            i = end + 1;
+        }
+    }
+    out.push_str(&html[cursor..]);
+    out
+}
+
+fn mask_sensitive_html(html: &str) -> String {
+    mask_textarea_tags(&mask_input_tags(html))
+}
+
+/// Whether a rendered document is still a login/card/OTP/captcha step.
+pub(crate) fn rendered_needs_person(rendered: &crate::driver_seam::RenderedPage) -> bool {
+    if matches!(rendered.status, 401 | 403) {
+        return true;
+    }
+    let fallback = Url::parse("http://invalid.local/").ok();
+    let parsed = Url::parse(&rendered.url).ok();
+    let Some(url) = parsed.as_ref().or(fallback.as_ref()) else {
+        return false;
+    };
+    if classify(
+        rendered.content_type.as_deref(),
+        url,
+        rendered.html.as_bytes(),
+    ) != Kind::Html
+    {
+        return false;
+    }
+    html_needs_person(&rendered.html, rendered.status)
+}
+
+/// Turn a browser-rendered DOM into a typed resource through the same extractor and redaction
+/// pass as HTTP responses. The caller's cookies and every vault credential in the scope are
+/// scrubbed from the result.
+pub(crate) fn rendered_resource(
+    requested_url: &str,
+    rendered: &crate::driver_seam::RenderedPage,
+    extract: &Extract,
+    scope: &RequestScope,
+) -> Result<Resource, RequestError> {
+    let requested = parse_request_url(requested_url)?;
+    let final_url = Url::parse(&rendered.url).unwrap_or_else(|_| requested.clone());
+    let header = |name: &str| -> Option<String> {
+        rendered
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let masked_html = mask_sensitive_html(&rendered.html);
+    let raw = RawResponse {
+        requested_url: requested,
+        final_url,
+        status: rendered.status,
+        content_type: rendered.content_type.clone(),
+        etag: header("etag"),
+        last_modified: header("last-modified"),
+        cache_control: header("cache-control"),
+        vary: header("vary"),
+        link_header: header("link"),
+        bytes: masked_html.into_bytes(),
+    };
+    let mut resource = build_resource(raw, extract)?;
+    resource.needs_render = None;
+    resource.needs_person = false;
+    let secrets = all_scope_secrets(scope);
+    scrub_resource(&mut resource, &secrets);
+    Ok(resource)
 }
 
 fn scrub_str(s: &mut String, secrets: &[&str]) {
@@ -2096,6 +2571,11 @@ pub(crate) mod test_server {
                 .unwrap()
         };
         match path.as_str() {
+            "/shell" => text_response(
+                StatusCode::OK,
+                "text/html; charset=utf-8",
+                r#"<!doctype html><html><head><title>Shell</title><script>window.__app = 1;</script></head><body><div id="root"></div><noscript>Enable JavaScript</noscript></body></html>"#.into(),
+            ),
             "/page" => text_response(
                 StatusCode::OK,
                 "text/html; charset=utf-8",
@@ -2825,5 +3305,106 @@ mod tests {
             ),
             Kind::Binary
         );
+    }
+
+    #[test]
+    fn k5_detects_shells_and_person_steps() {
+        assert!(html_needs_render(
+            r#"<!doctype html><html><body><div id="root"></div><script>boot()</script></body></html>"#
+        ));
+        assert!(html_needs_render(
+            r#"<html><body><div id="root"></div><noscript>Enable JS</noscript></body></html>"#
+        ));
+        assert!(!html_needs_render(
+            r#"<html><body><h1>Server rendered</h1><p>Text.</p></body></html>"#
+        ));
+
+        assert!(html_needs_person(
+            r#"<form><input type="password" name="pw"></form>"#,
+            200
+        ));
+        assert!(html_needs_person(
+            r#"<form><input autocomplete="cc-number" name="digits"></form>"#,
+            200
+        ));
+        assert!(html_needs_person(
+            r#"<form><input name="otpCode" type="text"></form>"#,
+            200
+        ));
+        assert!(html_needs_person(
+            r#"<form><input name="cvv" type="text"></form>"#,
+            200
+        ));
+        assert!(html_needs_person(r#"<div class="g-recaptcha"></div>"#, 200));
+        assert!(html_needs_person("<p>no form</p>", 401));
+        assert!(html_needs_person("<p>no form</p>", 403));
+        assert!(!html_needs_person(
+            r#"<form><input name="q" type="search"><button>Search</button></form>"#,
+            200
+        ));
+
+        let login = crate::driver_seam::RenderedPage {
+            url: "https://site.test/login".into(),
+            status: 200,
+            content_type: Some("text/html".into()),
+            html: r#"<form><input type="password" name="password"></form>"#.into(),
+            headers: vec![],
+        };
+        assert!(rendered_needs_person(&login));
+        assert!(rendered_needs_person(&crate::driver_seam::RenderedPage {
+            url: "https://site.test/x".into(),
+            status: 403,
+            content_type: Some("text/html".into()),
+            html: "<p>No</p>".into(),
+            headers: vec![],
+        }));
+        assert!(!rendered_needs_person(&crate::driver_seam::RenderedPage {
+            url: "https://site.test/app".into(),
+            status: 200,
+            content_type: Some("text/html".into()),
+            html: "<h1>App</h1><p>Welcome back.</p>".into(),
+            headers: vec![],
+        }));
+    }
+
+    #[test]
+    fn k5_rendered_resource_masks_sensitive_values_and_scrubs_scope_secrets() {
+        let guard = local_guard();
+        let mut sc = scope(guard);
+        sc.cookies.push(cookie("sid", "cookie-secret", "site.test"));
+        let rendered = crate::driver_seam::RenderedPage {
+            url: "https://site.test/app?token=abc#frag".into(),
+            status: 200,
+            content_type: Some("text/html; charset=utf-8".into()),
+            html: r#"<!doctype html><html><head><title>Account</title></head><body><main><h1>Account home</h1><p>Welcome back to your account, cookie-secret.</p><input type="password" name="password" value="hunter2"><textarea name="otp">123456</textarea></main></body></html>"#.into(),
+            headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+        };
+        let as_html =
+            rendered_resource("https://site.test/app", &rendered, &Extract::Html, &sc).unwrap();
+        assert_eq!(as_html.kind, Kind::Html);
+        assert_eq!(as_html.status, 200);
+        assert!(as_html.needs_render.is_none());
+        assert!(!as_html.needs_person);
+        assert!(as_html.text.contains("[value-hidden]"), "{}", as_html.text);
+        for secret in ["hunter2", "123456", "cookie-secret"] {
+            assert!(
+                !as_html.text.contains(secret),
+                "leaked {secret}: {}",
+                as_html.text
+            );
+        }
+        assert!(as_html.text.contains("REDACTED"), "{}", as_html.text);
+
+        let as_text =
+            rendered_resource("https://site.test/app", &rendered, &Extract::Text, &sc).unwrap();
+        assert!(as_text.text.contains("Account home"), "{}", as_text.text);
+        for secret in ["hunter2", "123456", "cookie-secret"] {
+            assert!(
+                !as_text.text.contains(secret),
+                "leaked {secret}: {}",
+                as_text.text
+            );
+        }
+        assert!(as_text.text.contains("REDACTED"), "{}", as_text.text);
     }
 }

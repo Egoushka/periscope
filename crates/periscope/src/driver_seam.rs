@@ -26,6 +26,11 @@ pub trait PageDriver: Send + Sync {
     async fn snapshot_text(&self) -> DriverResult<String> {
         Ok(self.snapshot().await?.text())
     }
+    /// Navigate this session's page to `url`, wait for a bounded network-idle quiet period and
+    /// return the rendered DOM. Engines without a browser (the fetch tier) keep the refusal.
+    async fn render_page(&self, _url: &str) -> DriverResult<RenderedPage> {
+        Err(Error::Unsupported("this engine cannot render pages".into()))
+    }
     /// Cookies and storage of this page's context, for saving a profile.
     async fn export_state(&self) -> DriverResult<StorageState> {
         Err(Error::Unsupported(
@@ -50,6 +55,19 @@ pub trait PageDriver: Send + Sync {
     async fn next_frame(&self) -> DriverResult<Option<Vec<u8>>> {
         Err(Error::Unsupported("this engine has no screencast".into()))
     }
+}
+
+/// A page after navigation, script execution and a bounded network-idle wait.
+#[derive(Debug, Clone, Default)]
+pub struct RenderedPage {
+    /// Final URL after redirects, as the browser reports it.
+    pub url: String,
+    pub status: u16,
+    pub content_type: Option<String>,
+    /// Serialized rendered DOM (`documentElement.outerHTML`).
+    pub html: String,
+    /// Response headers as name/value pairs (lower-case names from the driver).
+    pub headers: Vec<(String, String)>,
 }
 
 /// Client input on the live socket (contract: click|move|down|up|key|text|scroll).
@@ -164,9 +182,42 @@ pub async fn guarded_fill(
 
 #[cfg(test)]
 pub mod fake {
-    use std::sync::Mutex;
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    /// Scripted responses for `render_page`, keyed by requested URL. When a URL has several queued
+    /// responses they are handed out in order; a single response repeats. Calls are recorded for tests.
+    #[derive(Default, Debug)]
+    pub struct RenderPlan {
+        responses: HashMap<String, VecDeque<RenderedPage>>,
+        pub calls: Vec<String>,
+    }
+
+    impl RenderPlan {
+        pub fn set(&mut self, requested: &str, rendered: RenderedPage) {
+            self.responses
+                .insert(requested.to_string(), VecDeque::from([rendered]));
+        }
+
+        pub fn push(&mut self, requested: &str, rendered: RenderedPage) {
+            self.responses
+                .entry(requested.to_string())
+                .or_default()
+                .push_back(rendered);
+        }
+
+        fn next(&mut self, requested: &str) -> Option<RenderedPage> {
+            self.calls.push(requested.to_string());
+            let q = self.responses.get_mut(requested)?;
+            if q.len() > 1 {
+                q.pop_front()
+            } else {
+                q.front().cloned()
+            }
+        }
+    }
 
     /// Records writes; snapshot is whatever the test set.
     #[derive(Default)]
@@ -177,7 +228,10 @@ pub mod fake {
         pub net: Mutex<Option<std::sync::Arc<NetPolicy>>>,
         pub blocked: Mutex<Vec<String>>,
         /// Cookies/storage a browser context would report for this page; empty by default.
-        pub state: Mutex<StorageState>,
+        /// Shared with tests that need to change login state after a hand-off.
+        pub state: Arc<Mutex<StorageState>>,
+        /// Scripted rendered responses; `None` keeps the no-renderer refusal.
+        pub render_plan: Option<Arc<Mutex<RenderPlan>>>,
     }
 
     #[async_trait]
@@ -232,6 +286,28 @@ pub mod fake {
         async fn set_net_policy(&self, p: std::sync::Arc<NetPolicy>) -> DriverResult<()> {
             *self.net.lock().unwrap() = Some(p);
             Ok(())
+        }
+        async fn render_page(&self, url: &str) -> DriverResult<RenderedPage> {
+            if let Some(p) = self.net.lock().unwrap().as_ref() {
+                if let Err(why) = p.check(url) {
+                    self.blocked.lock().unwrap().push(url.to_string());
+                    return Err(Error::Protocol {
+                        code: None,
+                        message: format!("net::ERR_BLOCKED_BY_CLIENT ({why})"),
+                    });
+                }
+            }
+            self.writes.lock().unwrap().push(format!("render {url}"));
+            let Some(plan) = &self.render_plan else {
+                return Err(Error::Unsupported("this engine cannot render pages".into()));
+            };
+            let rendered = plan
+                .lock()
+                .unwrap()
+                .next(url)
+                .ok_or_else(|| Error::Unsupported("this engine cannot render pages".into()))?;
+            self.snapshot.lock().unwrap().url = rendered.url.clone();
+            Ok(rendered)
         }
         fn take_blocked(&self) -> Vec<String> {
             std::mem::take(&mut self.blocked.lock().unwrap())

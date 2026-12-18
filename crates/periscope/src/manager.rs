@@ -18,7 +18,7 @@ use crate::netpolicy::{NetGuard, NetPolicy};
 use crate::people;
 use crate::profiles::{ProfileError, ProfileInfo, ProfileStore};
 use crate::registry::{CostBook, Driver, Engine, EngineInfo, Registry, Tier};
-use crate::request::{Credential, Kernel, Request, RequestError, RequestScope, Resource};
+use crate::request::{Credential, Kernel, Mode, Request, RequestError, RequestScope, Resource};
 use crate::safety::Policy;
 use crate::search::{SearchResult, SearchSource};
 use crate::util;
@@ -222,6 +222,8 @@ struct Session {
     acted_on: Vec<String>,
     /// The person took control without the agent asking.
     unasked: bool,
+    /// Serializes rendered transports on this session's one page.
+    render_lock: Arc<tokio::sync::Mutex<()>>,
     viewers: Arc<AtomicUsize>,
     released: Arc<Notify>,
     events: broadcast::Sender<Value>,
@@ -278,8 +280,42 @@ pub struct Manager {
     inflight: std::sync::Mutex<HashMap<String, Arc<Flight>>>,
     /// Per-session request count and upstream response bytes against the configured budgets.
     budgets: std::sync::Mutex<HashMap<String, BudgetUsage>>,
+    /// Pending render/hand-off continuations keyed by an opaque per-request token. Dropped with the session.
+    continuations: std::sync::Mutex<HashMap<String, Continuation>>,
     /// People an admin has switched off: no new session for them, checked under the same lock that closes theirs.
     barred: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+/// A request paused for a person: only this descriptor resumes under its token.
+struct Continuation {
+    session: String,
+    request: Request,
+}
+
+struct ContinuationGuard<'a> {
+    manager: &'a Manager,
+    token: String,
+}
+
+impl Drop for ContinuationGuard<'_> {
+    fn drop(&mut self) {
+        self.manager
+            .continuations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.token);
+    }
+}
+
+fn renderable_request(req: &Request) -> bool {
+    req.method.trim().eq_ignore_ascii_case("GET")
+        && req.body.is_none()
+        && req.auth.is_none()
+        && req.headers.is_empty()
+}
+
+fn withheld_error() -> ManagerError {
+    ManagerError::Conflict("that address is withheld from you after a hand-off".into())
 }
 
 /// A cached GET resource plus when it may be served without revalidation (`None` = stale now).
@@ -494,6 +530,7 @@ impl Manager {
             resource_cache: Default::default(),
             inflight: Default::default(),
             budgets: Default::default(),
+            continuations: Default::default(),
             probed: Default::default(),
             notify_url: None,
             public_url: None,
@@ -564,7 +601,13 @@ impl Manager {
             .unwrap_or_else(|e| e.into_inner())
             .keys()
             .any(|k| k.starts_with(&prefix));
-        cached || budgeted || flying
+        let continuing = self
+            .continuations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|c| c.session == id);
+        cached || budgeted || flying || continuing
     }
 
     /// Adds `bytes` to the session's running total for the page at `url` (a new URL starts a new
@@ -607,8 +650,16 @@ impl Manager {
         who: &Who,
         id: &str,
         block_url: Option<&str>,
-    ) -> Result<(Arc<dyn PageDriver>, RequestScope), ManagerError> {
-        let (page, policy, net) = {
+    ) -> Result<
+        (
+            Arc<dyn PageDriver>,
+            RequestScope,
+            Engine,
+            Arc<tokio::sync::Mutex<()>>,
+        ),
+        ManagerError,
+    > {
+        let (page, policy, net, engine, render_lock) = {
             let sessions = self.sessions.lock().await;
             let s = visible(&sessions, id, who)?;
             if !s.handoff.agent_may_act() {
@@ -619,12 +670,16 @@ impl Manager {
             }
             if let Some(url) = block_url {
                 if s.blocks.is_blocked(url) {
-                    return Err(ManagerError::Conflict(
-                        "that address is withheld from you after a hand-off".into(),
-                    ));
+                    return Err(withheld_error());
                 }
             }
-            (s.page.clone(), s.policy, s.net.clone())
+            (
+                s.page.clone(),
+                s.policy,
+                s.net.clone(),
+                s.engine,
+                s.render_lock.clone(),
+            )
         };
         let state = page.export_state().await.ok();
         let cookies = state.map(|s| s.cookies).unwrap_or_default();
@@ -639,14 +694,16 @@ impl Manager {
             .with_policy(policy)
             .with_cookies(cookies);
         scope.credentials = credentials;
-        Ok((page, scope))
+        Ok((page, scope, engine, render_lock))
     }
 
     /// One request on the session's behalf: same cookie jar, domain policy and write policy as the page.
     /// The session must belong to the caller, the agent must be driving, and withheld targets are refused.
-    /// Successful GETs are cached per session (keyed by the jar/credentials so two persons never share),
+    /// HTTP GETs are cached per session (keyed by the jar/credentials so two persons never share),
     /// stale entries revalidate with validators, concurrent identical calls share one upstream request,
-    /// and every session has named request-count and response-byte budgets.
+    /// and every session has named request-count and response-byte budgets. `auto` escalates a shell
+    /// or login step to the session's rendered page; `render` runs the session page directly and
+    /// pauses for a person when the page asks for a password, card, one-time code or captcha.
     pub async fn request(
         &self,
         who: &Who,
@@ -661,16 +718,331 @@ impl Manager {
             target.clone()
         };
         let method = crate::request::audit_method(&req.method);
-        let (_page, scope) = self.session_scope(who, id, Some(&req.url)).await?;
+        let (page, scope, engine, render_lock) =
+            self.session_scope(who, id, Some(&req.url)).await?;
         let result = match self.charge_request(id) {
-            Err(err) => Err(err),
-            Ok(()) => match request_cache_key(&req, &scope) {
-                Some(key) => self.request_cached(id, &key, req, &scope).await,
-                None => self.request_uncached(id, req, &scope).await,
+            Err(err) => Err(ManagerError::Request(err)),
+            Ok(()) => match req.mode {
+                Mode::Http => self
+                    .request_http(id, req, &scope)
+                    .await
+                    .map_err(ManagerError::Request),
+                Mode::Auto => {
+                    self.request_auto(who, id, actor, req, page, scope, engine, render_lock)
+                        .await
+                }
+                Mode::Render => {
+                    self.request_render(who, id, actor, req, page, scope, engine, render_lock)
+                        .await
+                }
             },
         };
         self.finish_request(id, actor, &method, &target, &refused_target, result)
             .await
+    }
+
+    async fn request_http(
+        &self,
+        id: &str,
+        req: Request,
+        scope: &RequestScope,
+    ) -> Result<Resource, RequestError> {
+        match request_cache_key(&req, scope) {
+            Some(key) => self.request_cached(id, &key, req, scope).await,
+            None => self.request_uncached(id, req, scope).await,
+        }
+    }
+
+    async fn request_auto(
+        &self,
+        who: &Who,
+        id: &str,
+        actor: &str,
+        req: Request,
+        page: Arc<dyn PageDriver>,
+        scope: RequestScope,
+        engine: Engine,
+        render_lock: Arc<tokio::sync::Mutex<()>>,
+    ) -> Result<Resource, ManagerError> {
+        let key = request_cache_key(&req, &scope);
+        let resource = match &key {
+            Some(k) => self
+                .request_cached(id, k, req.clone(), &scope)
+                .await
+                .map_err(ManagerError::Request)?,
+            None => self
+                .request_uncached(id, req.clone(), &scope)
+                .await
+                .map_err(ManagerError::Request)?,
+        };
+        if engine.tier() == Tier::Fetch {
+            return Ok(resource);
+        }
+        let escalate = resource.needs_render == Some(true) || resource.needs_person;
+        if !escalate || !renderable_request(&req) {
+            return Ok(resource);
+        }
+        let _lock = render_lock.lock().await;
+        if let Some(k) = &key {
+            if let Some(mut hit) = self.fresh_cache_hit(id, k) {
+                if hit.needs_render != Some(true) && !hit.needs_person {
+                    hit.from_cache = true;
+                    return Ok(hit);
+                }
+            }
+        }
+        let (rendered, fresh_scope) = match self
+            .render_transport(who, id, actor, &req, page, &scope, engine)
+            .await
+        {
+            Ok(v) => v,
+            Err(ManagerError::Request(RequestError::RenderUnavailable)) => return Ok(resource),
+            Err(e) => return Err(e),
+        };
+        self.store_rendered(id, &req, key.as_deref(), &fresh_scope, &rendered);
+        Ok(rendered)
+    }
+
+    async fn request_render(
+        &self,
+        who: &Who,
+        id: &str,
+        actor: &str,
+        req: Request,
+        page: Arc<dyn PageDriver>,
+        scope: RequestScope,
+        engine: Engine,
+        render_lock: Arc<tokio::sync::Mutex<()>>,
+    ) -> Result<Resource, ManagerError> {
+        if engine.tier() == Tier::Fetch {
+            return Err(ManagerError::Request(RequestError::RenderUnavailable));
+        }
+        if !renderable_request(&req) {
+            return Err(ManagerError::Request(RequestError::RenderOptions));
+        }
+        let key = request_cache_key(&req, &scope);
+        if let Some(k) = &key {
+            if let Some(mut hit) = self.fresh_cache_hit(id, k) {
+                hit.from_cache = true;
+                return Ok(hit);
+            }
+        }
+        let _lock = render_lock.lock().await;
+        if let Some(k) = &key {
+            if let Some(mut hit) = self.fresh_cache_hit(id, k) {
+                hit.from_cache = true;
+                return Ok(hit);
+            }
+        }
+        let (rendered, fresh_scope) = self
+            .render_transport(who, id, actor, &req, page, &scope, engine)
+            .await?;
+        self.store_rendered(id, &req, key.as_deref(), &fresh_scope, &rendered);
+        Ok(rendered)
+    }
+
+    fn store_rendered(
+        &self,
+        id: &str,
+        req: &Request,
+        old_key: Option<&str>,
+        fresh_scope: &RequestScope,
+        rendered: &Resource,
+    ) {
+        let new_key = request_cache_key(req, fresh_scope);
+        if let (Some(old), Some(new)) = (old_key, new_key.as_deref()) {
+            if old != new {
+                self.remove_cache(id, old);
+            }
+        }
+        if !(200..300).contains(&rendered.status) {
+            return;
+        }
+        let Some(key) = new_key else {
+            return;
+        };
+        if let Some(entry) = cache_entry_from(rendered.clone(), tokio::time::Instant::now()) {
+            self.store_cache(id, &key, entry);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn render_transport(
+        &self,
+        who: &Who,
+        id: &str,
+        actor: &str,
+        req: &Request,
+        page: Arc<dyn PageDriver>,
+        scope: &RequestScope,
+        _engine: Engine,
+    ) -> Result<(Resource, RequestScope), ManagerError> {
+        let requested =
+            crate::request::parse_request_url(&req.url).map_err(ManagerError::Request)?;
+        crate::request::check_request_hop(&self.guard, scope, &requested)
+            .map_err(ManagerError::Request)?;
+        let rendered = self
+            .render_page_checked(id, &page, &req.url, req.limits.timeout)
+            .await?;
+        let final_url =
+            crate::request::parse_request_url(&rendered.url).map_err(ManagerError::Request)?;
+        crate::request::check_request_hop(&self.guard, scope, &final_url)
+            .map_err(ManagerError::Request)?;
+        if self.is_blocked(who, id, &rendered.url).await? {
+            return Err(withheld_error());
+        }
+        let mut active_scope = scope.clone();
+        let rendered = if crate::request::rendered_needs_person(&rendered) {
+            let token = util::random_id(16);
+            self.continuations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    token.clone(),
+                    Continuation {
+                        session: id.to_string(),
+                        request: req.clone(),
+                    },
+                );
+            let _guard = ContinuationGuard {
+                manager: self,
+                token: token.clone(),
+            };
+            self.request_handoff(
+                who,
+                id,
+                "sign in or complete the step on this page",
+                None,
+                actor,
+            )
+            .await?;
+            self.wait_for_handback(id).await?;
+            let cont = self
+                .continuations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&token)
+                .ok_or_else(|| {
+                    ManagerError::Conflict("the request continuation was dropped".into())
+                })?;
+            if cont.session != id
+                || cont.request.url != req.url
+                || cont.request.method != req.method
+                || cont.request.mode != req.mode
+                || cont.request.extract != req.extract
+                || cont.request.headers != req.headers
+                || cont.request.body != req.body
+                || cont.request.auth != req.auth
+            {
+                return Err(ManagerError::Conflict(
+                    "the request continuation did not match".into(),
+                ));
+            }
+            let (_p, fresh_scope, _e, _l) = self.session_scope(who, id, Some(&req.url)).await?;
+            active_scope = fresh_scope;
+            crate::request::check_request_hop(&self.guard, &active_scope, &requested)
+                .map_err(ManagerError::Request)?;
+            let again = self
+                .render_page_checked(id, &page, &req.url, req.limits.timeout)
+                .await?;
+            let again_url =
+                crate::request::parse_request_url(&again.url).map_err(ManagerError::Request)?;
+            crate::request::check_request_hop(&self.guard, &active_scope, &again_url)
+                .map_err(ManagerError::Request)?;
+            if self.is_blocked(who, id, &again.url).await? {
+                return Err(withheld_error());
+            }
+            if crate::request::rendered_needs_person(&again) {
+                return Err(ManagerError::Request(RequestError::NeedsPerson));
+            }
+            again
+        } else {
+            rendered
+        };
+        let resource =
+            crate::request::rendered_resource(&req.url, &rendered, &req.extract, &active_scope)
+                .map_err(ManagerError::Request)?;
+        self.charge_bytes(id, resource.bytes)
+            .map_err(ManagerError::Request)?;
+        Ok((resource, active_scope))
+    }
+
+    async fn render_page_checked(
+        &self,
+        id: &str,
+        page: &Arc<dyn PageDriver>,
+        url: &str,
+        timeout: std::time::Duration,
+    ) -> Result<crate::driver_seam::RenderedPage, ManagerError> {
+        match page.render_page(url).await {
+            Ok(rendered) => {
+                let _ = self.blocked_note(id).await;
+                Ok(rendered)
+            }
+            Err(periscope_driver::Error::Unsupported(_)) => {
+                Err(ManagerError::Request(RequestError::RenderUnavailable))
+            }
+            Err(periscope_driver::Error::Timeout(_)) => {
+                Err(ManagerError::Request(RequestError::Timeout(timeout)))
+            }
+            Err(_) => {
+                let blocked = self.blocked_note(id).await.ok().flatten().is_some();
+                if blocked {
+                    Err(ManagerError::Request(RequestError::BlockedByPolicy(
+                        "the page request was blocked by the session policy".into(),
+                    )))
+                } else {
+                    Err(ManagerError::Request(RequestError::Http(
+                        "the page could not be rendered".into(),
+                    )))
+                }
+            }
+        }
+    }
+
+    async fn wait_for_handback(&self, id: &str) -> Result<(), ManagerError> {
+        let limit = self.limits.handoff_secs;
+        let mut deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(limit);
+        let mut seen = self.activity(id).await;
+        loop {
+            let (state, released) = {
+                let sessions = self.sessions.lock().await;
+                let Some(s) = sessions.get(id) else {
+                    return Err(ManagerError::Conflict(
+                        "the session was closed while waiting for the person".into(),
+                    ));
+                };
+                (s.handoff.state(), s.released.clone())
+            };
+            if state == State::Agent {
+                return Ok(());
+            }
+            if !matches!(state, State::NeedsYou | State::Human) {
+                return Err(ManagerError::Conflict(
+                    "the session was closed while waiting for the person".into(),
+                ));
+            }
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(1), released.notified()).await;
+            let now_seen = match self.activity(id).await {
+                Some(a) => Some(a),
+                None => {
+                    return Err(ManagerError::Conflict(
+                        "the session was closed while waiting for the person".into(),
+                    ));
+                }
+            };
+            if now_seen != seen {
+                seen = now_seen;
+                deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(limit);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                self.expire_handoff(id).await;
+                return Err(ManagerError::Conflict(format!(
+                    "hand-off timed out: the person did not respond within {limit} s; the session is closed"
+                )));
+            }
+        }
     }
 
     fn charge_request(&self, id: &str) -> Result<(), RequestError> {
@@ -880,7 +1252,7 @@ impl Manager {
         method: &str,
         target: &str,
         refused_target: &str,
-        result: Result<Resource, RequestError>,
+        result: Result<Resource, ManagerError>,
     ) -> Result<Resource, ManagerError> {
         match result {
             Ok(resource) => {
@@ -902,12 +1274,14 @@ impl Manager {
                 Ok(resource)
             }
             Err(err) => {
-                if err.is_blocked() {
-                    let _ = self
-                        .record(id, actor, "blocked_request", refused_target, "blocked")
-                        .await;
+                if let ManagerError::Request(req_err) = &err {
+                    if req_err.is_blocked() {
+                        let _ = self
+                            .record(id, actor, "blocked_request", refused_target, "blocked")
+                            .await;
+                    }
                 }
-                Err(ManagerError::Request(err))
+                Err(err)
             }
         }
     }
@@ -940,7 +1314,7 @@ impl Manager {
                 "search limit must be between 1 and 50".into(),
             )));
         }
-        let (_page, scope) = self.session_scope(who, id, None).await?;
+        let (_page, scope, _engine, _render_lock) = self.session_scope(who, id, None).await?;
         let configured = self
             .search_sources
             .lock()
@@ -1088,6 +1462,10 @@ impl Manager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
+        self.continuations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, c| c.session != id);
     }
 
     /// The one place an admin action ends another person's sessions. Returns nothing about them.
@@ -1373,6 +1751,7 @@ impl Manager {
                 url_at_handoff: String::new(),
                 acted_on: Vec::new(),
                 unasked: req.driver == Driver::Human,
+                render_lock: Arc::new(tokio::sync::Mutex::new(())),
                 viewers: Arc::new(AtomicUsize::new(0)),
                 released: Arc::new(Notify::new()),
                 events,

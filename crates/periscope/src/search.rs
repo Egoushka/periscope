@@ -783,6 +783,7 @@ mod tests {
             bytes: 0,
             truncated: false,
             needs_render: None,
+            needs_person: false,
             last_modified: None,
             cache_control: None,
             vary: None,
