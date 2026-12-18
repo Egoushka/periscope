@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -14,13 +14,13 @@ use serde::Deserialize;
 use serde_json::json;
 use tower_http::services::{ServeDir, ServeFile};
 
-use crate::auth::{agent_name, Auth, AuthError, Role, Tier, Via};
+use crate::auth::{Auth, AuthError, Role, Tier, Via, agent_name};
 use crate::driver_seam::InputEvent;
-use crate::mcp::{read_checked, Read, ReadError};
 use crate::manager::{Manager, ManagerError, OpenRequest, Who};
+use crate::mcp::{Read, ReadError, read_checked};
 use crate::people::TokenError;
 use crate::registry::{Driver, Engine};
-use crate::safety::{redact_url, Policy};
+use crate::safety::{Policy, redact_url};
 use crate::util;
 
 #[derive(Clone)]
@@ -47,6 +47,7 @@ impl From<ManagerError> for ApiError {
             ManagerError::Capacity(_) => StatusCode::SERVICE_UNAVAILABLE,
             ManagerError::Driver(_) => StatusCode::BAD_GATEWAY,
             ManagerError::Profile(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            ManagerError::Request(_) => StatusCode::BAD_REQUEST,
         };
         ApiError(code, e.to_string())
     }
@@ -83,25 +84,48 @@ impl Caller {
         if self.tier == Tier::Owner {
             Ok(())
         } else {
-            Err(ApiError(StatusCode::FORBIDDEN, "this needs the owner token".into()))
+            Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "this needs the owner token".into(),
+            ))
         }
     }
 }
 
-async fn require_auth(State(st): State<AppState>, mut req: Request, next: Next) -> Result<Response, ApiError> {
-    let name = req.headers().get("x-periscope-agent").and_then(|v| v.to_str().ok()).map(String::from);
+async fn require_auth(
+    State(st): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let name = req
+        .headers()
+        .get("x-periscope-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
     let p = st.auth.authenticate_request(req.headers())?;
     if p.via == Via::Ambient && needs_origin(&req) && !st.auth.origin_ok(req.headers()) {
-        return Err(ApiError(StatusCode::FORBIDDEN, "cross-site request refused".into()));
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "cross-site request refused".into(),
+        ));
     }
     let actor = agent_name(name.as_deref());
-    req.extensions_mut().insert(Caller { tier: p.tier, person: p.person, role: p.role, ambient: p.via == Via::Ambient, actor });
+    req.extensions_mut().insert(Caller {
+        tier: p.tier,
+        person: p.person,
+        role: p.role,
+        ambient: p.via == Via::Ambient,
+        actor,
+    });
     Ok(next.run(req).await)
 }
 
 /// Everything that is not a plain read, and every WebSocket upgrade.
 fn needs_origin(req: &Request) -> bool {
-    !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS) || req.headers().contains_key(header::UPGRADE)
+    !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    ) || req.headers().contains_key(header::UPGRADE)
 }
 
 #[derive(Deserialize)]
@@ -110,37 +134,76 @@ struct LoginBody {
 }
 
 fn secure_request(h: &HeaderMap) -> bool {
-    h.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').next().is_some_and(|p| p.trim().eq_ignore_ascii_case("https")))
+    h.get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .next()
+                .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+        })
 }
 
 fn session_cookie(value: &str, max_age: u64, secure: bool) -> String {
-    format!("{}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{}", crate::auth::SESSION_COOKIE, if secure { "; Secure" } else { "" })
+    format!(
+        "{}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{}",
+        crate::auth::SESSION_COOKIE,
+        if secure { "; Secure" } else { "" }
+    )
 }
 
-async fn login(State(st): State<AppState>, headers: HeaderMap, Json(b): Json<LoginBody>) -> Res<Response> {
-    let Some(id) = st.auth.login(&b.token).await else { return Err(AuthError::Unauthorized.into()) };
-    let cookie = session_cookie(&id, st.auth.login_life().as_secs(), secure_request(&headers));
-    Ok(([(header::SET_COOKIE, cookie)], Json(json!({"tier": "owner"}))).into_response())
+async fn login(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(b): Json<LoginBody>,
+) -> Res<Response> {
+    let Some(id) = st.auth.login(&b.token).await else {
+        return Err(AuthError::Unauthorized.into());
+    };
+    let cookie = session_cookie(
+        &id,
+        st.auth.login_life().as_secs(),
+        secure_request(&headers),
+    );
+    Ok((
+        [(header::SET_COOKIE, cookie)],
+        Json(json!({"tier": "owner"})),
+    )
+        .into_response())
 }
 
 async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Res<Response> {
     // A cookie holder must prove same-origin, like any other state change.
     if st.auth.session_valid(&headers) && !st.auth.origin_ok(&headers) {
-        return Err(ApiError(StatusCode::FORBIDDEN, "cross-site request refused".into()));
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "cross-site request refused".into(),
+        ));
     }
     st.auth.logout(&headers);
-    Ok(([(header::SET_COOKIE, session_cookie("", 0, secure_request(&headers)))], StatusCode::NO_CONTENT).into_response())
+    Ok((
+        [(
+            header::SET_COOKIE,
+            session_cookie("", 0, secure_request(&headers)),
+        )],
+        StatusCode::NO_CONTENT,
+    )
+        .into_response())
 }
 
 async fn me(Extension(c): Extension<Caller>) -> Json<serde_json::Value> {
-    Json(json!({"tier": if c.tier == Tier::Owner { "owner" } else { "agent" }, "person": c.person, "role": c.role.as_str()}))
+    Json(
+        json!({"tier": if c.tier == Tier::Owner { "owner" } else { "agent" }, "person": c.person, "role": c.role.as_str()}),
+    )
 }
 
 fn browser_only(c: &Caller) -> Res<()> {
     if c.ambient {
         Ok(())
     } else {
-        Err(ApiError(StatusCode::FORBIDDEN, "tokens are managed from a browser sign-in, not with a token".into()))
+        Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "tokens are managed from a browser sign-in, not with a token".into(),
+        ))
     }
 }
 
@@ -157,20 +220,43 @@ fn token_error(e: TokenError) -> ApiError {
     }
 }
 
-async fn create_token(State(st): State<AppState>, Extension(c): Extension<Caller>, Json(b): Json<TokenBody>) -> Res<(StatusCode, Json<serde_json::Value>)> {
+async fn create_token(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+    Json(b): Json<TokenBody>,
+) -> Res<(StatusCode, Json<serde_json::Value>)> {
     browser_only(&c)?;
-    let token = st.auth.tokens().create(&c.person, &b.name).map_err(token_error)?;
-    Ok((StatusCode::CREATED, Json(json!({"name": b.name, "token": token}))))
+    let token = st
+        .auth
+        .tokens()
+        .create(&c.person, &b.name)
+        .map_err(token_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"name": b.name, "token": token})),
+    ))
 }
 
-async fn list_tokens(State(st): State<AppState>, Extension(c): Extension<Caller>) -> Res<Json<serde_json::Value>> {
+async fn list_tokens(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+) -> Res<Json<serde_json::Value>> {
     browser_only(&c)?;
     Ok(Json(json!(st.auth.tokens().list(&c.person))))
 }
 
-async fn delete_token(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(name): Path<String>) -> Res<StatusCode> {
+async fn delete_token(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+    Path(name): Path<String>,
+) -> Res<StatusCode> {
     browser_only(&c)?;
-    if st.auth.tokens().revoke(&c.person, &name).map_err(token_error)? {
+    if st
+        .auth
+        .tokens()
+        .revoke(&c.person, &name)
+        .map_err(token_error)?
+    {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError(StatusCode::NOT_FOUND, "no such token".into()))
@@ -186,12 +272,19 @@ fn admin_only(c: &Caller) -> Res<()> {
 }
 
 /// Counts per person, never ids, URLs or content. Anyone but an admin signed in from a browser gets NotFound.
-async fn admin_people(State(st): State<AppState>, Extension(c): Extension<Caller>) -> Res<Json<serde_json::Value>> {
+async fn admin_people(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+) -> Res<Json<serde_json::Value>> {
     admin_only(&c)?;
     let sessions = st.manager.session_counts().await;
     let tokens = st.auth.tokens().counts();
     let off = st.auth.tokens().disabled_people();
-    let mut people: Vec<&String> = sessions.keys().chain(tokens.keys()).chain(off.iter()).collect();
+    let mut people: Vec<&String> = sessions
+        .keys()
+        .chain(tokens.keys())
+        .chain(off.iter())
+        .collect();
     people.sort();
     people.dedup();
     Ok(Json(json!(people.into_iter().map(|p| json!({"person": p, "sessions": sessions.get(p).copied().unwrap_or(0), "tokens": tokens.get(p).copied().unwrap_or(0), "disabled": off.contains(p)})).collect::<Vec<_>>())))
@@ -200,7 +293,9 @@ async fn admin_people(State(st): State<AppState>, Extension(c): Extension<Caller
 /// A person an admin may act on: valid, and already known here by a session, a token or a switch.
 async fn known_person(st: &AppState, person: &str) -> Res<()> {
     let known = crate::people::valid_person(person)
-        && (st.auth.tokens().counts().contains_key(person) || st.auth.tokens().is_disabled(person) || st.manager.session_counts().await.contains_key(person));
+        && (st.auth.tokens().counts().contains_key(person)
+            || st.auth.tokens().is_disabled(person)
+            || st.manager.session_counts().await.contains_key(person));
     if known {
         Ok(())
     } else {
@@ -211,13 +306,20 @@ async fn known_person(st: &AppState, person: &str) -> Res<()> {
 /// The built-in owner and the caller cannot be switched off or on from here.
 fn not_self_or_owner(c: &Caller, person: &str) -> Res<()> {
     if person == crate::people::BUILT_IN || person == c.person {
-        Err(ApiError(StatusCode::CONFLICT, "this person cannot be changed from here".into()))
+        Err(ApiError(
+            StatusCode::CONFLICT,
+            "this person cannot be changed from here".into(),
+        ))
     } else {
         Ok(())
     }
 }
 
-async fn disable_person(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(person): Path<String>) -> Res<StatusCode> {
+async fn disable_person(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+    Path(person): Path<String>,
+) -> Res<StatusCode> {
     admin_only(&c)?;
     not_self_or_owner(&c, &person)?;
     known_person(&st, &person).await?;
@@ -229,7 +331,11 @@ async fn disable_person(State(st): State<AppState>, Extension(c): Extension<Call
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn enable_person(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(person): Path<String>) -> Res<StatusCode> {
+async fn enable_person(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+    Path(person): Path<String>,
+) -> Res<StatusCode> {
     admin_only(&c)?;
     not_self_or_owner(&c, &person)?;
     known_person(&st, &person).await?;
@@ -239,7 +345,11 @@ async fn enable_person(State(st): State<AppState>, Extension(c): Extension<Calle
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn revoke_person_tokens(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(person): Path<String>) -> Res<StatusCode> {
+async fn revoke_person_tokens(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+    Path(person): Path<String>,
+) -> Res<StatusCode> {
     admin_only(&c)?;
     known_person(&st, &person).await?;
     st.auth.tokens().revoke_all(&person).map_err(token_error)?;
@@ -255,7 +365,10 @@ pub fn router(st: AppState) -> Router {
         .route("/admin/people", get(admin_people))
         .route("/admin/people/{person}/disable", post(disable_person))
         .route("/admin/people/{person}/enable", post(enable_person))
-        .route("/admin/people/{person}/tokens", delete(revoke_person_tokens))
+        .route(
+            "/admin/people/{person}/tokens",
+            delete(revoke_person_tokens),
+        )
         .route("/stats", get(stats))
         .route("/engines", get(engines))
         .route("/sessions", get(list_sessions).post(open_session))
@@ -272,7 +385,20 @@ pub fn router(st: AppState) -> Router {
         .layer(middleware::from_fn_with_state(st.clone(), require_auth));
     let index = st.wwwroot.join("index.html");
     let statics = ServeDir::new(&st.wwwroot).fallback(ServeFile::new(index));
-    Router::new().route("/healthz", get(|| async { "ok" })).nest("/api", api.merge(Router::new().route("/login", post(login)).route("/logout", post(logout)))).fallback_service(statics).with_state(st.clone()).merge(crate::mcp::router(st.manager.clone(), st.auth.clone())).layer(middleware::from_fn(security_headers))
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .nest(
+            "/api",
+            api.merge(
+                Router::new()
+                    .route("/login", post(login))
+                    .route("/logout", post(logout)),
+            ),
+        )
+        .fallback_service(statics)
+        .with_state(st.clone())
+        .merge(crate::mcp::router(st.manager.clone(), st.auth.clone()))
+        .layer(middleware::from_fn(security_headers))
 }
 
 /// Every response: no framing, no caching, no cross-origin reads, scripts from this origin only.
@@ -281,17 +407,29 @@ async fn security_headers(req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     let h = res.headers_mut();
     for (name, value) in [
-        ("content-security-policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"),
+        (
+            "content-security-policy",
+            "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+        ),
         ("x-frame-options", "DENY"),
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "no-referrer"),
         ("cache-control", "no-store"),
-        ("strict-transport-security", "max-age=63072000; includeSubDomains"),
-        ("permissions-policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=(), clipboard-read=()"),
+        (
+            "strict-transport-security",
+            "max-age=63072000; includeSubDomains",
+        ),
+        (
+            "permissions-policy",
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=(), clipboard-read=()",
+        ),
         ("cross-origin-opener-policy", "same-origin"),
         ("cross-origin-resource-policy", "same-origin"),
     ] {
-        h.insert(header::HeaderName::from_static(name), header::HeaderValue::from_static(value));
+        h.insert(
+            header::HeaderName::from_static(name),
+            header::HeaderValue::from_static(value),
+        );
     }
     res
 }
@@ -304,11 +442,18 @@ async fn engines(State(st): State<AppState>) -> Json<serde_json::Value> {
     Json(json!(st.manager.engines().await))
 }
 
-async fn list_sessions(State(st): State<AppState>, Extension(c): Extension<Caller>) -> Json<serde_json::Value> {
+async fn list_sessions(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+) -> Json<serde_json::Value> {
     Json(json!(st.manager.list(&c.who()).await))
 }
 
-async fn get_session(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Res<Json<serde_json::Value>> {
+async fn get_session(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+) -> Res<Json<serde_json::Value>> {
     Ok(Json(json!(st.manager.get(&c.who(), &id).await?)))
 }
 
@@ -331,17 +476,42 @@ fn agent() -> String {
     "agent".into()
 }
 
-async fn open_session(State(st): State<AppState>, Extension(c): Extension<Caller>, Json(b): Json<OpenBody>) -> Res<(StatusCode, Json<serde_json::Value>)> {
+async fn open_session(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+    Json(b): Json<OpenBody>,
+) -> Res<(StatusCode, Json<serde_json::Value>)> {
     c.tier.may_open(b.policy, b.profile.is_some())?;
     let driver = match b.driver.as_str() {
         "agent" => Driver::Agent,
         "human" => Driver::Human,
-        o => return Err(ApiError(StatusCode::BAD_REQUEST, format!("driver must be agent or human, not {o}"))),
+        o => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("driver must be agent or human, not {o}"),
+            ));
+        }
     };
     if b.engine != "auto" && Engine::parse(&b.engine).is_none() {
-        return Err(ApiError(StatusCode::BAD_REQUEST, format!("unknown engine {}", b.engine)));
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("unknown engine {}", b.engine),
+        ));
     }
-    let v = st.manager.open(OpenRequest { engine: b.engine, profile: b.profile, purpose: b.purpose, policy: b.policy, driver, actor: c.actor, net: Default::default(), person: c.person.clone(), owner_tier: c.tier }).await?;
+    let v = st
+        .manager
+        .open(OpenRequest {
+            engine: b.engine,
+            profile: b.profile,
+            purpose: b.purpose,
+            policy: b.policy,
+            driver,
+            actor: c.actor,
+            net: Default::default(),
+            person: c.person.clone(),
+            owner_tier: c.tier,
+        })
+        .await?;
     Ok((StatusCode::CREATED, Json(json!(v))))
 }
 
@@ -351,27 +521,57 @@ struct CloseQuery {
     save_profile: Option<String>,
 }
 
-async fn close_session(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>, Query(q): Query<CloseQuery>) -> Res<StatusCode> {
+async fn close_session(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    Query(q): Query<CloseQuery>,
+) -> Res<StatusCode> {
     if q.save_profile.is_some() {
         c.owner()?;
     }
-    st.manager.close(&c.who(), &id, q.save_profile.as_deref(), &c.actor).await?;
+    st.manager
+        .close(&c.who(), &id, q.save_profile.as_deref(), &c.actor)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn takeover(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Res<Json<serde_json::Value>> {
+async fn takeover(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+) -> Res<Json<serde_json::Value>> {
     c.owner()?;
-    Ok(Json(json!(st.manager.takeover(&c.who(), &id, &c.actor).await?)))
+    Ok(Json(json!(
+        st.manager.takeover(&c.who(), &id, &c.actor).await?
+    )))
 }
 
-async fn handback(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>, body: axum::body::Bytes) -> Res<Json<serde_json::Value>> {
+async fn handback(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Res<Json<serde_json::Value>> {
     c.owner()?;
     // The body is optional: `{"private": true}` keeps the pages the person acted on from the agent.
-    let private = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| v["private"].as_bool()).unwrap_or(false);
-    Ok(Json(json!(st.manager.handback_as(&c.who(), &id, &c.actor, private).await?.0)))
+    let private = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v["private"].as_bool())
+        .unwrap_or(false);
+    Ok(Json(json!(
+        st.manager
+            .handback_as(&c.who(), &id, &c.actor, private)
+            .await?
+            .0
+    )))
 }
 
-async fn actions(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Res<Json<serde_json::Value>> {
+async fn actions(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+) -> Res<Json<serde_json::Value>> {
     Ok(Json(json!(st.manager.actions(&c.who(), &id).await?)))
 }
 
@@ -391,18 +591,32 @@ fn read_error(e: ReadError) -> ApiError {
     }
 }
 
-async fn snapshot(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>, Query(q): Query<SnapshotQuery>) -> Res<Json<serde_json::Value>> {
+async fn snapshot(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    Query(q): Query<SnapshotQuery>,
+) -> Res<Json<serde_json::Value>> {
     let page = st.manager.page(&c.who(), &id).await?;
     let want_text = q.reference.is_none();
     let read = read_checked(&st.manager, &c.who(), &id, &*page, || async {
         let snap = page.snapshot().await.map_err(|e| e.to_string())?;
-        let t = if want_text { Some(page.snapshot_text().await.map_err(|e| e.to_string())?) } else { None };
+        let t = if want_text {
+            Some(page.snapshot_text().await.map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
         Ok((snap, t))
     })
     .await
     .map_err(read_error)?;
     let (url, (snap, whole)) = match read {
-        Read::Withheld(_) => return Err(ApiError(StatusCode::FORBIDDEN, "the page is withheld from the agent".into())),
+        Read::Withheld(_) => {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "the page is withheld from the agent".into(),
+            ));
+        }
         Read::Content(url, v) => (url, v),
     };
     let (snap, text) = match q.reference.as_deref() {
@@ -411,44 +625,83 @@ async fn snapshot(State(st): State<AppState>, Extension(c): Extension<Caller>, P
             (snap, t)
         }
         Some(r) => {
-            let sub = snap.subtree(r, q.depth).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown ref {r}")))?;
+            let sub = snap
+                .subtree(r, q.depth)
+                .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown ref {r}")))?;
             let t = sub.text();
             (sub, t)
         }
     };
     let (tokens, page_tokens) = st.manager.meter(&id, &url, text.len());
-    Ok(Json(json!({"url": redact_url(&url), "title": snap.title, "nodes": snap.node_count(), "text": text, "tokens": tokens, "pageTokens": page_tokens})))
+    Ok(Json(
+        json!({"url": redact_url(&url), "title": snap.title, "nodes": snap.node_count(), "text": text, "tokens": tokens, "pageTokens": page_tokens}),
+    ))
 }
 
-async fn screenshot(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>) -> Res<impl IntoResponse> {
+async fn screenshot(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+) -> Res<impl IntoResponse> {
     c.owner()?;
     let page = st.manager.page(&c.who(), &id).await?;
-    let read = read_checked(&st.manager, &c.who(), &id, &*page, || async { st.manager.screenshot(&c.who(), &id).await.map_err(|e| e.to_string()) }).await.map_err(read_error)?;
+    let read = read_checked(&st.manager, &c.who(), &id, &*page, || async {
+        st.manager
+            .screenshot(&c.who(), &id)
+            .await
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(read_error)?;
     let png = match read {
-        Read::Withheld(_) => return Err(ApiError(StatusCode::FORBIDDEN, "the page is withheld from the agent".into())),
+        Read::Withheld(_) => {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "the page is withheld from the agent".into(),
+            ));
+        }
         Read::Content(_, png) => png,
     };
     Ok(([(header::CONTENT_TYPE, "image/png")], png))
 }
 
-async fn list_profiles(State(st): State<AppState>, Extension(c): Extension<Caller>) -> Res<Json<serde_json::Value>> {
+async fn list_profiles(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+) -> Res<Json<serde_json::Value>> {
     c.owner()?;
     Ok(Json(json!(st.manager.list_profiles(&c.who())?)))
 }
 
-async fn delete_profile(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(name): Path<String>) -> Res<StatusCode> {
+async fn delete_profile(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+    Path(name): Path<String>,
+) -> Res<StatusCode> {
     c.owner()?;
     st.manager.delete_profile(&c.who(), &name)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn save_profile(State(st): State<AppState>, Extension(c): Extension<Caller>, Path((name, id)): Path<(String, String)>) -> Res<StatusCode> {
+async fn save_profile(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+    Path((name, id)): Path<(String, String)>,
+) -> Res<StatusCode> {
     c.owner()?;
-    st.manager.save_profile(&c.who(), &name, &id, &c.actor).await?;
+    st.manager
+        .save_profile(&c.who(), &name, &id, &c.actor)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn live(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(id): Path<String>, ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>, h: HeaderMap) -> Res<Response> {
+async fn live(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    h: HeaderMap,
+) -> Res<Response> {
     // Owner check first: a malformed upgrade must not let an Agent tell "not an upgrade" from "not allowed".
     c.owner()?;
     st.manager.get(&c.who(), &id).await?;
@@ -462,12 +715,25 @@ async fn live(State(st): State<AppState>, Extension(c): Extension<Caller>, Path(
 
 /// Frames and events out; input in, honoured only while the person drives.
 /// A cookie sign-in that ends (logout or expiry) closes its socket, and no input is delivered after.
-async fn live_socket(st: AppState, c: Caller, id: String, mut sock: WebSocket, signin: Option<(String, std::time::Instant)>, mut ended: tokio::sync::broadcast::Receiver<String>, mut off: tokio::sync::broadcast::Receiver<String>) {
+async fn live_socket(
+    st: AppState,
+    c: Caller,
+    id: String,
+    mut sock: WebSocket,
+    signin: Option<(String, std::time::Instant)>,
+    mut ended: tokio::sync::broadcast::Receiver<String>,
+    mut off: tokio::sync::broadcast::Receiver<String>,
+) {
     let (cookie, expiry) = match signin {
         Some((id, exp)) => (Some(id), Some(tokio::time::Instant::from_std(exp))),
         None => (None, None),
     };
-    let signed_out = |cookie: &Option<String>| cookie.as_deref().is_some_and(|id| !st.auth.signin_holds(id)) || st.auth.is_disabled(&c.person);
+    let signed_out = |cookie: &Option<String>| {
+        cookie
+            .as_deref()
+            .is_some_and(|id| !st.auth.signin_holds(id))
+            || st.auth.is_disabled(&c.person)
+    };
     let expired = async move {
         match expiry {
             Some(t) => tokio::time::sleep_until(t).await,
@@ -479,8 +745,14 @@ async fn live_socket(st: AppState, c: Caller, id: String, mut sock: WebSocket, s
     if st.auth.is_disabled(&c.person) {
         return;
     }
-    let Ok((mut events, _guard, page, hello)) = st.manager.subscribe(&c.who(), &id).await else { return };
-    if sock.send(Message::Text(hello.to_string().into())).await.is_err() {
+    let Ok((mut events, _guard, page, hello)) = st.manager.subscribe(&c.who(), &id).await else {
+        return;
+    };
+    if sock
+        .send(Message::Text(hello.to_string().into()))
+        .await
+        .is_err()
+    {
         return;
     }
     let mut frames = true;
@@ -539,9 +811,25 @@ mod tests {
     /// same string and checks the built HTML against it; this pins the scripts side so loosening it fails here.
     #[tokio::test]
     async fn csp_allows_scripts_from_this_origin_only() {
-        let app = Router::new().route("/", get(|| async { "ok" })).layer(middleware::from_fn(security_headers));
-        let res = app.oneshot(Request::builder().uri("/").body(axum::body::Body::empty()).unwrap()).await.unwrap();
-        let csp = res.headers().get("content-security-policy").unwrap().to_str().unwrap().to_owned();
+        let app = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .layer(middleware::from_fn(security_headers));
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let csp = res
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
         let directives: std::collections::HashMap<&str, Vec<&str>> = csp
             .split(';')
             .filter_map(|d| {
@@ -550,18 +838,35 @@ mod tests {
             })
             .collect();
         assert_eq!(directives["default-src"], ["'self'"], "{csp}");
-        assert!(!directives.contains_key("script-src"), "script-src must fall back to default-src 'self': {csp}");
-        assert!(!directives.contains_key("script-src-elem") && !directives.contains_key("script-src-attr"), "{csp}");
+        assert!(
+            !directives.contains_key("script-src"),
+            "script-src must fall back to default-src 'self': {csp}"
+        );
+        assert!(
+            !directives.contains_key("script-src-elem")
+                && !directives.contains_key("script-src-attr"),
+            "{csp}"
+        );
         for (name, sources) in &directives {
             if matches!(*name, "default-src" | "script-src") || name.starts_with("script-src-") {
                 for s in sources {
-                    assert!(*s == "'self'", "{name} may only allow 'self', found {s}: {csp}");
+                    assert!(
+                        *s == "'self'",
+                        "{name} may only allow 'self', found {s}: {csp}"
+                    );
                 }
             }
         }
-        assert!(!csp.contains("unsafe-eval") && !csp.contains("nonce-") && !csp.contains("sha256-"), "{csp}");
+        assert!(
+            !csp.contains("unsafe-eval") && !csp.contains("nonce-") && !csp.contains("sha256-"),
+            "{csp}"
+        );
         // Inline styles stay allowed (Angular component styles); that is the only 'unsafe-inline'.
-        let inline: Vec<_> = directives.iter().filter(|(_, v)| v.contains(&"'unsafe-inline'")).map(|(k, _)| *k).collect();
+        let inline: Vec<_> = directives
+            .iter()
+            .filter(|(_, v)| v.contains(&"'unsafe-inline'"))
+            .map(|(k, _)| *k)
+            .collect();
         assert_eq!(inline, ["style-src"], "{csp}");
     }
 }

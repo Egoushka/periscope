@@ -1,7 +1,8 @@
 # Periscope request kernel: the whole internet as resources
 
-Date: 2026-12-18. Status: design draft, not implemented. This extends the two-products
-spec (`docs/specs/2026-12-13-two-products.md`) and does not change the safety rules in
+Date: 2026-12-18. Status: design draft; K1, K2 and K4 implemented, K3/K5/K6 and the
+Web Bot Auth/WebMCP prototypes remain. This extends the two-products spec
+(`docs/specs/2026-12-13-two-products.md`) and does not change the safety rules in
 `docs/contract.md`; where it adds a route or tool, the slice that ships it edits the
 contract.
 
@@ -244,6 +245,18 @@ The agent can ask for more results from one source without re-running the others
 - It does not send one person's queries or cached resources to another person's account or
   source.
 
+**K4 slice status (2026-12-18).** Shipped as MCP `search` plus `crates/periscope/src/search.rs`:
+source kinds `json`, `searxng`, `opensearch` and `feed`, configured per person through
+`PERISCOPE_SEARCH_SOURCES` (or `Manager::add_search_source`; default person `owner`), each with
+an optional vault `auth` reference. Hits are `{title, url, snippet, source, fetchedAt}`; each
+source reports a fixed status word (`ok`, `blocked`, `timeout`, `failed`) with no address or
+error text; hits never fetch bodies; opening a hit is a separate `request` served from the
+session cache when already fetched. Markdown-first discovery (`Accept` negotiation,
+`rel="alternate"` markdown, `rel="describedby"`/`llms.txt`) landed in the same slice on
+`request`. See `docs/contract.md` for the exact schemas. The safe defaults below are what the
+slice implements; questions 1–3 still need the owner's explicit answer before shipping a
+built-in provider, a default account connector or disk retention.
+
 ## 5. Less traffic, not just faster code
 
 The kernel cuts requests/responses by design, and measures it:
@@ -327,9 +340,17 @@ real third-party account in CI).
 | K1 | Request -> Resource over HTTP with extraction and limits | Local server: GET HTML, JSON and RSS return structured resources with expected text/links/items; non-public address, redirect to private address, oversized body, slow response and unsupported scheme are refused with named errors; a large response is gzip-compressed in the RPC path or not double-sent. |
 | K2 | Identity and safety at the request boundary | A session signs in to a local test site in a browser; `request` to the same site's API is authenticated and the JSON comes back; the agent snapshot, resource, error and audit contain no cookie/token/secret header; a read-policy write is refused and an `act` write succeeds; a credential reference for origin A is refused for origin B; an untrusted response cannot inject a header/method. |
 | K3 | Caching, coalescing and budgets | Repeated GET revalidates with ETag (304 reuses the body); ten concurrent identical requests make one upstream hit; two persons with different cookies never share a cache entry or result; per-request caps and per-session budgets produce named errors; repeated fetch after a page is already cached makes zero upstream hits. |
-| K4 | Search over federated sources | A query returns hits from at least two configured sources (e.g. a local feed/OpenSearch and a JSON API), each with source/freshness; a blocked source is skipped without leaking its address; opening a hit returns the resource, from cache when already fetched; snippets do not fetch every hit's body. |
+| K4 | Search over federated sources | A query returns hits from at least two configured sources (e.g. a local feed/OpenSearch and a JSON API), each with source/freshness; a blocked source is skipped without leaking its address; opening a hit returns the resource, from cache when already fetched; snippets do not fetch every hit's body. **Landed 2026-12-18:** implemented in `crates/periscope/src/search.rs`, wired as MCP `search`; JSON/SearXNG/OpenSearch/Feed sources configured by `PERISCOPE_SEARCH_SOURCES`; markdown-first discovery in `request`; tests `k4_*` green. Contract: `docs/contract.md`. |
 | K5 | Render and hand-off continuation | A JS-rendered local page returns extracted text in `render`/`auto` mode using the same session jar; a request requiring a person pauses, hands off, and resumes after the person signs in without exposing the password/card; withheld page rules still block the agent's read/action; fetch-tier actions still refuse with the existing message. |
 | K6 | Test-client integration | The `request` fixture signs in via a browser context and calls a local JSON API with the same cookie; a no-browser API test never launches an engine; `web/console` remains green and the T2 suites can use `request`; trace records the request with scrubbed URL and token meter. |
+
+### Implementation status (2026-12-18)
+
+- K1, K2 and K4 have local acceptance checks green: typed `request` results, `request` identity/policy/credential refusals, markdown-first discovery, federated per-person `search`, cache reuse, secret scrubbing and fixed source statuses. K3 coalescing/revalidation, K5 render/hand-off continuation and K6 test-client integration remain.
+- The contract fixes the tool names `request` and `search` (no `open_result`; opening a search hit is another `request`).
+- K4 ships safe defaults without settling owner policy: no default third-party search source (sources are explicit per-person configuration), metadata-only hits with no body fetches, fixed status words that never leak an address, and a memory-only per-session cache dropped on session close. These defaults remain subject to the owner's answers in §9; optional encrypted cache retention, default sources and account connectors are not built.
+- **Web Bot Auth prototype (2026-12-18):** `crates/periscope/src/webbotauth.rs` supplies an Ed25519 key per `(person, agent)`, an allow list of 1–64 exact origins, RFC 9421 `Signature-Agent`/`Signature-Input`/`Signature` signing (`web-bot-auth` tag, 60 s TTL), verification, public JWK directory documents and signed directory responses. Private material is never serialized and `Debug` redacts it; signing returns `None` outside allowed origins. The module is not wired to `request` or MCP, stores no key by default and exposes no tool, so the contract is unchanged.
+- **WebMCP bridge prototype (2026-12-18):** `crates/periscope/src/webmcp.rs` supplies a bounded per-origin bridge: atomic page snapshots (max 64 tools, 128 KiB raw, 32 KiB descriptors), origin-scoped calls, missing hints fail closed, only `readOnlyHint` and non-`consequentialHint` claims run under `Policy::Read`, and every write/consequential/tainted tool needs `Policy::Act` plus a single-use, 120 s owner approval bound to the exact tool and descriptor fingerprint. Changed, removed or re-added tools stay tainted; descriptions and outputs are wrapped; audit events use fixed labels with no page text, arguments or addresses. It is not wired to a browser JS bridge or MCP, so no route/tool or contract entry exists.
 
 ## 9. Open questions for the owner
 
@@ -344,3 +365,22 @@ real third-party account in CI).
    hub for a profile (so search works while the agent is away), or only in memory for the
    session? The two-products spec already encrypts saved profiles; this extends that to
    per-person resource caches if wanted.
+
+Recommended answers and related technology choices (Web Bot Auth, WebMCP annotations,
+JMAP/GitHub connectors, markdown-first discovery, `hickory-resolver`, `moka`/`singleflight`,
+`tantivy`, `adblock-rust`, WebRTC streaming, `gVisor`/`OpenBao`) are in
+`docs/research/2026-12-18-browser-technology-landscape.md` §7–§9; none is accepted until
+the owner says so or a slice lands with its check.
+
+**Shipped defaults while awaiting answers (2026-12-18, K4 slice):** no default third-party
+search source (only explicit `PERISCOPE_SEARCH_SOURCES` / owner configuration); resources
+cached in memory per session only and dropped on close; snippets are metadata only and hit
+bodies are not fetched; source failures use fixed status words without addresses; markdown
+is preferred when a site declares it. These are implementation defaults with tests, not
+answers to the open questions: a built-in search provider, the first account connector,
+encrypted cache retention, Web Bot Auth signing, extension support and hub tenancy/payment
+policy still require the owner's decision. The internal Web Bot Auth and WebMCP prototypes
+add no defaults either: `request` creates or attaches no signing key, and the WebMCP bridge
+is not reachable from MCP while its annotation/approval rules remain library-tested claims
+to verify. Neither module exposes an MCP tool or default key storage, so neither settles
+any question above.

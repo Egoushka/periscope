@@ -16,11 +16,19 @@ pub fn iso_from_unix(secs: u64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
 }
 
 pub fn unix_now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub fn iso_now() -> String {
@@ -43,12 +51,18 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// `MemAvailable` from /proc/meminfo in bytes; `None` off Linux.
 pub fn mem_available_bytes() -> Option<u64> {
-    parse_kib_line(&std::fs::read_to_string("/proc/meminfo").ok()?, "MemAvailable:")
+    parse_kib_line(
+        &std::fs::read_to_string("/proc/meminfo").ok()?,
+        "MemAvailable:",
+    )
 }
 
 /// Resident set size of this process in bytes.
 pub fn self_rss_bytes() -> Option<u64> {
-    parse_kib_line(&std::fs::read_to_string("/proc/self/status").ok()?, "VmRSS:")
+    parse_kib_line(
+        &std::fs::read_to_string("/proc/self/status").ok()?,
+        "VmRSS:",
+    )
 }
 
 fn parse_kib_line(text: &str, key: &str) -> Option<u64> {
@@ -83,7 +97,10 @@ mod tests {
 
     #[test]
     fn parses_meminfo_line() {
-        assert_eq!(parse_kib_line("A: 1 kB\nMemAvailable:   2048 kB\n", "MemAvailable:"), Some(2048 * 1024));
+        assert_eq!(
+            parse_kib_line("A: 1 kB\nMemAvailable:   2048 kB\n", "MemAvailable:"),
+            Some(2048 * 1024)
+        );
     }
 }
 
@@ -92,7 +109,10 @@ pub fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
     }
     #[cfg(not(unix))]

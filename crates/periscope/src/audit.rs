@@ -29,13 +29,31 @@ impl AuditLog {
 
     /// Entries are also appended as JSON lines to `<root>/audit/<session>.jsonl`; `root` is the person's data root.
     pub fn persisted(root: &std::path::Path, session: &str) -> Self {
-        let safe: String = session.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
-        AuditLog { entries: Vec::new(), file: Some(root.join("audit").join(format!("{safe}.jsonl"))) }
+        let safe: String = session
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .collect();
+        AuditLog {
+            entries: Vec::new(),
+            file: Some(root.join("audit").join(format!("{safe}.jsonl"))),
+        }
     }
 
-    pub fn record(&mut self, actor: &str, tool: &str, summary: impl Into<String>, outcome: impl Into<String>) {
+    pub fn record(
+        &mut self,
+        actor: &str,
+        tool: &str,
+        summary: impl Into<String>,
+        outcome: impl Into<String>,
+    ) {
         // Every free-text field passes the URL scrub here, so no call site can log a query string.
-        let e = Entry { at: iso_now(), actor: actor.into(), tool: tool.into(), summary: scrub_urls(&summary.into()), outcome: scrub_urls(&outcome.into()) };
+        let e = Entry {
+            at: iso_now(),
+            actor: actor.into(),
+            tool: tool.into(),
+            summary: scrub_urls(&summary.into()),
+            outcome: scrub_urls(&outcome.into()),
+        };
         if let Some(path) = &self.file {
             // The trail is best effort: a full disk must not break the session.
             if let Some(dir) = path.parent() {
@@ -90,13 +108,27 @@ mod tests {
     fn query_string_tokens_never_reach_the_log() {
         let dir = tempfile::tempdir().unwrap();
         let mut log = AuditLog::persisted(dir.path(), "s2");
-        log.record("a", "navigate", "https://a.test/cb?token=abc#frag=abc", "ok");
-        log.record("a", "session_open", "purpose=check http://b.test/x?k=abc now", "failed: goto https://c.test:8080/p?token=abc: timeout");
+        log.record(
+            "a",
+            "navigate",
+            "https://a.test/cb?token=abc#frag=abc",
+            "ok",
+        );
+        log.record(
+            "a",
+            "session_open",
+            "purpose=check http://b.test/x?k=abc now",
+            "failed: goto https://c.test:8080/p?token=abc: timeout",
+        );
         let disk = std::fs::read_to_string(dir.path().join("audit/s2.jsonl")).unwrap();
         let mem = format!("{:?}", log.entries());
         for t in [disk, mem] {
             assert!(!t.contains("abc"), "{t}");
-            assert!(t.contains("https://a.test/cb") && t.contains("https://c.test:8080/p") && t.contains("now"));
+            assert!(
+                t.contains("https://a.test/cb")
+                    && t.contains("https://c.test:8080/p")
+                    && t.contains("now")
+            );
         }
     }
 

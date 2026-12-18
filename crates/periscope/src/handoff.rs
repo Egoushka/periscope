@@ -37,7 +37,11 @@ impl Default for Handoff {
 
 impl Handoff {
     pub fn new() -> Self {
-        Handoff { state: State::Starting, taken_over: false, reason: None }
+        Handoff {
+            state: State::Starting,
+            taken_over: false,
+            reason: None,
+        }
     }
 
     pub fn state(&self) -> State {
@@ -53,7 +57,10 @@ impl Handoff {
     }
 
     fn bad<T>(&self, action: &'static str) -> Result<T, Invalid> {
-        Err(Invalid { action, state: self.state })
+        Err(Invalid {
+            action,
+            state: self.state,
+        })
     }
 
     pub fn ready(&mut self) -> Result<(), Invalid> {
@@ -130,10 +137,22 @@ pub struct DoneWhen {
 
 impl DoneWhen {
     /// `Ok(None)` when no condition is given; an invalid regex is an error.
-    pub fn new(url_matches: Option<&str>, text_contains: Option<&str>) -> Result<Option<Self>, String> {
-        let url = url_matches.map(|r| regex::Regex::new(r).map_err(|e| format!("done_when.url_matches is not a valid regex: {e}"))).transpose()?;
+    pub fn new(
+        url_matches: Option<&str>,
+        text_contains: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let url = url_matches
+            .map(|r| {
+                regex::Regex::new(r)
+                    .map_err(|e| format!("done_when.url_matches is not a valid regex: {e}"))
+            })
+            .transpose()?;
         let text = text_contains.filter(|t| !t.is_empty()).map(String::from);
-        Ok(if url.is_none() && text.is_none() { None } else { Some(DoneWhen { url, text }) })
+        Ok(if url.is_none() && text.is_none() {
+            None
+        } else {
+            Some(DoneWhen { url, text })
+        })
     }
 
     pub fn needs_text(&self) -> bool {
@@ -142,7 +161,11 @@ impl DoneWhen {
 
     /// `page_text` is `None` when it could not be read; a text condition then does not hold.
     pub fn met(&self, url: &str, page_text: Option<&str>) -> bool {
-        self.url.as_ref().map_or(true, |r| r.is_match(url)) && self.text.as_ref().map_or(true, |t| page_text.is_some_and(|p| p.contains(t.as_str())))
+        self.url.as_ref().map_or(true, |r| r.is_match(url))
+            && self
+                .text
+                .as_ref()
+                .map_or(true, |t| page_text.is_some_and(|p| p.contains(t.as_str())))
     }
 
     pub fn describe(&self) -> String {
@@ -160,11 +183,49 @@ impl DoneWhen {
 /// Card and password reasons: the pages touched are never read back as text.
 pub fn is_sensitive_reason(reason: &str) -> bool {
     let r = reason.to_ascii_lowercase();
-    if ["credit", "password", "passcode", "one-time", "one time", "onetime", "payment", "checkout", "billing", "bank", "passport", "sign in", "signin", "log in", "login", "security code", "verification code", "secret"].iter().any(|k| r.contains(k)) {
+    if [
+        "credit",
+        "password",
+        "passcode",
+        "one-time",
+        "one time",
+        "onetime",
+        "payment",
+        "checkout",
+        "billing",
+        "bank",
+        "passport",
+        "sign in",
+        "signin",
+        "log in",
+        "login",
+        "security code",
+        "verification code",
+        "secret",
+    ]
+    .iter()
+    .any(|k| r.contains(k))
+    {
         return true;
     }
     // Short words only as whole words ("footprint" contains "otp").
-    r.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "card" | "cards" | "cvc" | "cvv" | "otp" | "totp" | "2fa" | "pin" | "pay" | "iban" | "ssn" | "mfa"))
+    r.split(|c: char| !c.is_alphanumeric()).any(|w| {
+        matches!(
+            w,
+            "card"
+                | "cards"
+                | "cvc"
+                | "cvv"
+                | "otp"
+                | "totp"
+                | "2fa"
+                | "pin"
+                | "pay"
+                | "iban"
+                | "ssn"
+                | "mfa"
+        )
+    })
 }
 
 /// Scheme, host, port and path as an agent, a log or a notification may see them: query and fragment
@@ -186,7 +247,9 @@ pub fn origin_only(url: &str) -> String {
     match Url::parse(url) {
         Ok(mut u) => {
             u.set_path("");
-            origin_path_raw(u.as_str()).trim_end_matches('/').to_string()
+            origin_path_raw(u.as_str())
+                .trim_end_matches('/')
+                .to_string()
         }
         Err(_) => String::new(),
     }
@@ -213,8 +276,14 @@ pub fn scrub_urls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find("://") {
-        let start = rest[..i].rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))).map_or(0, |p| p + 1);
-        let end = rest[i..].find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | '`')).map_or(rest.len(), |e| i + e);
+        let start = rest[..i]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(0, |p| p + 1);
+        let end = rest[i..]
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | '`')
+            })
+            .map_or(rest.len(), |e| i + e);
         out.push_str(&rest[..start]);
         let kept = origin_path(&rest[start..end]);
         out.push_str(if kept.is_empty() { "[url]" } else { &kept });
@@ -264,7 +333,13 @@ pub enum Readback {
     UrlOnly(String),
 }
 
-pub fn complete_handback(reason: &str, private: bool, url_before: &str, url_after: &str, blocks: &mut Blocklist) -> Readback {
+pub fn complete_handback(
+    reason: &str,
+    private: bool,
+    url_before: &str,
+    url_after: &str,
+    blocks: &mut Blocklist,
+) -> Readback {
     if !private && !is_sensitive_reason(reason) {
         return Readback::UrlAndSnapshot;
     }
@@ -333,7 +408,13 @@ mod tests {
     #[test]
     fn sensitive_handback_returns_no_text_and_blocks() {
         let mut b = Blocklist::default();
-        let r = complete_handback("pay with card", false, "https://shop.test/cart?x=1", "https://shop.test/pay?token=abc#f", &mut b);
+        let r = complete_handback(
+            "pay with card",
+            false,
+            "https://shop.test/cart?x=1",
+            "https://shop.test/pay?token=abc#f",
+            &mut b,
+        );
         assert_eq!(r, Readback::UrlOnly("https://shop.test".into()));
         assert!(b.is_blocked("https://shop.test/pay?other=1"));
         assert!(b.is_blocked("https://shop.test/cart"));
@@ -348,7 +429,16 @@ mod tests {
     #[test]
     fn plain_handback_reads_back_normally() {
         let mut b = Blocklist::default();
-        assert_eq!(complete_handback("captcha", false, "https://a.test/", "https://a.test/b", &mut b), Readback::UrlAndSnapshot);
+        assert_eq!(
+            complete_handback(
+                "captcha",
+                false,
+                "https://a.test/",
+                "https://a.test/b",
+                &mut b
+            ),
+            Readback::UrlAndSnapshot
+        );
         assert!(b.is_empty());
     }
 }

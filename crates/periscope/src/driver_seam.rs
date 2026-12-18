@@ -28,11 +28,15 @@ pub trait PageDriver: Send + Sync {
     }
     /// Cookies and storage of this page's context, for saving a profile.
     async fn export_state(&self) -> DriverResult<StorageState> {
-        Err(Error::Unsupported("this engine cannot export its state".into()))
+        Err(Error::Unsupported(
+            "this engine cannot export its state".into(),
+        ))
     }
     /// Refuses every request the policy forbids, at the network level; errors when the engine cannot (the session must not open).
     async fn set_net_policy(&self, _policy: std::sync::Arc<NetPolicy>) -> DriverResult<()> {
-        Err(Error::Unsupported("this engine cannot enforce a domain policy".into()))
+        Err(Error::Unsupported(
+            "this engine cannot enforce a domain policy".into(),
+        ))
     }
     /// URLs refused by the policy since the last call.
     fn take_blocked(&self) -> Vec<String> {
@@ -84,44 +88,71 @@ pub enum GuardError {
     Driver(#[from] Error),
 }
 
-async fn node_of(page: &dyn PageDriver, reference: &str) -> Result<periscope_driver::Node, GuardError> {
+async fn node_of(
+    page: &dyn PageDriver,
+    reference: &str,
+) -> Result<periscope_driver::Node, GuardError> {
     let snap = page.snapshot().await?;
-    snap.find(reference).cloned().ok_or_else(|| GuardError::Driver(Error::ElementNotFound(reference.into())))
+    snap.find(reference)
+        .cloned()
+        .ok_or_else(|| GuardError::Driver(Error::ElementNotFound(reference.into())))
 }
 
 /// A label is not a field: browsers forward focus from it to its control, which the safety rules never judged.
 fn refuse_label(node: &periscope_driver::Node, reference: &str) -> Result<(), GuardError> {
     if node.role == "label" || node.tag.eq_ignore_ascii_case("label") {
-        return Err(GuardError::Refused(format!("{reference} is a label, not a field: type into the field's own ref (the textbox, combobox or checkbox line), not its label")));
+        return Err(GuardError::Refused(format!(
+            "{reference} is a label, not a field: type into the field's own ref (the textbox, combobox or checkbox line), not its label"
+        )));
     }
     Ok(())
 }
 
 /// Looks the node up on a fresh snapshot, applies the safety rules, then writes.
-pub async fn guarded_type(page: &dyn PageDriver, policy: Policy, reference: &str, text: &str) -> Result<(), GuardError> {
+pub async fn guarded_type(
+    page: &dyn PageDriver,
+    policy: Policy,
+    reference: &str,
+    text: &str,
+) -> Result<(), GuardError> {
     let node = node_of(page, reference).await?;
     refuse_label(&node, reference)?;
     safety::check_write(policy, Write::Type, &node).map_err(|r| GuardError::Refused(r.0))?;
     Ok(page.type_text(reference, text).await?)
 }
 
-pub async fn guarded_select(page: &dyn PageDriver, policy: Policy, reference: &str, value: &str) -> Result<(), GuardError> {
+pub async fn guarded_select(
+    page: &dyn PageDriver,
+    policy: Policy,
+    reference: &str,
+    value: &str,
+) -> Result<(), GuardError> {
     let node = node_of(page, reference).await?;
     safety::check_write(policy, Write::Select, &node).map_err(|r| GuardError::Refused(r.0))?;
     Ok(page.select(reference, value).await?)
 }
 
-pub async fn guarded_click(page: &dyn PageDriver, policy: Policy, reference: &str) -> Result<(), GuardError> {
+pub async fn guarded_click(
+    page: &dyn PageDriver,
+    policy: Policy,
+    reference: &str,
+) -> Result<(), GuardError> {
     let node = node_of(page, reference).await?;
     safety::check_write(policy, Write::Click, &node).map_err(|r| GuardError::Refused(r.0))?;
     Ok(page.click(reference).await?)
 }
 
 /// Every field is checked before any is written, so a refusal leaves the form untouched.
-pub async fn guarded_fill(page: &dyn PageDriver, policy: Policy, fields: &[(String, String)]) -> Result<(), GuardError> {
+pub async fn guarded_fill(
+    page: &dyn PageDriver,
+    policy: Policy,
+    fields: &[(String, String)],
+) -> Result<(), GuardError> {
     let snap = page.snapshot().await?;
     for (r, _) in fields {
-        let node = snap.find(r).ok_or_else(|| GuardError::Driver(Error::ElementNotFound(r.clone())))?;
+        let node = snap
+            .find(r)
+            .ok_or_else(|| GuardError::Driver(Error::ElementNotFound(r.clone())))?;
         refuse_label(node, r)?;
         safety::check_write(policy, Write::FillForm, node).map_err(|e| GuardError::Refused(e.0))?;
     }
@@ -145,6 +176,8 @@ pub mod fake {
         pub js_exceptions: Mutex<u32>,
         pub net: Mutex<Option<std::sync::Arc<NetPolicy>>>,
         pub blocked: Mutex<Vec<String>>,
+        /// Cookies/storage a browser context would report for this page; empty by default.
+        pub state: Mutex<StorageState>,
     }
 
     #[async_trait]
@@ -153,7 +186,10 @@ pub mod fake {
             if let Some(p) = self.net.lock().unwrap().as_ref() {
                 if let Err(why) = p.check(url) {
                     self.blocked.lock().unwrap().push(url.to_string());
-                    return Err(Error::Protocol { code: None, message: format!("net::ERR_BLOCKED_BY_CLIENT ({why})") });
+                    return Err(Error::Protocol {
+                        code: None,
+                        message: format!("net::ERR_BLOCKED_BY_CLIENT ({why})"),
+                    });
                 }
             }
             self.writes.lock().unwrap().push(format!("goto {url}"));
@@ -190,6 +226,9 @@ pub mod fake {
         async fn close(&self) -> DriverResult<()> {
             Ok(())
         }
+        async fn export_state(&self) -> DriverResult<StorageState> {
+            Ok(self.state.lock().unwrap().clone())
+        }
         async fn set_net_policy(&self, p: std::sync::Arc<NetPolicy>) -> DriverResult<()> {
             *self.net.lock().unwrap() = Some(p);
             Ok(())
@@ -214,7 +253,12 @@ mod tests {
     use super::*;
 
     fn field(r: &str, ty: &str) -> Node {
-        Node { reference: Some(r.into()), tag: "input".into(), input_type: Some(ty.into()), ..Default::default() }
+        Node {
+            reference: Some(r.into()),
+            tag: "input".into(),
+            input_type: Some(ty.into()),
+            ..Default::default()
+        }
     }
 
     #[tokio::test]
@@ -223,16 +267,27 @@ mod tests {
         guarded_type(&p, Policy::Act, "e1", "hello").await.unwrap();
         let err = guarded_type(&p, Policy::Act, "e2", "pw").await.unwrap_err();
         assert!(matches!(&err, GuardError::Refused(m) if m.contains("handoff")));
-        assert!(matches!(guarded_type(&p, Policy::Act, "e9", "x").await, Err(GuardError::Driver(Error::ElementNotFound(_)))));
+        assert!(matches!(
+            guarded_type(&p, Policy::Act, "e9", "x").await,
+            Err(GuardError::Driver(Error::ElementNotFound(_)))
+        ));
         assert_eq!(*p.writes.lock().unwrap(), vec!["type e1 hello"]);
     }
 
     #[tokio::test]
     async fn a_label_is_refused_so_the_guard_and_the_write_hit_the_same_element() {
-        let label = Node { reference: Some("e1".into()), role: "label".into(), tag: "label".into(), ..Default::default() };
+        let label = Node {
+            reference: Some("e1".into()),
+            role: "label".into(),
+            tag: "label".into(),
+            ..Default::default()
+        };
         let p = page_with(vec![label, field("e2", "password")]);
         let err = guarded_type(&p, Policy::Act, "e1", "pw").await.unwrap_err();
-        assert!(matches!(&err, GuardError::Refused(m) if m.contains("label") && m.contains("own ref")), "{err}");
+        assert!(
+            matches!(&err, GuardError::Refused(m) if m.contains("label") && m.contains("own ref")),
+            "{err}"
+        );
         let r = guarded_fill(&p, Policy::Act, &[("e1".into(), "pw".into())]).await;
         assert!(matches!(r, Err(GuardError::Refused(_))));
         assert!(p.writes.lock().unwrap().is_empty());
@@ -241,10 +296,17 @@ mod tests {
     #[tokio::test]
     async fn fill_is_all_or_nothing() {
         let p = page_with(vec![field("e1", "text"), field("e2", "password")]);
-        let r = guarded_fill(&p, Policy::Act, &[("e1".into(), "a".into()), ("e2".into(), "b".into())]).await;
+        let r = guarded_fill(
+            &p,
+            Policy::Act,
+            &[("e1".into(), "a".into()), ("e2".into(), "b".into())],
+        )
+        .await;
         assert!(matches!(r, Err(GuardError::Refused(_))));
         assert!(p.writes.lock().unwrap().is_empty());
-        guarded_fill(&p, Policy::Act, &[("e1".into(), "a".into())]).await.unwrap();
+        guarded_fill(&p, Policy::Act, &[("e1".into(), "a".into())])
+            .await
+            .unwrap();
         assert_eq!(p.writes.lock().unwrap().len(), 1);
     }
 

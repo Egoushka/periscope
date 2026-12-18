@@ -14,7 +14,11 @@ pub const BUILT_IN: &str = "owner";
 
 /// A person id becomes a directory name, so only plain characters pass; no transformation, so two ids never collapse into one.
 pub fn valid_person(p: &str) -> bool {
-    !p.is_empty() && p.len() <= 64 && !p.starts_with('.') && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+    !p.is_empty()
+        && p.len() <= 64
+        && !p.starts_with('.')
+        && p.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
 }
 
 /// Root of one person's profiles and action logs.
@@ -69,7 +73,10 @@ pub enum TokenError {
 }
 
 fn digest(token: &str) -> String {
-    Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 #[derive(Debug, Default)]
@@ -93,29 +100,54 @@ impl TokenStore {
                 }
                 // A state file that is there but cannot be read counts as disabled: a damaged file never switches a person on.
                 let state = state_file(data_dir, &person);
-                if state.exists() && !std::fs::read(&state).ok().and_then(|b| serde_json::from_slice::<State>(&b).ok()).is_some_and(|s| !s.disabled) {
+                if state.exists()
+                    && !std::fs::read(&state)
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<State>(&b).ok())
+                        .is_some_and(|s| !s.disabled)
+                {
                     off.insert(person.clone());
                 }
-                match std::fs::read(tokens_file(data_dir, &person)).ok().and_then(|b| serde_json::from_slice::<Vec<Record>>(&b).ok()) {
+                match std::fs::read(tokens_file(data_dir, &person))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Vec<Record>>(&b).ok())
+                {
                     Some(v) if !v.is_empty() => {
                         map.insert(person, v);
                     }
                     Some(_) => {}
-                    None if tokens_file(data_dir, &person).exists() => tracing::warn!(person, "tokens.json unreadable; its tokens are refused"),
+                    None if tokens_file(data_dir, &person).exists() => {
+                        tracing::warn!(person, "tokens.json unreadable; its tokens are refused")
+                    }
                     None => {}
                 }
             }
         }
-        TokenStore { data_dir: Some(data_dir.to_path_buf()), by_person: Mutex::new(map), disabled: Mutex::new(off) }
+        TokenStore {
+            data_dir: Some(data_dir.to_path_buf()),
+            by_person: Mutex::new(map),
+            disabled: Mutex::new(off),
+        }
     }
 
     fn save(&self, person: &str, recs: &[Record]) -> Result<(), TokenError> {
-        self.write(person, tokens_file, &serde_json::to_vec_pretty(recs).map_err(|e| TokenError::Storage(e.to_string()))?)
+        self.write(
+            person,
+            tokens_file,
+            &serde_json::to_vec_pretty(recs).map_err(|e| TokenError::Storage(e.to_string()))?,
+        )
     }
 
     /// Temp file, then rename, so a crash leaves the old file or the new one, never half of one.
-    fn write(&self, person: &str, path: fn(&Path, &str) -> PathBuf, bytes: &[u8]) -> Result<(), TokenError> {
-        let Some(dir) = &self.data_dir else { return Err(TokenError::Storage("no data directory".into())) };
+    fn write(
+        &self,
+        person: &str,
+        path: fn(&Path, &str) -> PathBuf,
+        bytes: &[u8],
+    ) -> Result<(), TokenError> {
+        let Some(dir) = &self.data_dir else {
+            return Err(TokenError::Storage("no data directory".into()));
+        };
         let file = path(dir, person);
         let io = |e: std::io::Error| TokenError::Storage(e.to_string());
         create_private_dir(file.parent().unwrap_or(dir)).map_err(io)?;
@@ -125,11 +157,17 @@ impl TokenStore {
     }
 
     pub fn is_disabled(&self, person: &str) -> bool {
-        self.disabled.lock().unwrap_or_else(|e| e.into_inner()).contains(person)
+        self.disabled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(person)
     }
 
     pub fn disabled_people(&self) -> HashSet<String> {
-        self.disabled.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.disabled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Switching off takes effect in memory first, so a failed write still refuses the person now; the error says it will not survive a restart.
@@ -137,13 +175,20 @@ impl TokenStore {
         if !valid_person(person) || person == BUILT_IN {
             return Err(TokenError::Invalid("bad person".into()));
         }
-        let bytes = serde_json::to_vec_pretty(&State { disabled: off }).map_err(|e| TokenError::Storage(e.to_string()))?;
+        let bytes = serde_json::to_vec_pretty(&State { disabled: off })
+            .map_err(|e| TokenError::Storage(e.to_string()))?;
         if off {
-            self.disabled.lock().unwrap_or_else(|e| e.into_inner()).insert(person.to_string());
+            self.disabled
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(person.to_string());
             return self.write(person, state_file, &bytes);
         }
         self.write(person, state_file, &bytes)?;
-        self.disabled.lock().unwrap_or_else(|e| e.into_inner()).remove(person);
+        self.disabled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(person);
         Ok(())
     }
 
@@ -164,7 +209,9 @@ impl TokenStore {
             return Err(TokenError::Invalid("bad person".into()));
         }
         if !crate::profiles::valid_name(name) || name.len() > 64 {
-            return Err(TokenError::Invalid("name: letters, digits, dot, dash and underscore, up to 64".into()));
+            return Err(TokenError::Invalid(
+                "name: letters, digits, dot, dash and underscore, up to 64".into(),
+            ));
         }
         let mut map = self.by_person.lock().unwrap_or_else(|e| e.into_inner());
         let recs = map.entry(person.to_string()).or_default();
@@ -173,7 +220,12 @@ impl TokenStore {
         }
         let token = format!("pst_{}", random_id(32));
         let mut next = recs.clone();
-        next.push(Record { name: name.into(), hash: digest(&token), created: iso_now(), last_used: None });
+        next.push(Record {
+            name: name.into(),
+            hash: digest(&token),
+            created: iso_now(),
+            last_used: None,
+        });
         self.save(person, &next)?;
         *recs = next;
         Ok(token)
@@ -181,13 +233,23 @@ impl TokenStore {
 
     pub fn list(&self, person: &str) -> Vec<TokenInfo> {
         let map = self.by_person.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(person).into_iter().flatten().map(|r| TokenInfo { name: r.name.clone(), created: r.created.clone(), last_used: r.last_used.clone() }).collect()
+        map.get(person)
+            .into_iter()
+            .flatten()
+            .map(|r| TokenInfo {
+                name: r.name.clone(),
+                created: r.created.clone(),
+                last_used: r.last_used.clone(),
+            })
+            .collect()
     }
 
     /// `Ok(false)` when this person has no token of that name.
     pub fn revoke(&self, person: &str, name: &str) -> Result<bool, TokenError> {
         let mut map = self.by_person.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(recs) = map.get_mut(person) else { return Ok(false) };
+        let Some(recs) = map.get_mut(person) else {
+            return Ok(false);
+        };
         let next: Vec<Record> = recs.iter().filter(|r| r.name != name).cloned().collect();
         if next.len() == recs.len() {
             return Ok(false);
@@ -220,7 +282,12 @@ impl TokenStore {
     }
 
     pub fn counts(&self) -> HashMap<String, usize> {
-        self.by_person.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(p, r)| (p.clone(), r.len())).collect()
+        self.by_person
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(p, r)| (p.clone(), r.len()))
+            .collect()
     }
 }
 
@@ -233,7 +300,16 @@ mod tests {
         for ok in ["owner", "yehor", "a.b-c_d", "x@y.test"] {
             assert!(valid_person(ok), "{ok}");
         }
-        for bad in ["", ".hidden", "..", "a/b", "a b", "a\\b", "é", &"x".repeat(65)] {
+        for bad in [
+            "",
+            ".hidden",
+            "..",
+            "a/b",
+            "a b",
+            "a\\b",
+            "é",
+            &"x".repeat(65),
+        ] {
             assert!(!valid_person(bad), "{bad}");
         }
     }
@@ -252,7 +328,10 @@ mod tests {
         let s = TokenStore::load(dir.path());
         let t = s.create("ann", "laptop").unwrap();
         assert!(matches!(s.create("ann", "laptop"), Err(TokenError::Exists)));
-        assert!(matches!(s.create("ann", "bad name"), Err(TokenError::Invalid(_))));
+        assert!(matches!(
+            s.create("ann", "bad name"),
+            Err(TokenError::Invalid(_))
+        ));
         assert!(matches!(s.create("../x", "n"), Err(TokenError::Invalid(_))));
         assert_eq!(s.find(&t).as_deref(), Some("ann"));
         assert_eq!(s.find("pst_wrong"), None);
@@ -279,7 +358,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
     }
 
@@ -313,9 +395,18 @@ mod tests {
         assert!(s.is_disabled("ann"));
         assert_eq!(s.find(&t), None);
         s.set_disabled("ann", false).unwrap();
-        assert_eq!(TokenStore::load(dir.path()).find(&t).as_deref(), Some("ann"));
-        assert!(matches!(s.set_disabled("owner", true), Err(TokenError::Invalid(_))));
-        assert!(matches!(s.set_disabled("../x", true), Err(TokenError::Invalid(_))));
+        assert_eq!(
+            TokenStore::load(dir.path()).find(&t).as_deref(),
+            Some("ann")
+        );
+        assert!(matches!(
+            s.set_disabled("owner", true),
+            Err(TokenError::Invalid(_))
+        ));
+        assert!(matches!(
+            s.set_disabled("../x", true),
+            Err(TokenError::Invalid(_))
+        ));
     }
 
     #[test]

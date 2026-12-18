@@ -145,8 +145,14 @@ A Mac app the owner can use as his main browser, and the same session an agent w
 2. **Request kernel** (`docs/specs/2026-12-18-request-kernel.md`): one request -> resource
    primitive shared by Test and Browser (typed extraction, session-scoped identity and
    policy, cache/coalescing/budgets, federated search over configured sources and the
-   session graph, render/hand-off continuation). Build K1–K6 on local servers; this is how
-   agents use the wider internet beyond rendered pages.
+   session graph, render/hand-off continuation). K1, K2 and K4 landed (`request` and
+   `search` MCP tools, markdown-first discovery, per-person sources); build K3, K5 and K6
+   next on local servers. Web Bot Auth and WebMCP bridges exist as internal prototypes in
+   `webbotauth.rs`/`webmcp.rs`, not exposed as MCP tools until the owner answers the open
+   questions. The browser-technology survey
+   (`docs/research/2026-12-18-browser-technology-landscape.md`) lists what else to wrap
+   (`hickory-resolver`, `feed-rs`/`dom_smoothie`, `moka`/`singleflight`, `tantivy`, Web Bot
+   Auth, WebMCP/annotations, `adblock-rust`, `webrtc-rs`) and the inner-logic ideas.
 3. **T2**: run `labeler`, `packages/atlas`, `packages/ui`; close the missing-call list in
    frequency order (`waitForTimeout`, `waitForFunction`, `expect.poll`, route/events,
    fixtures, `beforeAll`/`afterAll`, `page.request`, screenshots baseline).
