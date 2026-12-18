@@ -66,10 +66,13 @@ a check it has no use for, and the browser's rules are never loosened to make a 
   test times / 3 matches wall time), so the old default worker cap of 4 and the bench's
   `--workers 3` were leaving most of a 24-core box idle. The default is now half the
   logical cores, capped at 12: the same suite took **53.0 s wall** (50.0 s reported) at 12
-  workers on a loaded box (load 23–40) versus 132 s at 3 workers at load 27. The remaining
-  floor is the slowest test (ELK batch, 7.5–9.2 s when quiet); target is full `web/console`
-  **≤15 s** on a quiet 24-core box with every check kept, then lower per-action and
-  per-test cost.
+  workers on a loaded box (load 23–40) versus 132 s at 3 workers at load 27. After replacing
+  Playwright's per-analysis axe injection/blank-page round trip with an in-document cached
+  axe shim (violations group by default, gzip report on the wire), making `networkidle`
+  event-driven with a bounded quiet period, and clearing inflight requests on main-frame
+  navigation, the full suite ran **22.565 s** and **23.990 s** wall at load ~10–13 with all
+  checks kept (`docs/measurements/2026-12-18-speed-slice.md`). Target remains **≤15 s** on a
+  quiet 24-core box with every check kept, then lower per-action and per-test cost.
 - **The research is measured, not guessed.** `docs/research/2026-12-18-playwright-replacement.md`
   scans the real suites: role/name and test id dominate; Node-side hooks, `poll`,
   `waitForTimeout`, `route`, events, `addInitScript` and contexts are the next tier. That
@@ -136,16 +139,22 @@ A Mac app the owner can use as his main browser, and the same session an agent w
 ## What's next
 
 1. **T9 speed first**: keep the suite green while driving `web/console` toward ≤15 s on a
-   quiet 24-core box. Default worker scaling is done; next profile and cut the longest
-   test (8-tab ELK batch) and per-action/test setup cost, and bench with default workers.
-2. **T2**: run `labeler`, `packages/atlas`, `packages/ui`; close the missing-call list in
+   quiet 24-core box. Default worker scaling, the in-place axe shim and event-driven
+   `networkidle` are done; next bench on a quiet box and cut the longest test and
+   per-action/test setup cost, then re-run the paired bench.
+2. **Request kernel** (`docs/specs/2026-12-18-request-kernel.md`): one request -> resource
+   primitive shared by Test and Browser (typed extraction, session-scoped identity and
+   policy, cache/coalescing/budgets, federated search over configured sources and the
+   session graph, render/hand-off continuation). Build K1–K6 on local servers; this is how
+   agents use the wider internet beyond rendered pages.
+3. **T2**: run `labeler`, `packages/atlas`, `packages/ui`; close the missing-call list in
    frequency order (`waitForTimeout`, `waitForFunction`, `expect.poll`, route/events,
    fixtures, `beforeAll`/`afterAll`, `page.request`, screenshots baseline).
-3. **T4–T8**: trace for a failing test, route/waitForResponse test, context isolation test,
+4. **T4–T8**: trace for a failing test, route/waitForResponse test, context isolation test,
    self-hosted CI on Periscope Test, library scripts in `personal-website` and `kiwi`.
-4. **B-a / B-b**: Mac app skeleton with hub sign-in and one live session, then the WebKit
+5. **B-a / B-b**: Mac app skeleton with hub sign-in and one live session, then the WebKit
    tab behind `PageDriver` in the app's control plane.
-5. **Then the browser's 4.5 table** in its order, video path, moves, and the later parts.
+6. **Then the browser's 4.5 table** in its order, video path, moves, and the later parts.
 
 ## How it is judged
 

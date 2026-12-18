@@ -144,6 +144,24 @@ async fn network_idle_waits_for_inflight_requests_then_a_quiet_period() {
 }
 
 #[tokio::test]
+async fn a_new_document_drops_requests_aborted_by_navigation() {
+    let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let p = b.default_context().new_page().await.unwrap();
+    // A preload started by the old document and aborted by navigation never reports loadingFinished.
+    fake.event("S1", "Network.requestWillBeSent", json!({"requestId": "preload", "type": "Script"}));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(matches!(p.wait_network_idle(Duration::from_millis(100)).await, Err(Error::Timeout(_))));
+    fake.event("S1", "Page.frameNavigated", json!({"frame": {"id": "main", "url": "http://x.test/next"}}));
+    p.wait_network_idle(Duration::from_secs(2)).await.unwrap();
+    // A subframe navigating must not clear the main document's requests.
+    fake.event("S1", "Network.requestWillBeSent", json!({"requestId": "sub", "type": "XHR"}));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    fake.event("S1", "Page.frameNavigated", json!({"frame": {"id": "sub", "parentId": "main", "url": "http://x.test/frame"}}));
+    assert!(matches!(p.wait_network_idle(Duration::from_millis(100)).await, Err(Error::Timeout(_))));
+}
+
+#[tokio::test]
 async fn worker_network_events_count_for_idle_and_auto_attach_resumes() {
     let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
     let b = connect(&fake.http, Engine::Chromium).await.unwrap();

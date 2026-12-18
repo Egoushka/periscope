@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::browser::BrowserInner;
 use crate::conn::{Event, CLOSED_EVENT};
@@ -28,6 +28,8 @@ struct PageInner {
     target: String,
     session: String,
     state: Arc<Mutex<PageState>>,
+    /// Advances whenever an event changes the page state, waking `wait_network_idle` without polling.
+    net: watch::Sender<u64>,
 }
 
 #[derive(Default)]
@@ -101,6 +103,9 @@ pub(crate) fn apply_event(st: &mut PageState, session: &str, target: &str, ev: &
             st.errors.push(JsError { kind: "log.error".into(), text: e["text"].as_str().unwrap_or("").into(), url: e["url"].as_str().map(str::to_string), line: e["lineNumber"].as_u64().map(|l| l as u32 + 1) });
         }
         "Page.frameNavigated" if p["frame"].get("parentId").is_none() => {
+            // A new document aborts the old document's requests; Chromium may not report each one as failed,
+            // so drop them here or one aborted preload would keep every later `networkidle` from settling.
+            st.inflight.clear();
             st.layout = None;
             st.max_req_dur = Duration::ZERO;
         }
@@ -108,9 +113,12 @@ pub(crate) fn apply_event(st: &mut PageState, session: &str, target: &str, ev: &
     }
 }
 
-/// Quiet period required after the last network activity: twice the slowest observed request, at least 100 ms.
+/// Quiet period required after the last network activity: twice the slowest observed request, bounded.
+/// The old lower bound was 100 ms with no upper bound, so one slow asset made every later `networkidle`
+/// wait seconds long. The upper bound keeps the settle gap a fixed small cost while still catching the
+/// requests a page starts right after a response.
 pub(crate) fn quiet_period(st: &PageState) -> Duration {
-    (st.max_req_dur * 2).max(Duration::from_millis(100))
+    (st.max_req_dur * 2).clamp(Duration::from_millis(50), Duration::from_millis(100))
 }
 
 pub(crate) fn is_network_idle(st: &PageState, now: Instant) -> bool {
@@ -186,8 +194,10 @@ impl Page {
         let r = browser.conn.call("Target.attachToTarget", json!({"targetId": target, "flatten": true}), None).await?;
         let session = r["sessionId"].as_str().ok_or_else(|| Error::protocol("attachToTarget returned no sessionId"))?.to_string();
         let state = Arc::new(Mutex::new(PageState::default()));
+        let (net, _net_rx) = watch::channel(0u64);
         {
             let (state, session, target) = (state.clone(), session.clone(), target.clone());
+            let net = net.clone();
             let conn = browser.conn.clone();
             tokio::spawn(async move {
                 loop {
@@ -211,7 +221,11 @@ impl Page {
                                     state.lock().unwrap().child_sessions.remove(child);
                                 }
                             }
-                            apply_event(&mut state.lock().unwrap(), &session, &target, &ev, Instant::now());
+                            {
+                                let mut st = state.lock().unwrap();
+                                apply_event(&mut st, &session, &target, &ev, Instant::now());
+                            }
+                            net.send_modify(|n| *n = n.wrapping_add(1));
                             if end {
                                 break;
                             }
@@ -222,7 +236,7 @@ impl Page {
                 }
             });
         }
-        let page = Page { inner: Arc::new(PageInner { browser: browser.clone(), ctx, target: target.clone(), session, state }) };
+        let page = Page { inner: Arc::new(PageInner { browser: browser.clone(), ctx, target: target.clone(), session, state, net }) };
         for m in ["Page.enable", "Runtime.enable", "Network.enable", "Log.enable"] {
             let _ = page.cdp(m, json!({})).await;
         }
@@ -623,23 +637,39 @@ impl Page {
         Ok(Screencast { rx: frames, page: self.clone() })
     }
 
-    /// Waits until no request is in flight and none started for a quiet period.
+    /// Waits until no request is in flight and none started for a quiet period. Wakes when an event advances
+    /// the page state or the current quiet period ends; no polling loop.
     pub async fn wait_network_idle(&self, timeout: Duration) -> Result<()> {
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut changed = self.inner.net.subscribe();
         loop {
-            {
+            let now = Instant::now();
+            let (closed, idle, wake_at) = {
                 let st = self.inner.state.lock().unwrap();
-                if st.closed {
-                    return Err(Error::Closed);
-                }
-                if is_network_idle(&st, Instant::now()) {
-                    return Ok(());
-                }
+                let idle = is_network_idle(&st, now);
+                let wake_at = if st.inflight.is_empty() {
+                    st.last_activity.map(|t| t + quiet_period(&st))
+                } else {
+                    None
+                };
+                (st.closed, idle, wake_at)
+            };
+            if closed {
+                return Err(Error::Closed);
             }
-            if tokio::time::Instant::now() >= deadline {
+            if idle {
+                return Ok(());
+            }
+            let now_tok = tokio::time::Instant::now();
+            if now_tok >= deadline {
                 return Err(Error::Timeout("network did not become idle".into()));
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            let until = wake_at
+                .map(tokio::time::Instant::from_std)
+                .map(|t| t.max(now_tok))
+                .unwrap_or(deadline)
+                .min(deadline);
+            let _ = tokio::time::timeout_at(until, changed.changed()).await;
         }
     }
 
