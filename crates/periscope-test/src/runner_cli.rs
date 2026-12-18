@@ -548,7 +548,7 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
                 failures.push((label, err));
             }
         }
-        results_json.push(json!({
+        let mut row = json!({
             "file": file,
             "title": title,
             "titlePath": title_path,
@@ -556,7 +556,14 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
             "status": status,
             "durationMs": duration,
             "error": msg.get("error"),
-        }));
+        });
+        if let Some(trace) = msg.get("trace") {
+            row["trace"] = trace.clone();
+        }
+        if let Some(file) = msg.get("traceFile") {
+            row["traceFile"] = file.clone();
+        }
+        results_json.push(row);
     }
     for h in handles {
         let _ = h.await;

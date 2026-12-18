@@ -98,6 +98,213 @@ export class Response {
   ok() { return this._status >= 200 && this._status < 300; }
 }
 
+function headerRecord(headers: any): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headers) return out;
+  if (Array.isArray(headers)) {
+    for (const [k, v] of headers) if (k !== undefined && v !== undefined) out[String(k)] = String(v);
+    return out;
+  }
+  for (const [k, v] of Object.entries(headers)) {
+    if (v === undefined || v === null) continue;
+    out[k] = Array.isArray(v) ? v.map(String).join(', ') : String(v);
+  }
+  return out;
+}
+
+function hasHeader(headers: Record<string, string>, name: string): boolean {
+  const lower = name.toLowerCase();
+  return Object.keys(headers).some((k) => k.toLowerCase() === lower);
+}
+
+function encodeForm(form: any): string {
+  if (form instanceof URLSearchParams) return form.toString();
+  const params = new URLSearchParams();
+  if (Array.isArray(form)) {
+    for (const pair of form) {
+      if (Array.isArray(pair) && pair.length >= 2) params.append(String(pair[0]), String(pair[1]));
+      else if (pair && typeof pair === 'object' && 'name' in pair) params.append(String(pair.name), String((pair as any).value ?? ''));
+    }
+    return params.toString();
+  }
+  for (const [k, v] of Object.entries(form ?? {})) {
+    if (v === undefined) continue;
+    if (Array.isArray(v)) for (const item of v) params.append(k, String(item));
+    else params.append(k, String(v));
+  }
+  return params.toString();
+}
+
+function appendParams(target: string, params: any): string {
+  if (params === undefined || params === null) return target;
+  const url = new URL(target);
+  if (params instanceof URLSearchParams) {
+    for (const [k, v] of params) url.searchParams.append(k, v);
+  } else if (Array.isArray(params)) {
+    for (const pair of params) {
+      if (Array.isArray(pair) && pair.length >= 2) url.searchParams.append(String(pair[0]), String(pair[1]));
+      else if (pair && typeof pair === 'object' && 'name' in pair) url.searchParams.append(String(pair.name), String((pair as any).value ?? ''));
+    }
+  } else {
+    for (const [k, v] of Object.entries(params)) {
+      if (v === undefined) continue;
+      if (Array.isArray(v)) for (const item of v) url.searchParams.append(k, String(item));
+      else url.searchParams.append(k, String(v));
+    }
+  }
+  return url.href;
+}
+
+function resolveUrl(url: string, baseURL?: string): string {
+  const target = String(url);
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target)) return target;
+  if (!baseURL) return target;
+  return new URL(target, baseURL).href;
+}
+
+export class APIResponse {
+  _raw: any;
+  _body: Buffer | null;
+
+  constructor(raw: any) {
+    this._raw = raw;
+    this._body = null;
+  }
+  status(): number { return Number(this._raw.status ?? 0); }
+  statusText(): string { return String(this._raw.statusText ?? ''); }
+  ok(): boolean { return !!this._raw.ok; }
+  url(): string { return String(this._raw.url ?? ''); }
+  headers(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(this._raw.headers ?? {})) out[k.toLowerCase()] = String(v);
+    return out;
+  }
+  headersArray(): Array<{ name: string; value: string }> {
+    return Object.entries(this.headers()).map(([name, value]) => ({ name, value }));
+  }
+  async body(): Promise<Buffer> {
+    if (!this._body) this._body = Buffer.from(String(this._raw.bodyBase64 ?? ''), 'base64');
+    return this._body;
+  }
+  async text(): Promise<string> {
+    return (await this.body()).toString('utf8');
+  }
+  async json(): Promise<any> {
+    return JSON.parse(await this.text());
+  }
+  async dispose(): Promise<void> {}
+}
+
+export class APIRequestContext {
+  _rpc: any;
+  _requestId: string | null;
+  _contextId: string | undefined;
+  _baseURL: string | undefined;
+  _extraHeaders: Record<string, string>;
+  _disposed: boolean;
+
+  constructor(rpc: any, options: any = {}) {
+    this._rpc = rpc;
+    this._requestId = options.requestId ?? null;
+    this._contextId = options.contextId ?? options.context;
+    this._baseURL = options.baseURL;
+    this._extraHeaders = headerRecord(options.extraHTTPHeaders ?? options.headers);
+    this._disposed = false;
+  }
+
+  async _ensureRequest(): Promise<string> {
+    if (this._disposed) throw new Error('Target request context has been disposed');
+    if (!this._requestId) {
+      const params: any = {};
+      if (this._contextId) params.context = this._contextId;
+      const r = await this._rpc.call('request.new', params);
+      this._requestId = r.request;
+    }
+    return this._requestId;
+  }
+
+  async _fetch(method: string, url: string, options: any = {}): Promise<APIResponse> {
+    const id = await this._ensureRequest();
+    const baseURL = options.baseURL ?? this._baseURL ?? state.baseURL;
+    let target = resolveUrl(url, baseURL);
+    if (options.params !== undefined) target = appendParams(target, options.params);
+
+    const headers: Record<string, string> = { ...this._extraHeaders, ...headerRecord(options.headers) };
+    const params: any = {
+      request: id,
+      method: String(method).toUpperCase(),
+      url: target,
+      headers,
+    };
+    if (options.timeout !== undefined) params.timeoutMs = Number(options.timeout);
+    if (options.maxRedirects !== undefined) params.maxRedirects = Number(options.maxRedirects);
+
+    if (options.json !== undefined) {
+      params.body = JSON.stringify(options.json);
+      if (!hasHeader(headers, 'content-type')) headers['content-type'] = 'application/json';
+    } else if (options.form !== undefined) {
+      params.body = encodeForm(options.form);
+      if (!hasHeader(headers, 'content-type')) headers['content-type'] = 'application/x-www-form-urlencoded';
+    } else if (options.data !== undefined) {
+      const data = options.data;
+      if (Buffer.isBuffer(data) || data instanceof Uint8Array) {
+        params.bodyBase64 = Buffer.from(data).toString('base64');
+      } else if (typeof data === 'string') {
+        params.body = data;
+      } else {
+        params.body = JSON.stringify(data);
+        if (!hasHeader(headers, 'content-type')) headers['content-type'] = 'application/json';
+      }
+    }
+    params.headers = headers;
+
+    const r = await this._rpc.call('request.fetch', params);
+    if (r.trace && state.traceSink) {
+      try {
+        state.traceSink(r.trace);
+      } catch {}
+    }
+    const response = new APIResponse(r);
+    if (options.failOnStatusCode && !response.ok()) {
+      throw new Error(`Request failed: ${response.status()} ${response.statusText()} ${target}`);
+    }
+    return response;
+  }
+
+  async fetch(url: string, options: any = {}): Promise<APIResponse> {
+    return this._fetch(options.method ?? 'GET', url, options);
+  }
+  async get(url: string, options: any = {}): Promise<APIResponse> {
+    return this._fetch('GET', url, options);
+  }
+  async post(url: string, options: any = {}): Promise<APIResponse> {
+    return this._fetch('POST', url, options);
+  }
+  async put(url: string, options: any = {}): Promise<APIResponse> {
+    return this._fetch('PUT', url, options);
+  }
+  async patch(url: string, options: any = {}): Promise<APIResponse> {
+    return this._fetch('PATCH', url, options);
+  }
+  async delete(url: string, options: any = {}): Promise<APIResponse> {
+    return this._fetch('DELETE', url, options);
+  }
+  async head(url: string, options: any = {}): Promise<APIResponse> {
+    return this._fetch('HEAD', url, options);
+  }
+  async dispose(): Promise<void> {
+    if (this._disposed) return;
+    this._disposed = true;
+    const id = this._requestId;
+    this._requestId = null;
+    if (id) {
+      try {
+        await this._rpc.call('request.dispose', { request: id });
+      } catch {}
+    }
+  }
+}
+
 function globMatcher(pattern: any): (url: string) => boolean {
   if (pattern instanceof RegExp) return (url) => pattern.test(url);
   if (typeof pattern === 'function') return (url) => !!pattern(url);
@@ -257,9 +464,16 @@ function headerPairs(headers: any): Array<[string, string]> {
 export class Context {
   page: Page;
   contextId: string;
+  _apiRequest?: APIRequestContext;
   constructor(page: Page, contextId: string) {
     this.page = page;
     this.contextId = contextId;
+  }
+  get request(): APIRequestContext {
+    if (!this._apiRequest) {
+      this._apiRequest = new APIRequestContext(this.page._rpc(), { contextId: this.contextId });
+    }
+    return this._apiRequest;
   }
   async cookies() {
     const r = await this.page._rpc().call('context.cookies', { context: this.contextId });
@@ -337,6 +551,7 @@ export class Page {
 
   _rpc() { return this._rpcClient; }
   context() { return this._context; }
+  get request() { return this._context.request; }
   get keyboard() { return this._keyboard; }
   get mouse() { return this._mouse; }
   mainFrame() { return new Frame(this); }
@@ -852,6 +1067,16 @@ function makeExpect(actual: any, negated: boolean): any {
   let specific: any = {};
   if (actual instanceof Locator) specific = locatorExpect(actual, negated);
   else if (actual instanceof Page) specific = pageExpect(actual, negated);
+  else if (actual instanceof APIResponse) {
+    specific.toBeOK = async () => {
+      const ok = actual.ok();
+      if (negated ? ok : !ok) {
+        throw new AssertionError(
+          `expect(response).toBeOK: expected status 2xx, got ${actual.status()} ${actual.statusText()}`,
+        );
+      }
+    };
+  }
   const out: any = { ...generic, ...specific };
   Object.defineProperty(out, 'not', {
     get() { return makeExpect(actual, !negated); },

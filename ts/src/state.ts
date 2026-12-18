@@ -15,6 +15,7 @@ export const state: {
   expectTimeoutMs: number;
   actionTimeoutMs: number;
   testIdAttribute: string | undefined;
+  traceSink?: (event: any) => void;
 } = {
   rpc: null,
   currentTest: null,

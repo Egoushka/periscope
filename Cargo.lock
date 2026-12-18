@@ -1922,6 +1922,7 @@ dependencies = [
  "feed-rs",
  "futures-util",
  "hickory-resolver",
+ "httpdate",
  "periscope-driver",
  "png",
  "rand 0.8.8",
@@ -2000,11 +2001,13 @@ name = "periscope-test"
 version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
+ "periscope",
  "periscope-driver",
  "periscope-engines",
  "serde",
  "serde_json",
  "tokio",
+ "url",
 ]
 
 [[package]]

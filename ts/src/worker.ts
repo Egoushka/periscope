@@ -2,6 +2,7 @@
 // through a per-worker `periscope-test serve` process, and reports results as JSON lines.
 
 import { readFileSync } from 'node:fs';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
@@ -10,6 +11,7 @@ import { RpcClient } from './rpc.ts';
 import { state, SkipSignal } from './state.ts';
 import {
   Page,
+  APIRequestContext,
   effectiveAfterEach,
   effectiveBeforeEach,
   registry,
@@ -59,6 +61,59 @@ function timeoutsFor(cfg: WorkerConfig) {
   };
 }
 
+// Which Playwright fixtures a test or hook asks for. Parsing the parameter destructuring lets a
+// `{ request }` test skip starting Chromium entirely.
+function fixtureUse(fn: Function): { page: boolean; context: boolean; request: boolean } {
+  const src = Function.prototype.toString.call(fn);
+  const match = src.match(/^\s*(?:async\s+)?(?:function\b[^(]*)?\(([\s\S]*?)\)/);
+  const params = match?.[1] ?? '';
+  const names = new Set<string>();
+  const brace = params.match(/\{([\s\S]*?)\}/);
+  if (brace) {
+    for (const part of brace[1].split(',')) {
+      const raw = part.trim();
+      if (!raw) continue;
+      const name = raw.split(/[:=]/)[0].trim().replace(/^\.\.\./, '');
+      if (name) names.add(name);
+    }
+  } else {
+    for (const n of ['page', 'context', 'request']) {
+      if (new RegExp(`\\b${n}\\b`).test(params)) names.add(n);
+    }
+  }
+  return { page: names.has('page'), context: names.has('context'), request: names.has('request') };
+}
+
+function fixtureNeeds(test: any, cfg: WorkerConfig): { browser: boolean; request: boolean } {
+  const uses = [
+    test.fn,
+    ...effectiveBeforeEach(test),
+    ...effectiveAfterEach(test),
+  ].map((fn) => fixtureUse(fn));
+  const browser = uses.some((u) => u.page || u.context);
+  const request = uses.some((u) => u.request);
+  return { browser, request };
+}
+
+function traceEnabled(setting: any): boolean {
+  if (setting === true) return true;
+  const s = String(setting ?? '').toLowerCase();
+  return s === 'on' || s === 'all' || s === 'retain-on-failure' || s === 'on-first-retry';
+}
+
+function traceRetained(setting: any, status: string, attempt = 0): boolean {
+  if (!traceEnabled(setting)) return false;
+  const s = String(setting ?? '').toLowerCase();
+  if (s === 'retain-on-failure') return status === 'failed';
+  if (s === 'on-first-retry') return attempt > 0;
+  return true;
+}
+
+function tracePath(outDir: string, test: any): string {
+  const file = String(test.file ?? 'test').replace(/[^a-zA-Z0-9._-]+/g, '_');
+  return resolve(outDir, `${file}-${test.index ?? 0}`, 'trace.jsonl');
+}
+
 async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: string) {
   const cwd = process.cwd();
   resetRegistry();
@@ -70,17 +125,24 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
   let rpc: RpcClient | null = null;
   let launched = false;
 
+  async function ensureRpc() {
+    if (!rpc) {
+      rpc = new RpcClient();
+      state.rpc = rpc;
+    }
+    return rpc;
+  }
+
   async function ensureBrowser() {
-    if (!rpc) rpc = new RpcClient();
+    const client = await ensureRpc();
     if (!launched) {
       const params: any = { timeouts: timeoutsFor(cfg) };
       if (cfg.use?.testIdAttribute) params.testIdAttribute = cfg.use.testIdAttribute;
-      await rpc.call('browser.launch', params);
+      await client.call('browser.launch', params);
       launched = true;
-      state.rpc = rpc;
       state.testIdAttribute = cfg.use?.testIdAttribute;
     }
-    return rpc;
+    return client;
   }
 
   async function listTests() {
@@ -101,16 +163,18 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
       return;
     }
     const started = Date.now();
-    const rpcClient = await ensureBrowser();
+    const rpcClient = await ensureRpc();
     const testCfg = testConfigFor(test, { ...(cfg.use ?? {}), ...projectUse });
     const baseTimeout = cfg.timeout ?? 30000;
     state.baseURL = testCfg.baseURL;
     state.defaultTimeoutMs = baseTimeout;
     state.expectTimeoutMs = cfg.expect?.timeout ?? 5000;
     state.actionTimeoutMs = testCfg.actionTimeout ?? Math.max(baseTimeout, 30000);
+    const needed = fixtureNeeds(test, cfg);
 
     let contextId: string | null = null;
     let page: Page | null = null;
+    let apiRequest: APIRequestContext | null = null;
     let timedOut = false;
     let timeoutMs = baseTimeout;
     let timer: any = null;
@@ -136,18 +200,36 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
     let status: 'passed' | 'failed' | 'skipped' = 'passed';
     let error: string | undefined;
     let skipMessage: string | undefined;
+    const traceEvents: any[] = [];
+    state.traceSink = (event: any) => {
+      traceEvents.push(event);
+    };
 
     try {
-      const cr = await rpcClient.call('context.new', {});
-      contextId = cr.context;
-      const pr = await rpcClient.call('page.new', { context: contextId });
-      page = await Page._create(rpcClient, pr.page, contextId);
+      if (needed.browser) {
+        await ensureBrowser();
+        const cr = await rpcClient.call('context.new', {});
+        contextId = cr.context;
+        const pr = await rpcClient.call('page.new', { context: contextId });
+        page = await Page._create(rpcClient, pr.page, contextId);
 
-      const viewport = testCfg.viewport === undefined ? { width: 1280, height: 720 } : testCfg.viewport;
-      if (viewport) await page.setViewportSize(viewport);
-      await page._setColorScheme(testCfg.colorScheme ?? 'light');
+        const viewport = testCfg.viewport === undefined ? { width: 1280, height: 720 } : testCfg.viewport;
+        if (viewport) await page.setViewportSize(viewport);
+        await page._setColorScheme(testCfg.colorScheme ?? 'light');
+      }
+      if (needed.request) {
+        apiRequest = new APIRequestContext(rpcClient, {
+          contextId: contextId ?? undefined,
+          baseURL: testCfg.baseURL,
+        });
+      }
 
-      const fixture = { page, context: page.context() };
+      const fixture: any = {};
+      if (page) {
+        fixture.page = page;
+        fixture.context = page.context();
+      }
+      if (apiRequest) fixture.request = apiRequest;
       const body = (async () => {
         for (const hook of effectiveBeforeEach(test)) await hook(fixture);
         await test.fn(fixture);
@@ -183,6 +265,11 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
     } finally {
       if (timer) clearTimeout(timer);
       state.currentTest = null;
+      state.traceSink = undefined;
+      if (apiRequest) {
+        const disposing = apiRequest.dispose().catch(() => {});
+        await Promise.race([disposing, new Promise((r) => setTimeout(r, 1500))]);
+      }
       if (contextId && rpcClient) {
         const closing = rpcClient.call('context.close', { context: contextId }).catch(() => {});
         await Promise.race([closing, new Promise((r) => setTimeout(r, timedOut ? 1500 : 5000))]);
@@ -194,6 +281,19 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
       }
     }
 
+    const traceSetting = (testCfg as any).trace ?? (cfg as any).trace;
+    let traceFile: string | undefined;
+    if (traceEvents.length > 0 && traceRetained(traceSetting, status, 0)) {
+      const outDir = (testCfg as any).outputDir ?? (cfg as any).outputDir ?? 'test-results';
+      traceFile = tracePath(outDir, test);
+      try {
+        await mkdir(dirname(traceFile), { recursive: true });
+        await writeFile(traceFile, `${traceEvents.map((e) => JSON.stringify(e)).join('\n')}\n`);
+      } catch {
+        traceFile = undefined;
+      }
+    }
+
     emit({
       type: 'result',
       test: test.id,
@@ -201,6 +301,8 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
       durationMs: Date.now() - started,
       error,
       skipMessage,
+      ...(traceEvents.length ? { trace: traceEvents } : {}),
+      ...(traceFile ? { traceFile } : {}),
     });
   }
 
@@ -239,6 +341,7 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
   });
   rl.on('close', () => {
     if (rpc && launched) void rpc.call('browser.close', {}).finally(() => rpc?.close());
+    else if (rpc) void rpc.close();
     process.exit(0);
   });
 

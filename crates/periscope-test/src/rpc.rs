@@ -2,9 +2,9 @@
 //! `{"id", "result"}` or `{"id", "error": {"kind", "message"}}`. Pages, contexts and locators are string ids the
 //! server hands out; arguments and results are plain JSON. `docs/test/library.md` lists every method.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde::de::DeserializeOwned;
@@ -12,13 +12,31 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::browser::{Browser, Context};
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, Result};
 use crate::expect::{expect, expect_page};
 use crate::locator::Locator;
 use crate::options::{LaunchOptions, Timeouts};
 use crate::page::Page;
 use crate::session::{LoadState, RouteAnswer};
 use crate::steps::{Step, TextMatch, WaitState};
+use periscope::manager::estimate_tokens;
+use periscope::netpolicy::{NetGuard, NetPolicy};
+use periscope::request::{audit_method, audit_target, upsert_cookie, Extract, Kernel, Mode, Request as KernelRequest, RequestError, RequestLimits, RequestScope};
+use periscope::safety::Policy;
+use periscope_driver::Cookie;
+
+/// A standalone API request jar, optionally linked to a browser context so cookies are shared.
+#[derive(Clone, Default)]
+struct RequestState {
+    jar: Vec<Cookie>,
+    context: Option<String>,
+}
+
+impl std::fmt::Debug for RequestState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestState").field("context", &self.context).field("cookie_count", &self.jar.len()).finish()
+    }
+}
 
 #[derive(Default)]
 struct Registry {
@@ -30,6 +48,7 @@ struct Registry {
     page_context: HashMap<String, String>,
     /// The kinds of page event (`console`, `pageerror`, `request`, `route`) a client asked to be told about.
     listening: HashMap<String, Arc<Mutex<HashSet<String>>>>,
+    requests: HashMap<String, RequestState>,
     next: u64,
 }
 
@@ -39,12 +58,15 @@ pub struct Server {
     reg: Mutex<Registry>,
     out: UnboundedSender<Value>,
     events: Mutex<Option<UnboundedReceiver<Value>>>,
+    kernel: Kernel,
+    guard: NetGuard,
 }
 
 impl Default for Server {
     fn default() -> Server {
         let (out, rx) = unbounded_channel();
-        Server { reg: Mutex::new(Registry::default()), out, events: Mutex::new(Some(rx)) }
+        let guard = NetGuard::from_env().with_exempt("127.0.0.1,localhost,::1");
+        Server { reg: Mutex::new(Registry::default()), out, events: Mutex::new(Some(rx)), kernel: Kernel::new(guard.clone()), guard }
     }
 }
 
@@ -98,6 +120,72 @@ fn error_message(details: &Value) -> String {
 
 fn request_event(r: &Value) -> Value {
     json!({"url": r["url"], "method": r["method"], "headers": r["headers"], "postData": r["postData"]})
+}
+
+fn headers_from_value(v: Option<&Value>) -> Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    match v {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(o)) => {
+            for (k, v) in o {
+                let value = v.as_str().ok_or_else(|| Error::invalid(format!("header \"{k}\" must be a string")))?;
+                out.insert(k.clone(), value.to_string());
+            }
+        }
+        Some(Value::Array(a)) => {
+            for pair in a {
+                let arr = pair.as_array().filter(|a| a.len() == 2).ok_or_else(|| Error::invalid("header pairs must be [name, value]"))?;
+                let k = arr[0].as_str().ok_or_else(|| Error::invalid("header name must be a string"))?;
+                let val = arr[1].as_str().ok_or_else(|| Error::invalid("header value must be a string"))?;
+                out.insert(k.to_string(), val.to_string());
+            }
+        }
+        Some(_) => return Err(Error::invalid("headers must be an object or pairs")),
+    }
+    Ok(out)
+}
+
+fn status_text(status: u16) -> &'static str {
+    match status {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        410 => "Gone",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
+    }
+}
+
+fn request_error(e: RequestError) -> Error {
+    let kind = match &e {
+        RequestError::Timeout(_) => ErrorKind::Timeout,
+        RequestError::BadUrl(_) | RequestError::InvalidHeader(_) | RequestError::InvalidMethod(_) | RequestError::InvalidMode(_) | RequestError::Extract(_) | RequestError::RenderOptions => ErrorKind::Invalid,
+        _ => ErrorKind::Browser,
+    };
+    Error::new(kind, e.to_string())
 }
 
 impl Server {
@@ -224,6 +312,7 @@ impl Server {
                 reg.contexts.clear();
                 reg.pages.clear();
                 reg.locators.clear();
+                reg.requests.retain(|_, st| st.context.is_none());
                 Ok(json!({}))
             }
             "context.new" => {
@@ -231,11 +320,38 @@ impl Server {
                 Ok(json!({"context": self.put("c", c, |r| &mut r.contexts)}))
             }
             "context.close" => {
+                let cid = text(p, "context")?.to_string();
                 self.context(p)?.close().await?;
-                self.reg.lock().unwrap().contexts.remove(text(p, "context")?);
+                let mut reg = self.reg.lock().unwrap();
+                reg.contexts.remove(&cid);
+                for st in reg.requests.values_mut() {
+                    if st.context.as_deref() == Some(cid.as_str()) {
+                        st.context = None;
+                    }
+                }
                 Ok(json!({}))
             }
             "context.cookies" => Ok(json!({"cookies": self.context(p)?.cookies().await?})),
+            "request.new" => {
+                let context = p.get("context").and_then(Value::as_str).map(|s| s.to_string());
+                if let Some(cid) = &context {
+                    let known = self.reg.lock().unwrap().contexts.contains_key(cid);
+                    if !known {
+                        return Err(Error::invalid(format!("unknown context \"{cid}\"")));
+                    }
+                }
+                let st = RequestState { jar: Vec::new(), context };
+                Ok(json!({"request": self.put("r", st, |r| &mut r.requests)}))
+            }
+            "request.dispose" => {
+                let id = text(p, "request")?;
+                let mut reg = self.reg.lock().unwrap();
+                if reg.requests.remove(id).is_none() {
+                    return Err(Error::invalid(format!("unknown request \"{id}\"")));
+                }
+                Ok(json!({}))
+            }
+            "request.fetch" => self.fetch_request(p).await,
             "page.new" => {
                 let page = self.context(p)?.new_page().await?;
                 let kinds = Arc::new(Mutex::new(HashSet::new()));
@@ -352,6 +468,110 @@ impl Server {
             m if m.starts_with("expect.") => self.assert(&m["expect.".len()..], p).await,
             other => Err(Error::invalid(format!("unknown method \"{other}\""))),
         }
+    }
+
+    async fn fetch_request(&self, p: &Value) -> Result<Value> {
+        let rid = text(p, "request")?.to_string();
+        let mut state = {
+            let reg = self.reg.lock().unwrap();
+            reg.requests.get(&rid).cloned().ok_or_else(|| Error::invalid(format!("unknown request \"{rid}\"")))?
+        };
+        let method = p.get("method").and_then(Value::as_str).unwrap_or("GET").to_string();
+        let url = text(p, "url")?.to_string();
+        let headers = headers_from_value(p.get("headers"))?;
+        let body = if let Some(body) = p.get("body").and_then(Value::as_str) {
+            Some(body.to_string())
+        } else if let Some(b64) = p.get("bodyBase64").and_then(Value::as_str) {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| Error::invalid(format!("bodyBase64: {e}")))?;
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        } else {
+            None
+        };
+
+        // Browser sign-in cookies are part of the same test identity: merge them into this jar before the call.
+        if let Some(cid) = state.context.clone() {
+            let ctx = self.reg.lock().unwrap().contexts.get(&cid).cloned();
+            if let Some(ctx) = ctx {
+                for c in ctx.cookies().await? {
+                    upsert_cookie(&mut state.jar, &c);
+                }
+            }
+        }
+
+        let mut limits = RequestLimits::from_env();
+        if let Some(t) = limit(p) {
+            limits.timeout = t;
+        }
+        if let Some(n) = p.get("maxRedirects").and_then(Value::as_u64) {
+            limits.max_redirects = n as usize;
+        }
+        let req = KernelRequest {
+            method: method.clone(),
+            url: url.clone(),
+            headers,
+            body,
+            mode: Mode::Http,
+            extract: Extract::Auto,
+            limits,
+            auth: None,
+        };
+        let mut policy = NetPolicy::default();
+        policy.guard = self.guard.clone();
+        let scope = RequestScope::new(policy).with_policy(Policy::Act).with_cookies(state.jar.clone());
+        let started = Instant::now();
+        let out = self.kernel.execute_with_cookies(req, &scope).await.map_err(request_error)?;
+        let duration_ms = started.elapsed().as_millis() as u64;
+
+        for c in &out.cookies {
+            upsert_cookie(&mut state.jar, c);
+        }
+        if !out.cookies.is_empty() {
+            if let Some(cid) = state.context.clone() {
+                let ctx = self.reg.lock().unwrap().contexts.get(&cid).cloned();
+                if let Some(ctx) = ctx {
+                    ctx.set_cookies(&out.cookies).await?;
+                }
+            }
+        }
+        {
+            let mut reg = self.reg.lock().unwrap();
+            if let Some(st) = reg.requests.get_mut(&rid) {
+                st.jar = state.jar;
+            }
+        }
+
+        let mut hdrs = serde_json::Map::new();
+        for (k, v) in &out.headers {
+            if matches!(k.as_str(), "set-cookie" | "set-cookie2") {
+                continue;
+            }
+            hdrs.insert(k.clone(), Value::String(v.clone()));
+        }
+        let body_len = out.body.len();
+        let status = out.resource.status;
+        let final_url = out.resource.final_url.clone();
+        let shown = audit_target(&final_url);
+        let trace_url = if shown.is_empty() { audit_target(&url) } else { shown };
+        let target_url = if final_url.is_empty() { url.clone() } else { final_url.clone() };
+        Ok(json!({
+            "url": target_url,
+            "status": status,
+            "statusText": status_text(status),
+            "ok": (200..300).contains(&status),
+            "headers": Value::Object(hdrs),
+            "bodyBase64": base64::engine::general_purpose::STANDARD.encode(&out.body),
+            "bytes": body_len,
+            "trace": {
+                "type": "request",
+                "method": audit_method(&method),
+                "url": trace_url,
+                "status": status,
+                "durationMs": duration_ms,
+                "bytes": body_len,
+                "tokens": estimate_tokens(body_len),
+                "fromCache": out.resource.from_cache,
+            }
+        }))
     }
 
     async fn act(&self, name: &str, p: &Value) -> Result<Value> {

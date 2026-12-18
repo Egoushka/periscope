@@ -1,19 +1,24 @@
 // @periscope/test: the Playwright-compatible surface used by the specs, plus the library binding.
 
-export { expect, test, Page, Locator, Request, Response, Route, Context } from './api.ts';
+export { expect, test, Page, Locator, Request, Response, Route, Context, APIRequestContext, APIResponse } from './api.ts';
 export { SkipSignal, PeriscopeError, state } from './state.ts';
-import { Page } from './api.ts';
+import { Page, APIRequestContext } from './api.ts';
 import { RpcClient } from './rpc.ts';
-import { state, requireRpc } from './state.ts';
+import { state } from './state.ts';
 
 const DEFAULT_TIMEOUTS = { launchMs: 60000, navigationMs: 30000, actionMs: 30000, expectMs: 5000 };
 
 class LibraryContext {
   rpc: RpcClient;
   contextId: string;
+  _apiRequest?: APIRequestContext;
   constructor(rpc: RpcClient, contextId: string) {
     this.rpc = rpc;
     this.contextId = contextId;
+  }
+  get request(): APIRequestContext {
+    if (!this._apiRequest) this._apiRequest = new APIRequestContext(this.rpc, { contextId: this.contextId });
+    return this._apiRequest;
   }
   async newPage(): Promise<Page> {
     const r = await this.rpc.call('page.new', { context: this.contextId });
@@ -50,6 +55,17 @@ class LibraryBrowser {
   }
 }
 
+export const request = {
+  async newContext(options: any = {}): Promise<APIRequestContext> {
+    let rpc = state.rpc;
+    if (!rpc) {
+      rpc = new RpcClient();
+      state.rpc = rpc;
+    }
+    return new APIRequestContext(rpc, options);
+  },
+};
+
 export const chromium = {
   async launch(options: any = {}) {
     const rpc = new RpcClient();
@@ -75,4 +91,4 @@ export const devices = {
   'iPhone 12': { viewport: { width: 390, height: 844 } },
 };
 
-export default { chromium, expect: undefined, test: undefined };
+export default { chromium, request, expect: undefined, test: undefined };

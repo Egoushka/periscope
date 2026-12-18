@@ -122,6 +122,9 @@ A step is tagged by `kind`: `css {selector}`, `role {role, name?, level?, checke
 | `browser.close` | | `{}` |
 | `context.new` | | `{context}` |
 | `context.cookies` / `context.close` | `context` | `{cookies}` / `{}` |
+| `request.new` | `context?` | `{request}`; a fresh jar optionally linked to a browser context |
+| `request.fetch` | `request`, `url`, `method?`, `headers?`, `body?`/`bodyBase64?`, `timeoutMs?`, `maxRedirects?` | `{url,status,statusText,ok,headers,bodyBase64,bytes,trace}`; `headers` omits `Set-Cookie`, `trace` is scrubbed request metadata |
+| `request.dispose` | `request` | `{}` |
 | `page.new` | `context` | `{page}` |
 | `page.close` | `page` | `{}` |
 | `page.goto` | `page`, `url` | `{}` |
@@ -181,10 +184,28 @@ extensionless relative TypeScript imports the way the suites' bundler/tsconfig d
   'pageerror'|'dialog'|'framenavigated'|'load')`), `waitForRequest/Response`,
   `page.route/unroute`, `addInitScript`, `context.cookies`, `context.setOffline`,
   `context.newPage`, `page.setViewportSize`, `emulateMedia`/`setColorScheme`.
-- `chromium.launch()` for scripts that use Playwright as a library (`T8`).
-- Each test in a Node worker gets a fresh `BrowserContext` and `Page` from the worker's
-  `periscope-test serve` child; a test timeout rejects the body and closes its context.
-  Hooks run in Playwright order (`beforeEach`, `test`, `afterEach`).
+- `chromium.launch()` for scripts that use Playwright as a library (`T8`), and
+  `request.newContext(options)` plus the `request` fixture (`APIRequestContext`:
+  `fetch/get/post/put/patch/delete/head`, `dispose`; `APIResponse`: `status`, `statusText`,
+  `ok`, `url`, `headers`, `headersArray`, `body`, `text`, `json`, `dispose`; `expect(response)
+  .toBeOK()`). Relative URLs resolve against `baseURL`; `params`, `headers`, `data`, `json`,
+  `form`, `timeout`, `maxRedirects` and `failOnStatusCode` are supported. The request kernel
+  handles the call with the fixture's cookie jar and `Auto` extraction; its `Set-Cookie`
+  headers stay in the jar (never in `APIResponse.headers()`) and sync into a linked browser
+  context, while the context's browser cookies merge into the jar before each call. A test
+  that only destructures `request` never launches Chromium.
+- Each test in a Node worker gets a request jar; tests using `page`/`context` also get a fresh
+  `BrowserContext` and `Page` from the worker's `periscope-test serve` child. Browser launch
+  and context/page creation happen only when a test body or hook asks for those fixtures.
+  A test timeout rejects the body and closes its context and request handle. Hooks run in
+  Playwright order (`beforeEach`, `test`, `afterEach`).
+- When trace is enabled (`test.use({ trace })`, config `use.trace`, or config `trace`, including
+  `retain-on-failure`), request events are written as JSON lines to
+  `test-results/<sanitized-file>-<index>/trace.jsonl` (or under `outputDir`): `{type:"request",
+  method, url, status, durationMs, bytes, tokens, fromCache}`. `url` is audit-scrubbed
+  (origin and redacted path, no query/fragment secrets) and `tokens` is the bytes/4 estimate;
+  headers and bodies are never written. Trace events are also included on the worker result
+  and passed through by the JSON reporter.
 
 ## Runner: `periscope-test run`
 
@@ -202,19 +223,22 @@ extensionless relative TypeScript imports the way the suites' bundler/tsconfig d
 - Worker count precedence: `--workers N`, then config `workers`, then `PERISCOPE_WORKERS`, then
   half the logical cores (1–12, so a 24-core box uses 12 by default).
 - Spawns up to the worker count Node workers running `ts/src/worker.ts`; each worker spawns one
-  `periscope-test serve` child (stdin/stdout JSON lines) that owns the browser. The runner
+  `periscope-test serve` child (stdin/stdout JSON lines) that owns the request kernel and
+  browser; Chromium starts only when a test or hook uses `page`/`context`. The runner
   asks each worker for its test list, then dispatches tests across the pool, applies
   `retries`, and reports in list format or the JSON shape `{durationMs, passed, failed,
-  skipped, results:[{file, project, title, titlePath, status, durationMs, error}]}`.
+  skipped, results:[{file, project, title, titlePath, status, durationMs, error, trace?,
+  traceFile?}]}`.
   Positional filters are case-insensitive substrings matched against the full title path.
 - Exit code is `0` when no test failed, `1` when tests failed, `2` for usage/setup errors.
   `--reporter json` writes only JSON to stdout (progress goes to stderr).
 - `PERISCOPE_TEST_PACKAGE` overrides the `ts/` package location; `NODE` overrides the Node
   binary.
-
-Limits today: no trace writer (T4), no sharding, no JUnit, no `--project` filter, no
-`--grep` flag (use a title substring positional filter), and `--last-failed`/UI mode are not
-built.
+- `trace` config/use enables request trace files (`trace.jsonl` with scrubbed URLs and token
+  counts); suite screenshots, actions and full trace format (T4) remain future work.
+- Limits today: no full trace format/checker (T4), no sharding, no JUnit, no `--project`
+  filter, no `--grep` flag (use a title substring positional filter), and `--last-failed`/UI
+  mode are not built.
 
 ## Bench: `periscope-test bench`
 

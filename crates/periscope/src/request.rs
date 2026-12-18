@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use hickory_resolver::TokioResolver;
 use periscope_driver::Cookie;
-use reqwest::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, LAST_MODIFIED, LINK, LOCATION, VARY};
+use reqwest::header::{
+    CACHE_CONTROL, CONTENT_TYPE, ETAG, LAST_MODIFIED, LINK, LOCATION, SET_COOKIE, VARY,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use url::Url;
@@ -814,6 +816,20 @@ impl Default for Kernel {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct KernelResponse {
+    pub resource: Resource,
+    /// Cookies the response chain set, for a caller that keeps a scope jar. Never serialized
+    /// with the resource and never included in agent output.
+    pub cookies: Vec<Cookie>,
+    /// Lower-cased response headers with scope secrets scrubbed. Never serialized with the
+    /// resource; test API responses use it.
+    pub headers: BTreeMap<String, String>,
+    /// Bound response body with scope secrets scrubbed, for an API client. Never serialized with
+    /// the resource.
+    pub body: Vec<u8>,
+}
+
 impl Kernel {
     pub fn new(guard: NetGuard) -> Self {
         let resolver = system_resolver().expect("system resolver");
@@ -850,6 +866,27 @@ impl Kernel {
         req: Request,
         scope: &RequestScope,
     ) -> Result<Resource, RequestError> {
+        self.execute_inner(req, scope, false)
+            .await
+            .map(|r| r.resource)
+    }
+
+    /// Like [`Kernel::execute`], also returning cookies the response chain set so a session or
+    /// test jar can update. The resource itself never carries them.
+    pub async fn execute_with_cookies(
+        &self,
+        req: Request,
+        scope: &RequestScope,
+    ) -> Result<KernelResponse, RequestError> {
+        self.execute_inner(req, scope, true).await
+    }
+
+    async fn execute_inner(
+        &self,
+        req: Request,
+        scope: &RequestScope,
+        include_raw: bool,
+    ) -> Result<KernelResponse, RequestError> {
         if req.mode == Mode::Render {
             return Err(RequestError::RenderUnavailable);
         }
@@ -967,7 +1004,10 @@ impl Kernel {
                             &alt_raw.bytes,
                         );
                         if matches!(alt_kind, Kind::Markdown | Kind::Text) {
+                            let mut cookies = std::mem::take(&mut raw.set_cookies);
                             raw = alt_raw;
+                            cookies.extend(std::mem::take(&mut raw.set_cookies));
+                            raw.set_cookies = cookies;
                             replaced_with_markdown = true;
                         }
                     }
@@ -975,6 +1015,17 @@ impl Kernel {
             }
         }
 
+        let response_cookies = raw.set_cookies.clone();
+        let response_headers = if include_raw {
+            raw.headers.clone()
+        } else {
+            BTreeMap::new()
+        };
+        let mut response_body = if include_raw {
+            raw.bytes.clone()
+        } else {
+            Vec::new()
+        };
         let mut resource = build_resource(raw, &req.extract)?;
         if replaced_with_markdown {
             resource.url = redact_url(requested_url.as_str());
@@ -987,7 +1038,25 @@ impl Kernel {
 
         let secrets = scope_secrets(scope, credential);
         scrub_resource(&mut resource, &secrets);
-        Ok(resource)
+        let mut response_headers = response_headers;
+        if include_raw && !secrets.is_empty() {
+            for value in response_headers.values_mut() {
+                scrub_str(value, &secrets);
+            }
+            if let Ok(mut text) = String::from_utf8(response_body.clone()) {
+                let before = text.len();
+                scrub_str(&mut text, &secrets);
+                if text.len() != before {
+                    response_body = text.into_bytes();
+                }
+            }
+        }
+        Ok(KernelResponse {
+            resource,
+            cookies: response_cookies,
+            headers: response_headers,
+            body: response_body,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1006,6 +1075,8 @@ impl Kernel {
         let mut current_method = method.to_string();
         let mut current_body = body;
         let mut current_headers = headers.to_vec();
+        let mut jar = scope.cookies.clone();
+        let mut set_cookies: Vec<Cookie> = Vec::new();
         let mut redirects = 0usize;
         loop {
             self.check_hop(&current_url, scope)?;
@@ -1029,7 +1100,7 @@ impl Kernel {
                 }
                 builder = builder.header(name, value);
             }
-            let cookies = cookies_for_url(&scope.cookies, &current_url, util::unix_now());
+            let cookies = cookies_for_url(&jar, &current_url, util::unix_now());
             if !cookies.is_empty() {
                 let joined = cookies
                     .iter()
@@ -1047,6 +1118,14 @@ impl Kernel {
                 }
             }
             let resp = builder.send().await.map_err(map_reqwest)?;
+            for value in resp.headers().get_all(SET_COOKIE).iter() {
+                if let Ok(text) = value.to_str() {
+                    if let Some(cookie) = parse_set_cookie_header(text, &current_url) {
+                        upsert_cookie(&mut jar, &cookie);
+                        upsert_cookie(&mut set_cookies, &cookie);
+                    }
+                }
+            }
             let link_header = {
                 let parts: Vec<String> = resp
                     .headers()
@@ -1095,6 +1174,22 @@ impl Kernel {
             let last_modified = safe_header(resp.headers().get(LAST_MODIFIED));
             let cache_control = safe_header(resp.headers().get(CACHE_CONTROL));
             let vary = safe_header(resp.headers().get(VARY));
+            let mut response_headers: BTreeMap<String, String> = BTreeMap::new();
+            for (name, value) in resp.headers() {
+                let Ok(raw) = value.to_str() else { continue };
+                let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+                if clean.is_empty() {
+                    continue;
+                }
+                let key = name.as_str().to_ascii_lowercase();
+                response_headers
+                    .entry(key)
+                    .and_modify(|s| {
+                        s.push_str(", ");
+                        s.push_str(&clean);
+                    })
+                    .or_insert(clean);
+            }
             let cap = limits.max_body.min(limits.max_decoded);
             if let Some(n) = resp.content_length() {
                 if n > cap as u64 {
@@ -1118,8 +1213,10 @@ impl Kernel {
                 last_modified,
                 cache_control,
                 vary,
+                headers: response_headers,
                 link_header,
                 bytes,
+                set_cookies,
             });
         }
     }
@@ -1153,8 +1250,131 @@ struct RawResponse {
     last_modified: Option<String>,
     cache_control: Option<String>,
     vary: Option<String>,
+    headers: BTreeMap<String, String>,
     link_header: Option<String>,
     bytes: Vec<u8>,
+    set_cookies: Vec<Cookie>,
+}
+
+/// Replace a cookie with the same name, domain and path, or add it.
+pub fn upsert_cookie(jar: &mut Vec<Cookie>, cookie: &Cookie) {
+    let same = |c: &Cookie| {
+        c.name == cookie.name
+            && c.domain.eq_ignore_ascii_case(&cookie.domain)
+            && c.path == cookie.path
+    };
+    if let Some(existing) = jar.iter_mut().find(|c| same(c)) {
+        *existing = cookie.clone();
+    } else {
+        jar.push(cookie.clone());
+    }
+}
+
+fn default_cookie_path(path: &str) -> String {
+    if !path.starts_with('/') {
+        return "/".into();
+    }
+    match path.rfind('/') {
+        Some(0) | None => "/".into(),
+        Some(i) => path[..i].to_string(),
+    }
+}
+
+/// Parse one `Set-Cookie` value in the context of the URL that answered. Values that are not
+/// valid cookies, or whose domain does not match the answer host, are ignored.
+pub fn parse_set_cookie_header(raw: &str, request_url: &Url) -> Option<Cookie> {
+    let valid = |s: &str| {
+        !s.bytes()
+            .any(|b| b == 0 || b == b'\r' || b == b'\n' || b == b';' || b == 0x7f)
+    };
+    let mut parts = raw.split(';');
+    let first = parts.next()?.trim();
+    let (name, value) = first.split_once('=')?;
+    let name = name.trim();
+    let value = value.trim();
+    if name.is_empty() || !valid(name) || !valid(value) {
+        return None;
+    }
+    let host = request_url
+        .host_str()?
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    let mut domain = host.clone();
+    let mut path: Option<String> = None;
+    let mut expires: Option<f64> = None;
+    let mut max_age: Option<i64> = None;
+    let mut http_only = false;
+    let mut secure = false;
+    let mut same_site = None;
+    for attr in parts {
+        let attr = attr.trim();
+        if attr.is_empty() {
+            continue;
+        }
+        let (key, val) = match attr.split_once('=') {
+            Some((k, v)) => (k.trim().to_ascii_lowercase(), v.trim().trim_matches('"')),
+            None => (attr.to_ascii_lowercase(), ""),
+        };
+        match key.as_str() {
+            "domain" => {
+                let d = val
+                    .trim_start_matches('.')
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                if d.is_empty() || !(host == d || host.ends_with(&format!(".{d}"))) {
+                    return None;
+                }
+                domain = if val.starts_with('.') {
+                    format!(".{d}")
+                } else {
+                    d
+                };
+            }
+            "path" if val.starts_with('/') => path = Some(val.to_string()),
+            "max-age" => {
+                if let Ok(n) = val.trim().parse::<i64>() {
+                    max_age = Some(n);
+                }
+            }
+            "expires" => {
+                if let Ok(t) = httpdate::parse_http_date(val.trim()) {
+                    expires = t
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|d| d.as_secs_f64());
+                }
+            }
+            "secure" => secure = true,
+            "httponly" => http_only = true,
+            "samesite" => {
+                same_site = match val.to_ascii_lowercase().as_str() {
+                    "strict" => Some("Strict".to_string()),
+                    "lax" => Some("Lax".to_string()),
+                    "none" => Some("None".to_string()),
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+    }
+    let now = util::unix_now() as f64;
+    if let Some(seconds) = max_age {
+        expires = Some(if seconds <= 0 {
+            0.0
+        } else {
+            now + seconds as f64
+        });
+    }
+    Some(Cookie {
+        name: name.to_string(),
+        value: value.to_string(),
+        domain,
+        path: path.unwrap_or_else(|| default_cookie_path(request_url.path())),
+        expires,
+        http_only,
+        secure,
+        same_site,
+    })
 }
 
 /// One entry of an RFC 8288 `Link` header or an HTML `<link>` tag, reduced to what discovery uses.
@@ -2399,8 +2619,10 @@ pub(crate) fn rendered_resource(
         last_modified: header("last-modified"),
         cache_control: header("cache-control"),
         vary: header("vary"),
+        headers: BTreeMap::new(),
         link_header: header("link"),
         bytes: masked_html.into_bytes(),
+        set_cookies: Vec::new(),
     };
     let mut resource = build_resource(raw, extract)?;
     resource.needs_render = None;
