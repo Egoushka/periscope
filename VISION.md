@@ -140,14 +140,16 @@ A Mac app the owner can use as his main browser, and the same session an agent w
 
 1. **T9 speed first**: keep the suite green while driving `web/console` toward ≤15 s on a
    quiet 24-core box. Default worker scaling, the in-place axe shim and event-driven
-   `networkidle` are done; next bench on a quiet box and cut the longest test and
-   per-action/test setup cost, then re-run the paired bench.
+   `networkidle` are done; the paired bench measured 27.7 s vs 133.8 s median wall
+   (0.0% vs 3.3% flake) at load ~35–58. Next: bench on a quiet box, cut the longest test
+   and per-action/test setup cost, then re-run the paired bench.
 2. **Request kernel** (`docs/specs/2026-12-18-request-kernel.md`): one request -> resource
    primitive shared by Test and Browser (typed extraction, session-scoped identity and
    policy, cache/coalescing/budgets, federated search over configured sources and the
-   session graph, render/hand-off continuation). K1, K2 and K4 landed (`request` and
-   `search` MCP tools, markdown-first discovery, per-person sources); build K3, K5 and K6
-   next on local servers. Web Bot Auth and WebMCP bridges exist as internal prototypes in
+   session graph, render/hand-off continuation). K1–K4 landed (`request` and `search`
+   MCP tools, markdown-first discovery, per-person sources, per-session cache with
+   revalidation/coalescing and named budgets); build K5 and K6 next on local servers.
+   Web Bot Auth and WebMCP bridges exist as internal prototypes in
    `webbotauth.rs`/`webmcp.rs`, not exposed as MCP tools until the owner answers the open
    questions. The browser-technology survey
    (`docs/research/2026-12-18-browser-technology-landscape.md`) lists what else to wrap

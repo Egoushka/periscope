@@ -783,6 +783,9 @@ mod tests {
             bytes: 0,
             truncated: false,
             needs_render: None,
+            last_modified: None,
+            cache_control: None,
+            vary: None,
         };
         let src = SearchSource::new("s", SourceKind::Json, "http://search.test/?q={query}");
         let base = Url::parse("http://search.test/").unwrap();

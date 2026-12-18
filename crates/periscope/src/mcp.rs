@@ -2559,6 +2559,7 @@ mod tests {
             idle_secs: 10,
             handoff_secs: 30,
             wait_max_ms: 500,
+            ..crate::manager::Limits::default()
         }
     }
 
@@ -2955,13 +2956,8 @@ mod tests {
         }
     }
 
-    fn request_setup(cookie: &str) -> (Arc<Manager>, Mcp, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let vars = HashMap::from([(
-            "PERISCOPE_ENGINE_CHROMIUM".to_string(),
-            "http://chromium:9222".to_string(),
-        )]);
-        let state = periscope_driver::StorageState {
+    fn cookie_state(cookie: &str) -> periscope_driver::StorageState {
+        periscope_driver::StorageState {
             cookies: vec![periscope_driver::Cookie {
                 name: "sid".into(),
                 value: cookie.into(),
@@ -2973,18 +2969,91 @@ mod tests {
                 same_site: None,
             }],
             origins: vec![],
-        };
+        }
+    }
+
+    struct QueueHost(
+        std::sync::Arc<
+            std::sync::Mutex<std::collections::VecDeque<periscope_driver::StorageState>>,
+        >,
+    );
+    #[async_trait]
+    impl ContextHost for QueueHost {
+        async fn new_page(
+            &self,
+            _s: Option<&periscope_driver::StorageState>,
+        ) -> DriverResult<Box<dyn PageDriver>> {
+            let state = self
+                .0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("queued storage state");
+            let p = crate::driver_seam::fake::page_with(vec![]);
+            *p.state.lock().unwrap() = state;
+            Ok(Box::new(p))
+        }
+        async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)> {
+            Ok((None, None))
+        }
+    }
+    struct QueueConn(
+        std::sync::Arc<
+            std::sync::Mutex<std::collections::VecDeque<periscope_driver::StorageState>>,
+        >,
+    );
+    #[async_trait]
+    impl Connector for QueueConn {
+        async fn host(&self, _e: Engine) -> DriverResult<Arc<dyn ContextHost>> {
+            Ok(Arc::new(QueueHost(self.0.clone())))
+        }
+    }
+
+    fn request_setup_connector(
+        connector: Arc<dyn Connector>,
+        limits: crate::manager::Limits,
+    ) -> (Arc<Manager>, Mcp, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let vars = HashMap::from([(
+            "PERISCOPE_ENGINE_CHROMIUM".to_string(),
+            "http://chromium:9222".to_string(),
+        )]);
         let m = Arc::new(
             Manager::new(
                 Arc::new(Registry::from_vars(&vars)),
-                Arc::new(StateConn(state)),
+                connector,
                 ProfileStore::new(dir.path(), None),
                 CostBook::in_memory(),
                 PathBuf::from(dir.path()),
             )
-            .with_private_hosts("127.0.0.1"),
+            .with_private_hosts("127.0.0.1")
+            .with_limits(limits),
         );
         (m.clone(), Mcp::new(m), dir)
+    }
+
+    fn request_setup_limits(
+        cookie: &str,
+        limits: crate::manager::Limits,
+    ) -> (Arc<Manager>, Mcp, tempfile::TempDir) {
+        request_setup_connector(Arc::new(StateConn(cookie_state(cookie))), limits)
+    }
+
+    fn request_setup(cookie: &str) -> (Arc<Manager>, Mcp, tempfile::TempDir) {
+        request_setup_limits(cookie, crate::manager::Limits::default())
+    }
+
+    fn request_setup_states(
+        cookies: &[&str],
+        limits: crate::manager::Limits,
+    ) -> (Arc<Manager>, Mcp, tempfile::TempDir) {
+        let states = cookies.iter().map(|cookie| cookie_state(cookie)).collect();
+        request_setup_connector(
+            Arc::new(QueueConn(std::sync::Arc::new(std::sync::Mutex::new(
+                states,
+            )))),
+            limits,
+        )
     }
 
     fn request_p(session: &str, method: Option<&str>, url: String) -> RequestP {
@@ -3126,6 +3195,353 @@ mod tests {
             "{e}"
         );
         assert!(other.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn k3_cache_revalidates_with_etag_reuses_body_and_avoids_upstream_for_fresh() {
+        let srv = crate::request::test_server::start().await;
+        let (m, mcp, _d) = request_setup("secret-cookie");
+        let id = session_id(&mcp.session_open(&owner(), open("read")).await.unwrap());
+
+        // ETag/Last-Modified response with no freshness directive is stale at once: the next GET
+        // revalidates conditionally and a 304 reuses the cached body.
+        let etag_url = format!("{}/etag-page", srv.base);
+        let first = mcp
+            .request(&owner(), request_p(&id, None, etag_url.clone()))
+            .await
+            .unwrap();
+        let f = resource_json(&first);
+        assert_eq!(f["fromCache"], false);
+        assert_eq!(f["status"], 200);
+        assert_eq!(f["etag"], "\"v1\"");
+        assert!(f["text"].as_str().unwrap().contains("ETag body v1"), "{f}");
+        assert!(f.get("cacheControl").is_none(), "{f}");
+        assert!(f.get("lastModified").is_none(), "{f}");
+        assert!(f.get("vary").is_none(), "{f}");
+
+        let second = mcp
+            .request(&owner(), request_p(&id, None, etag_url.clone()))
+            .await
+            .unwrap();
+        let s = resource_json(&second);
+        assert_eq!(s["fromCache"], true, "{s}");
+        assert_eq!(s["status"], 200);
+        assert_eq!(s["text"], f["text"]);
+        {
+            let seen = srv.seen.lock().unwrap();
+            let hits: Vec<_> = seen.iter().filter(|r| r.path == "/etag-page").collect();
+            assert_eq!(hits.len(), 2);
+            assert!(hits[0].headers.get("if-none-match").is_none());
+            assert_eq!(
+                hits[1].headers.get("if-none-match").map(String::as_str),
+                Some("\"v1\"")
+            );
+            assert_eq!(
+                hits[1].headers.get("if-modified-since").map(String::as_str),
+                Some("Wed, 21 Oct 2015 07:28:00 GMT")
+            );
+        }
+
+        // A positive max-age is fresh without revalidation.
+        let max_url = format!("{}/max-age", srv.base);
+        let m1 = mcp
+            .request(&owner(), request_p(&id, None, max_url.clone()))
+            .await
+            .unwrap();
+        assert_eq!(resource_json(&m1)["fromCache"], false);
+        let m2 = mcp
+            .request(&owner(), request_p(&id, None, max_url))
+            .await
+            .unwrap();
+        assert_eq!(resource_json(&m2)["fromCache"], true);
+        assert_eq!(
+            srv.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path == "/max-age")
+                .count(),
+            1
+        );
+
+        // A plain response without validators stays fresh briefly: repeating the fetch is zero upstream.
+        let page_url = format!("{}/page", srv.base);
+        let p1 = mcp
+            .request(&owner(), request_p(&id, None, page_url.clone()))
+            .await
+            .unwrap();
+        assert_eq!(resource_json(&p1)["fromCache"], false);
+        let p2 = mcp
+            .request(&owner(), request_p(&id, None, page_url.clone()))
+            .await
+            .unwrap();
+        assert_eq!(resource_json(&p2)["fromCache"], true);
+        assert_eq!(resource_json(&p2)["text"], resource_json(&p1)["text"]);
+        assert_eq!(
+            srv.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path == "/page")
+                .count(),
+            1
+        );
+
+        // Reusing an entry must not bypass a mode refusal: render mode is refused even when the
+        // same URL is already fresh in the session cache.
+        let mut render = request_p(&id, None, page_url.clone());
+        render.mode = Some("render".into());
+        let err = mcp.request(&owner(), render).await.unwrap_err();
+        assert!(err.contains("render mode is not available"), "{err}");
+        assert_eq!(
+            srv.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path == "/page")
+                .count(),
+            1
+        );
+
+        // no-store and Vary: * are never cached.
+        for path in ["/no-store", "/vary-star"] {
+            let url = format!("{}{}", srv.base, path);
+            for attempt in 0..2 {
+                let out = mcp
+                    .request(&owner(), request_p(&id, None, url.clone()))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    resource_json(&out)["fromCache"],
+                    false,
+                    "{path} attempt {attempt}"
+                );
+            }
+            assert_eq!(
+                srv.seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.path == path)
+                    .count(),
+                2,
+                "{path} was cached"
+            );
+        }
+        let _ = m;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn k3_ten_concurrent_identical_requests_make_one_upstream_hit() {
+        let srv = crate::request::test_server::start_with_delay(250).await;
+        let (m, mcp, _d) = request_setup("secret-cookie");
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        let url = format!("{}/slow?coalesce=1", srv.base);
+
+        let tasks = 10usize;
+        let barrier = Arc::new(tokio::sync::Barrier::new(tasks));
+        let mut handles = Vec::with_capacity(tasks);
+        for _ in 0..tasks {
+            let m = m.clone();
+            let id = id.clone();
+            let url = url.clone();
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                m.request(
+                    &Who::owner(),
+                    &id,
+                    "agent",
+                    crate::request::Request::get(url),
+                )
+                .await
+            }));
+        }
+        for h in handles {
+            let res = h.await.unwrap().unwrap();
+            assert_eq!(res.status, 200);
+            assert!(res.text.contains("late"), "{}", res.text);
+        }
+        let hits = |srv: &crate::request::test_server::TestServer| {
+            srv.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path == "/slow" && r.query == "coalesce=1")
+                .count()
+        };
+        assert_eq!(hits(&srv), 1, "concurrent callers each hit upstream");
+        let again = m
+            .request(
+                &Who::owner(),
+                &id,
+                "agent",
+                crate::request::Request::get(url),
+            )
+            .await
+            .unwrap();
+        assert!(again.from_cache);
+        assert_eq!(hits(&srv), 1);
+    }
+
+    #[tokio::test]
+    async fn k3_two_persons_with_different_cookies_never_share_a_cache_entry() {
+        let srv = crate::request::test_server::start().await;
+        let (m, mcp, _d) = request_setup_states(
+            &["owner-cookie", "alice-cookie"],
+            crate::manager::Limits::default(),
+        );
+        let alice = Caller {
+            tier: Tier::Owner,
+            person: "alice".into(),
+            role: Role::Member,
+            actor: "a".into(),
+        };
+        let owner_id = session_id(&mcp.session_open(&owner(), open("read")).await.unwrap());
+        let alice_id = session_id(&mcp.session_open(&alice, open("read")).await.unwrap());
+        let url = format!("{}/cache-user", srv.base);
+
+        let o1 = mcp
+            .request(&owner(), request_p(&owner_id, None, url.clone()))
+            .await
+            .unwrap();
+        let ov = resource_json(&o1);
+        assert_eq!(ov["fromCache"], false);
+        assert!(
+            ov["data"]["user"].as_str().unwrap().contains("owner"),
+            "{ov}"
+        );
+
+        let a1 = mcp
+            .request(&alice, request_p(&alice_id, None, url.clone()))
+            .await
+            .unwrap();
+        let av = resource_json(&a1);
+        assert_eq!(av["fromCache"], false, "alice got owner's cache entry");
+        assert!(
+            av["data"]["user"].as_str().unwrap().contains("alice"),
+            "{av}"
+        );
+        {
+            let seen = srv.seen.lock().unwrap();
+            let hits: Vec<_> = seen.iter().filter(|r| r.path == "/cache-user").collect();
+            assert_eq!(hits.len(), 2);
+            assert_eq!(
+                hits[0].headers.get("cookie").map(String::as_str),
+                Some("sid=owner-cookie")
+            );
+            assert_eq!(
+                hits[1].headers.get("cookie").map(String::as_str),
+                Some("sid=alice-cookie")
+            );
+        }
+
+        // Each person's repeat is a cache hit for their own result, with zero new upstream calls.
+        let o2 = mcp
+            .request(&owner(), request_p(&owner_id, None, url.clone()))
+            .await
+            .unwrap();
+        assert_eq!(resource_json(&o2)["fromCache"], true);
+        assert!(
+            resource_json(&o2)["data"]["user"]
+                .as_str()
+                .unwrap()
+                .contains("owner")
+        );
+        let a2 = mcp
+            .request(&alice, request_p(&alice_id, None, url))
+            .await
+            .unwrap();
+        assert_eq!(resource_json(&a2)["fromCache"], true);
+        assert!(
+            resource_json(&a2)["data"]["user"]
+                .as_str()
+                .unwrap()
+                .contains("alice")
+        );
+        assert_eq!(
+            srv.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path == "/cache-user")
+                .count(),
+            2
+        );
+        let _ = m;
+    }
+
+    #[tokio::test]
+    async fn k3_request_and_byte_budgets_are_named_per_session_and_cleared_on_close() {
+        let srv = crate::request::test_server::start().await;
+        let mut limits = crate::manager::Limits::default();
+        limits.request_budget = 2;
+        let (m, mcp, _d) = request_setup_limits("secret-cookie", limits);
+        let id = session_id(&mcp.session_open(&owner(), open("read")).await.unwrap());
+        let page = format!("{}/page", srv.base);
+        mcp.request(&owner(), request_p(&id, None, page.clone()))
+            .await
+            .unwrap();
+        mcp.request(&owner(), request_p(&id, None, page.clone()))
+            .await
+            .unwrap();
+        let err = mcp
+            .request(&owner(), request_p(&id, None, page.clone()))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("request budget exceeded") && err.contains("2"),
+            "{err}"
+        );
+        assert_eq!(
+            srv.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path == "/page")
+                .count(),
+            1,
+            "over-budget request reached upstream"
+        );
+        assert!(m.has_request_state(&id));
+
+        // A different session has its own budget.
+        let other = session_id(&mcp.session_open(&owner(), open("read")).await.unwrap());
+        mcp.request(&owner(), request_p(&other, None, page))
+            .await
+            .unwrap();
+
+        m.close(&Who::owner(), &id, None, "t").await.unwrap();
+        assert!(!m.has_request_state(&id), "close kept request state");
+
+        // Byte budget: cached hits reuse bytes; new upstream responses count against the session.
+        let mut limits = crate::manager::Limits::default();
+        limits.request_byte_budget = 80;
+        let (mb, mcpb, _db) = request_setup_limits("secret-cookie", limits);
+        let bid = session_id(&mcpb.session_open(&owner(), open("read")).await.unwrap());
+        let data = format!("{}/api/data", srv.base);
+        let first = mcpb
+            .request(&owner(), request_p(&bid, None, data.clone()))
+            .await
+            .unwrap();
+        assert_eq!(resource_json(&first)["bytes"], 73);
+        let cached = mcpb
+            .request(&owner(), request_p(&bid, None, data))
+            .await
+            .unwrap();
+        assert_eq!(resource_json(&cached)["fromCache"], true);
+        let err = mcpb
+            .request(
+                &owner(),
+                request_p(&bid, None, format!("{}/api/data?a=2", srv.base)),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("byte budget exceeded") && err.contains("80"),
+            "{err}"
+        );
+        let _ = mb;
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use hickory_resolver::TokioResolver;
 use periscope_driver::Cookie;
-use reqwest::header::{CONTENT_TYPE, ETAG, LINK, LOCATION};
+use reqwest::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, LAST_MODIFIED, LINK, LOCATION, VARY};
 use serde::Serialize;
 use serde_json::{Value, json};
 use url::Url;
@@ -365,6 +365,13 @@ pub struct Resource {
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needs_render: Option<bool>,
+    /// Response cache hints stay internal to the scope cache and are never serialized to agents.
+    #[serde(skip)]
+    pub(crate) last_modified: Option<String>,
+    #[serde(skip)]
+    pub(crate) cache_control: Option<String>,
+    #[serde(skip)]
+    pub(crate) vary: Option<String>,
 }
 
 impl Resource {
@@ -420,7 +427,7 @@ fn wrap_json_strings(v: &mut Value) {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum RequestError {
     #[error("only http and https requests are allowed")]
     Scheme,
@@ -436,6 +443,10 @@ pub enum RequestError {
     Timeout(Duration),
     #[error("response is larger than the {0} byte limit")]
     TooLarge(usize),
+    #[error("session request budget exceeded (limit {0} requests)")]
+    RequestBudget(u64),
+    #[error("session response byte budget exceeded (limit {0} bytes)")]
+    ByteBudget(u64),
     #[error("too many redirects (limit {0})")]
     TooManyRedirects(usize),
     #[error("credential {0:?} is not valid for this origin")]
@@ -467,6 +478,8 @@ impl RequestError {
                 | RequestError::ReadOnly
                 | RequestError::CredentialOrigin(_)
                 | RequestError::UnknownCredential(_)
+                | RequestError::RequestBudget(_)
+                | RequestError::ByteBudget(_)
         )
     }
 }
@@ -1026,6 +1039,9 @@ impl Kernel {
             let final_url = resp.url().clone();
             let content_type = safe_header(resp.headers().get(CONTENT_TYPE));
             let etag = safe_header(resp.headers().get(ETAG));
+            let last_modified = safe_header(resp.headers().get(LAST_MODIFIED));
+            let cache_control = safe_header(resp.headers().get(CACHE_CONTROL));
+            let vary = safe_header(resp.headers().get(VARY));
             let cap = limits.max_body.min(limits.max_decoded);
             if let Some(n) = resp.content_length() {
                 if n > cap as u64 {
@@ -1046,6 +1062,9 @@ impl Kernel {
                 status: status.as_u16(),
                 content_type,
                 etag,
+                last_modified,
+                cache_control,
+                vary,
                 link_header,
                 bytes,
             });
@@ -1085,6 +1104,9 @@ struct RawResponse {
     status: u16,
     content_type: Option<String>,
     etag: Option<String>,
+    last_modified: Option<String>,
+    cache_control: Option<String>,
+    vary: Option<String>,
     link_header: Option<String>,
     bytes: Vec<u8>,
 }
@@ -1759,6 +1781,9 @@ fn parse_feed(bytes: &[u8], final_url: &Url, extract: &Extract) -> Option<Resour
         bytes: bytes.len(),
         truncated: false,
         needs_render: None,
+        last_modified: None,
+        cache_control: None,
+        vary: None,
     })
 }
 
@@ -1777,6 +1802,9 @@ fn build_resource(raw: RawResponse, extract: &Extract) -> Result<Resource, Reque
             r.status = raw.status;
             r.content_type = raw.content_type.clone();
             r.etag = raw.etag.clone();
+            r.last_modified = raw.last_modified.clone();
+            r.cache_control = raw.cache_control.clone();
+            r.vary = raw.vary.clone();
             r.bytes = raw.bytes.len();
             return Ok(r);
         }
@@ -1901,6 +1929,9 @@ fn finish(
         bytes: raw.bytes.len(),
         truncated: false,
         needs_render: None,
+        last_modified: raw.last_modified,
+        cache_control: raw.cache_control,
+        vary: raw.vary,
     })
 }
 
@@ -2107,6 +2138,68 @@ pub(crate) mod test_server {
                     .unwrap()
             }
             "/next" => text_response(StatusCode::OK, "text/html", "<title>Next</title><p>Next page.</p>".into()),
+            "/etag-page" => {
+                let inm = headers.get("if-none-match").map(String::as_str).unwrap_or("");
+                let ims = headers.get("if-modified-since").map(String::as_str).unwrap_or("");
+                let etag = "\"v1\"";
+                let modified = "Wed, 21 Oct 2015 07:28:00 GMT";
+                if inm == etag || ims == modified {
+                    Response::builder()
+                        .status(StatusCode::NOT_MODIFIED)
+                        .header(header::ETAG, etag)
+                        .header(header::LAST_MODIFIED, modified)
+                        .body(Body::empty())
+                        .unwrap()
+                } else {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                        .header(header::ETAG, etag)
+                        .header(header::LAST_MODIFIED, modified)
+                        .body(Body::from("ETag body v1"))
+                        .unwrap()
+                }
+            }
+            "/max-age" => Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/plain")
+                .header(header::CACHE_CONTROL, "max-age=60")
+                .header(header::ETAG, "\"m1\"")
+                .body(Body::from("max age body"))
+                .unwrap(),
+            "/no-store" => Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/plain")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(Body::from("no store body"))
+                .unwrap(),
+            "/vary-star" => Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/plain")
+                .header(header::VARY, "*")
+                .body(Body::from("vary star body"))
+                .unwrap(),
+            "/cache-user" => {
+                let cookie = headers.get("cookie").cloned().unwrap_or_default();
+                let user = if cookie
+                    .split(';')
+                    .any(|p| p.trim() == "sid=owner-cookie")
+                {
+                    "owner"
+                } else if cookie
+                    .split(';')
+                    .any(|p| p.trim() == "sid=alice-cookie")
+                {
+                    "alice"
+                } else {
+                    "anon"
+                };
+                text_response(
+                    StatusCode::OK,
+                    "application/json",
+                    json!({"user": user}).to_string(),
+                )
+            }
             "/api/data" => Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json")

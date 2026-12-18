@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, Notify, broadcast};
+use tokio::sync::{Mutex, Notify, broadcast, watch};
 
 use crate::adapter::Connector;
 use crate::audit::{AuditLog, Entry};
@@ -34,6 +34,10 @@ pub struct Limits {
     pub handoff_secs: u64,
     /// Upper bound for `wait_for`'s `timeout_ms`.
     pub wait_max_ms: u64,
+    /// `request` calls one session may make before the request budget refuses more.
+    pub request_budget: u64,
+    /// Upstream response bytes one session may fetch before the byte budget refuses more.
+    pub request_byte_budget: u64,
 }
 
 impl Default for Limits {
@@ -42,6 +46,8 @@ impl Default for Limits {
             idle_secs: 900,
             handoff_secs: 1800,
             wait_max_ms: 60_000,
+            request_budget: 10_000,
+            request_byte_budget: 256 * MB,
         }
     }
 }
@@ -60,11 +66,13 @@ impl Limits {
             idle_secs: get("PERISCOPE_IDLE_SECS", d.idle_secs),
             handoff_secs: get("PERISCOPE_HANDOFF_SECS", d.handoff_secs),
             wait_max_ms: get("PERISCOPE_WAIT_MAX_MS", d.wait_max_ms),
+            request_budget: get("PERISCOPE_REQUEST_BUDGET", d.request_budget),
+            request_byte_budget: get("PERISCOPE_REQUEST_BYTE_BUDGET", d.request_byte_budget),
         }
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ManagerError {
     #[error("no such session")]
     NotFound,
@@ -264,10 +272,129 @@ pub struct Manager {
     credentials: std::sync::Mutex<HashMap<String, HashMap<String, Credential>>>,
     /// Per-person configured search sources; no built-in third-party source.
     search_sources: std::sync::Mutex<HashMap<String, Vec<SearchSource>>>,
-    /// Per-session GET cache: session id -> cache key -> resource. Dropped when the session ends.
-    resource_cache: std::sync::Mutex<HashMap<String, HashMap<String, Resource>>>,
+    /// Per-session GET cache: session id -> cache key -> resource + freshness. Dropped when the session ends.
+    resource_cache: std::sync::Mutex<HashMap<String, HashMap<String, CacheEntry>>>,
+    /// Concurrent identical requests in a session share one upstream call until it answers.
+    inflight: std::sync::Mutex<HashMap<String, Arc<Flight>>>,
+    /// Per-session request count and upstream response bytes against the configured budgets.
+    budgets: std::sync::Mutex<HashMap<String, BudgetUsage>>,
     /// People an admin has switched off: no new session for them, checked under the same lock that closes theirs.
     barred: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+/// A cached GET resource plus when it may be served without revalidation (`None` = stale now).
+#[derive(Debug, Clone)]
+struct CacheEntry {
+    resource: Resource,
+    fresh_until: Option<tokio::time::Instant>,
+}
+
+impl CacheEntry {
+    fn is_fresh(&self, now: tokio::time::Instant) -> bool {
+        self.fresh_until.is_some_and(|until| now < until)
+    }
+
+    fn has_validator(&self) -> bool {
+        self.resource.etag.is_some() || self.resource.last_modified.is_some()
+    }
+}
+
+/// Response cache rules: no-store or `Vary: *` never cache; `no-cache`/`max-age=0` are stale at
+/// once; a positive `max-age` is fresh for that long (capped at an hour); otherwise a validator
+/// makes the entry stale-at-once (revalidate next time) and a plain response stays fresh briefly.
+fn cache_entry_from(resource: Resource, now: tokio::time::Instant) -> Option<CacheEntry> {
+    let cc = resource
+        .cache_control
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut no_store = false;
+    let mut no_cache = false;
+    let mut max_age: Option<u64> = None;
+    for part in cc.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let (name, value) = p
+            .split_once('=')
+            .map(|(k, v)| (k.trim(), v.trim().trim_matches('"')))
+            .unwrap_or((p, ""));
+        match name {
+            "no-store" => no_store = true,
+            "no-cache" => no_cache = true,
+            "max-age" => {
+                if let Ok(secs) = value.parse::<u64>() {
+                    max_age = Some(secs);
+                }
+            }
+            _ => {}
+        }
+    }
+    let vary_star = resource
+        .vary
+        .as_deref()
+        .is_some_and(|v| v.split(',').any(|x| x.trim() == "*"));
+    if no_store || vary_star {
+        return None;
+    }
+    let validated = resource.etag.is_some() || resource.last_modified.is_some();
+    let fresh_until = if no_cache {
+        None
+    } else if let Some(secs) = max_age {
+        if secs == 0 {
+            None
+        } else {
+            Some(now + std::time::Duration::from_secs(secs.min(3600)))
+        }
+    } else if validated {
+        None
+    } else {
+        Some(now + std::time::Duration::from_secs(300))
+    };
+    if fresh_until.is_none() && !validated {
+        return None;
+    }
+    Some(CacheEntry {
+        resource,
+        fresh_until,
+    })
+}
+
+/// One shared upstream fetch; watch waiters read the same result.
+struct Flight {
+    tx: watch::Sender<Option<Result<Resource, RequestError>>>,
+}
+
+/// Removes the flight entry on every exit path and releases waiters with a named error if the
+/// leader is cancelled before it could answer.
+struct FlightGuard<'a> {
+    manager: &'a Manager,
+    key: String,
+    finished: bool,
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut flights = self
+            .manager
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = flights.remove(&self.key) {
+            if !self.finished {
+                let _ = f.tx.send(Some(Err(RequestError::Http(
+                    "the shared request was cancelled".into(),
+                ))));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BudgetUsage {
+    requests: u64,
+    bytes: u64,
 }
 
 /// Rough token estimate: bytes / 4, rounded up. An estimate, not the model's tokenizer.
@@ -289,6 +416,7 @@ fn request_cache_key(req: &Request, scope: &RequestScope) -> Option<String> {
     }
     let mut parts = vec![
         format!("GET {}", u.as_str()),
+        format!("mode={:?}", req.mode),
         format!("extract={:?}", req.extract),
         format!("auth={}", req.auth.as_deref().unwrap_or("")),
         format!("scope={}", crate::request::scope_fingerprint(scope)),
@@ -364,6 +492,8 @@ impl Manager {
             credentials: Default::default(),
             search_sources: std::sync::Mutex::new(search_sources),
             resource_cache: Default::default(),
+            inflight: Default::default(),
+            budgets: Default::default(),
             probed: Default::default(),
             notify_url: None,
             public_url: None,
@@ -413,6 +543,28 @@ impl Manager {
 
     pub fn limits(&self) -> Limits {
         self.limits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_request_state(&self, id: &str) -> bool {
+        let cached = self
+            .resource_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(id);
+        let budgeted = self
+            .budgets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(id);
+        let prefix = format!("{id}\0");
+        let flying = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .any(|k| k.starts_with(&prefix));
+        cached || budgeted || flying
     }
 
     /// Adds `bytes` to the session's running total for the page at `url` (a new URL starts a new
@@ -492,7 +644,9 @@ impl Manager {
 
     /// One request on the session's behalf: same cookie jar, domain policy and write policy as the page.
     /// The session must belong to the caller, the agent must be driving, and withheld targets are refused.
-    /// Successful GETs are cached per session (keyed by the jar/credentials so last-seen on failover).
+    /// Successful GETs are cached per session (keyed by the jar/credentials so two persons never share),
+    /// stale entries revalidate with validators, concurrent identical calls share one upstream request,
+    /// and every session has named request-count and response-byte budgets.
     pub async fn request(
         &self,
         who: &Who,
@@ -508,56 +662,249 @@ impl Manager {
         };
         let method = crate::request::audit_method(&req.method);
         let (_page, scope) = self.session_scope(who, id, Some(&req.url)).await?;
-        let cache_key = request_cache_key(&req, &scope);
-        if let Some(key) = &cache_key {
-            let hit = self
-                .resource_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(id)
-                .and_then(|m| m.get(key))
-                .cloned();
-            if let Some(mut resource) = hit {
-                resource.from_cache = true;
-                let summary = format!("{method} {target}");
-                let outcome = format!(
-                    "status={} kind={} bytes={} cached",
-                    resource.status,
-                    serde_json::to_string(&resource.kind).unwrap_or_default(),
-                    resource.bytes
-                );
-                self.record(id, actor, "request", &summary, &outcome)
-                    .await?;
-                return Ok(resource);
+        let result = match self.charge_request(id) {
+            Err(err) => Err(err),
+            Ok(()) => match request_cache_key(&req, &scope) {
+                Some(key) => self.request_cached(id, &key, req, &scope).await,
+                None => self.request_uncached(id, req, &scope).await,
+            },
+        };
+        self.finish_request(id, actor, &method, &target, &refused_target, result)
+            .await
+    }
+
+    fn charge_request(&self, id: &str) -> Result<(), RequestError> {
+        let limit = self.limits.request_budget;
+        let mut budgets = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+        let usage = budgets.entry(id.to_string()).or_default();
+        if usage.requests >= limit {
+            return Err(RequestError::RequestBudget(limit));
+        }
+        usage.requests += 1;
+        Ok(())
+    }
+
+    fn charge_bytes(&self, id: &str, bytes: usize) -> Result<(), RequestError> {
+        let limit = self.limits.request_byte_budget;
+        let mut budgets = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+        let usage = budgets.entry(id.to_string()).or_default();
+        let next = usage.bytes.saturating_add(bytes as u64);
+        if next > limit {
+            return Err(RequestError::ByteBudget(limit));
+        }
+        usage.bytes = next;
+        Ok(())
+    }
+
+    async fn request_uncached(
+        &self,
+        id: &str,
+        req: Request,
+        scope: &RequestScope,
+    ) -> Result<Resource, RequestError> {
+        let resource = self.kernel.execute(req, scope).await?;
+        self.charge_bytes(id, resource.bytes)?;
+        Ok(resource)
+    }
+
+    async fn request_cached(
+        &self,
+        id: &str,
+        key: &str,
+        req: Request,
+        scope: &RequestScope,
+    ) -> Result<Resource, RequestError> {
+        if let Some(mut cached) = self.fresh_cache_hit(id, key) {
+            cached.from_cache = true;
+            return Ok(cached);
+        }
+        let flight_key = format!("{id}\u{0}{key}");
+        let (flight, leader) = {
+            let mut flights = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = flights.get(&flight_key) {
+                (existing.clone(), false)
+            } else {
+                let (tx, _) = watch::channel(None);
+                let flight = Arc::new(Flight { tx });
+                flights.insert(flight_key.clone(), flight.clone());
+                (flight, true)
+            }
+        };
+        if !leader {
+            let mut rx = flight.tx.subscribe();
+            loop {
+                let current = rx.borrow_and_update().clone();
+                if let Some(result) = current {
+                    return result;
+                }
+                if rx.changed().await.is_err() {
+                    return Err(RequestError::Http(
+                        "the shared request ended without a result".into(),
+                    ));
+                }
             }
         }
-        match self.kernel.execute(req, &scope).await {
-            Ok(resource) => {
-                if let Some(key) = cache_key {
-                    if (200..300).contains(&resource.status) {
-                        self.resource_cache
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .entry(id.to_string())
-                            .or_default()
-                            .insert(key, resource.clone());
-                    }
+        let mut guard = FlightGuard {
+            manager: self,
+            key: flight_key,
+            finished: false,
+        };
+        let result = self.fetch_and_cache(id, key, req, scope).await;
+        let _ = flight.tx.send(Some(result.clone()));
+        guard.finished = true;
+        drop(guard);
+        result
+    }
+
+    fn fresh_cache_hit(&self, id: &str, key: &str) -> Option<Resource> {
+        let now = tokio::time::Instant::now();
+        let cache = self
+            .resource_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache
+            .get(id)
+            .and_then(|m| m.get(key))
+            .filter(|e| e.is_fresh(now))
+            .map(|e| e.resource.clone())
+    }
+
+    fn cached_entry(&self, id: &str, key: &str) -> Option<CacheEntry> {
+        let cache = self
+            .resource_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.get(id).and_then(|m| m.get(key)).cloned()
+    }
+
+    fn store_cache(&self, id: &str, key: &str, entry: CacheEntry) {
+        self.resource_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id.to_string())
+            .or_default()
+            .insert(key.to_string(), entry);
+    }
+
+    fn remove_cache(&self, id: &str, key: &str) {
+        let mut cache = self
+            .resource_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = cache.get_mut(id) {
+            map.remove(key);
+        }
+    }
+
+    async fn fetch_and_cache(
+        &self,
+        id: &str,
+        key: &str,
+        req: Request,
+        scope: &RequestScope,
+    ) -> Result<Resource, RequestError> {
+        // Another flight may have filled the cache between the first lookup and leader claim.
+        if let Some(mut cached) = self.fresh_cache_hit(id, key) {
+            cached.from_cache = true;
+            return Ok(cached);
+        }
+        let stale = self.cached_entry(id, key);
+        let mut req = req;
+        let mut conditional = false;
+        if let Some(entry) = stale.as_ref().filter(|e| e.has_validator()) {
+            if let Some(etag) = &entry.resource.etag {
+                if !req
+                    .headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("if-none-match"))
+                {
+                    req.headers.insert("If-None-Match".into(), etag.clone());
+                    conditional = true;
                 }
-                let summary = format!("{method} {target}");
+            }
+            if let Some(last_modified) = &entry.resource.last_modified {
+                if !req
+                    .headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("if-modified-since"))
+                {
+                    req.headers
+                        .insert("If-Modified-Since".into(), last_modified.clone());
+                    conditional = true;
+                }
+            }
+        }
+        let probe = self.kernel.execute(req, scope).await?;
+        if conditional && probe.status == 304 {
+            if let Some(entry) = stale {
+                let mut cached = entry.resource;
+                if let Some(etag) = probe.etag {
+                    cached.etag = Some(etag);
+                }
+                if let Some(last_modified) = probe.last_modified {
+                    cached.last_modified = Some(last_modified);
+                }
+                if let Some(cache_control) = probe.cache_control {
+                    cached.cache_control = Some(cache_control);
+                }
+                if let Some(vary) = probe.vary {
+                    cached.vary = Some(vary);
+                }
+                if let Some(new_entry) =
+                    cache_entry_from(cached.clone(), tokio::time::Instant::now())
+                {
+                    self.store_cache(id, key, new_entry);
+                } else {
+                    self.remove_cache(id, key);
+                }
+                let mut out = cached;
+                out.from_cache = true;
+                return Ok(out);
+            }
+        }
+        self.charge_bytes(id, probe.bytes)?;
+        if (200..300).contains(&probe.status) {
+            if let Some(entry) = cache_entry_from(probe.clone(), tokio::time::Instant::now()) {
+                self.store_cache(id, key, entry);
+            } else {
+                self.remove_cache(id, key);
+            }
+        }
+        Ok(probe)
+    }
+
+    async fn finish_request(
+        &self,
+        id: &str,
+        actor: &str,
+        method: &str,
+        target: &str,
+        refused_target: &str,
+        result: Result<Resource, RequestError>,
+    ) -> Result<Resource, ManagerError> {
+        match result {
+            Ok(resource) => {
+                let cached = if resource.from_cache { " cached" } else { "" };
                 let outcome = format!(
-                    "status={} kind={} bytes={}",
+                    "status={} kind={} bytes={}{cached}",
                     resource.status,
                     serde_json::to_string(&resource.kind).unwrap_or_default(),
                     resource.bytes
                 );
-                self.record(id, actor, "request", &summary, &outcome)
-                    .await?;
+                self.record(
+                    id,
+                    actor,
+                    "request",
+                    &format!("{method} {target}"),
+                    &outcome,
+                )
+                .await?;
                 Ok(resource)
             }
             Err(err) => {
                 if err.is_blocked() {
                     let _ = self
-                        .record(id, actor, "blocked_request", &refused_target, "blocked")
+                        .record(id, actor, "blocked_request", refused_target, "blocked")
                         .await;
                 }
                 Err(ManagerError::Request(err))
@@ -734,6 +1081,10 @@ impl Manager {
         self.snapshots.lock().await.remove(id);
         self.tokens.lock().unwrap().remove(id);
         self.resource_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        self.budgets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);

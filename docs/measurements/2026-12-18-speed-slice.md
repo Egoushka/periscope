@@ -47,9 +47,29 @@ from other work while these ran).
   34.1 s with box load rising 8 → 25.9 during the run; that wall time is not comparable to
   the quieter 22–24 s runs.
 
-## Still to measure
+## T9 follow-up (2026-12-18, after axe/networkidle changes)
 
-- A quiet 24-core box run at default workers against the T9 target (≤15 s) and a fresh
-  paired `bench --against playwright` that includes these changes.
-- Remaining per-call costs after axe: `locator.click` actionability waits, `page.goto`,
-  `expect.toBeVisible`, route answers and per-test context/page setup.
+Command: `PLAYWRIGHT_BROWSERS_PATH=... PERISCOPE_TEST_PACKAGE=... periscope-test run --config playwright.config.ts --reporter list` from `orchestrator/web/console`, with default workers (12 on this 24-core box), debug binary `/home/node/work/.devbox/tmp/periscope-ws/debug/periscope-test`.
+
+| Run | Wall (ms) | Runner reported (ms) | Result | load1 before | load1 after |
+| ---: | ---: | ---: | --- | --- | --- |
+| 1 | 26143 | 24168 | 121 passed / 0 failed / 2 skipped | 24.04 | 28.35 |
+| 2 | 28496 | 25921 | 121 passed / 0 failed / 2 skipped | 26.80 | 29.75 |
+
+The box was not quiet during these runs (other work held load1 around 24–30). One earlier run was discarded when a reused preview server closed mid-run (connection refused); reruns with the server lifecycle settled were clean. Loaded-box wall times are 26.1–28.5 s here, versus the earlier 22.565/23.990 s at load ~10–13, with all checks kept. The ≤15 s quiet-box target is **not yet met**.
+
+## Paired bench (2026-12-18)
+
+`periscope-test bench --against playwright /home/node/work/personal/orchestrator/web/console --runs 3 --out docs/measurements/2026-12-18-console-speed-slice.md` ran alternating slots on the same box while load1 moved from 35.0 to 58.5. All periscope runs were green (121 passed / 2 skipped / 0 failed, exit 0); one Playwright run failed four `runs.spec.ts` cases.
+
+| Tool | Wall median (ms) | Wall min–max (ms) | Peak RSS median (MiB) | Flake rate |
+| --- | ---: | ---: | ---: | ---: |
+| periscope | 27695 | 26718–27735 | 1646.1 | 0.0% |
+| playwright | 133822 | 132118–172680 | 11843.5 | 3.3% |
+
+The box was not quiet during the paired runs, so the ≤15 s quiet-box target remains open; full per-run load and pass/fail detail is in `docs/measurements/2026-12-18-console-speed-slice.md`.
+
+## Remaining per-call costs to profile next
+
+- `locator.click` actionability waits, `page.goto`, `expect.toBeVisible`, route answers
+  and per-test context/page setup; use spans/Perfetto before guessing.
