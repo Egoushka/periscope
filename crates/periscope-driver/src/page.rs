@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -43,16 +43,20 @@ pub(crate) struct PageState {
     pub closed: bool,
     /// URLs the request filter refused, until the owner of the page drains them.
     pub blocked: Vec<String>,
+    /// Child target sessions (workers, out-of-process frames) auto-attached from this page.
+    pub child_sessions: HashSet<String>,
 }
 
 /// Folds one protocol event into the page state. Pure so it can be tested with recorded frames.
 pub(crate) fn apply_event(st: &mut PageState, session: &str, target: &str, ev: &Event, now: Instant) {
     let p = &ev.params;
+    let ours = ev.session_id.as_deref() == Some(session)
+        || ev.session_id.as_deref().is_some_and(|s| st.child_sessions.contains(s));
     match ev.method.as_str() {
         CLOSED_EVENT => st.closed = true,
         "Target.detachedFromTarget" if p["sessionId"] == session => st.closed = true,
         "Target.targetDestroyed" if p["targetId"] == target => st.closed = true,
-        _ if ev.session_id.as_deref() != Some(session) => {}
+        _ if !ours => {}
         "Network.requestWillBeSent" => {
             if !matches!(p["type"].as_str(), Some("WebSocket" | "EventSource")) {
                 if let Some(id) = p["requestId"].as_str() {
@@ -131,6 +135,15 @@ pub struct PageEvent {
     pub params: Value,
 }
 
+/// The main document's network response from a navigation.
+#[derive(Debug, Clone)]
+pub struct NavigationResponse {
+    pub url: String,
+    pub status: u16,
+    /// Lower-case header names.
+    pub headers: Vec<(String, String)>,
+}
+
 /// The events of one page. `next` ends with `None` when the page or the connection closes.
 pub struct PageEvents {
     rx: broadcast::Receiver<Event>,
@@ -175,11 +188,29 @@ impl Page {
         let state = Arc::new(Mutex::new(PageState::default()));
         {
             let (state, session, target) = (state.clone(), session.clone(), target.clone());
+            let conn = browser.conn.clone();
             tokio::spawn(async move {
                 loop {
                     match rx.recv().await {
                         Ok(ev) => {
                             let end = ev.method == CLOSED_EVENT;
+                            if ev.method == "Target.attachedToTarget" && ev.session_id.as_deref() == Some(session.as_str()) {
+                                if let Some(child) = ev.params["sessionId"].as_str() {
+                                    state.lock().unwrap().child_sessions.insert(child.to_string());
+                                    let waiting = ev.params["waitingForDebugger"].as_bool().unwrap_or(false);
+                                    let (c, child) = (conn.clone(), child.to_string());
+                                    tokio::spawn(async move {
+                                        let _ = c.call("Network.enable", json!({}), Some(&child)).await;
+                                        if waiting {
+                                            let _ = c.call("Runtime.runIfWaitingForDebugger", json!({}), Some(&child)).await;
+                                        }
+                                    });
+                                }
+                            } else if ev.method == "Target.detachedFromTarget" {
+                                if let Some(child) = ev.params["sessionId"].as_str() {
+                                    state.lock().unwrap().child_sessions.remove(child);
+                                }
+                            }
                             apply_event(&mut state.lock().unwrap(), &session, &target, &ev, Instant::now());
                             if end {
                                 break;
@@ -196,6 +227,11 @@ impl Page {
             let _ = page.cdp(m, json!({})).await;
         }
         let _ = page.cdp("Page.setLifecycleEventsEnabled", json!({"enabled": true})).await;
+        if browser.engine.protocol() == Protocol::Cdp {
+            // Worker script requests start on the page session but finish on the worker's session.
+            // Attach to child targets before they run so their Network events are seen here.
+            let _ = page.cdp("Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true})).await;
+        }
         browser.pages.lock().unwrap().insert(target, page.clone());
         Ok(page)
     }
@@ -223,6 +259,11 @@ impl Page {
 
     /// Navigates and waits for the load event (or `document.readyState == complete`).
     pub async fn goto(&self, url: &str) -> Result<()> {
+        self.goto_with_response(url).await.map(|_| ())
+    }
+
+    /// Like `goto`, and returns the main document response when the engine reported one.
+    pub async fn goto_with_response(&self, url: &str) -> Result<Option<NavigationResponse>> {
         let rx = self.inner.browser.conn.subscribe();
         self.inner.state.lock().unwrap().layout = None;
         let r = self.cdp("Page.navigate", json!({"url": url})).await?;
@@ -230,14 +271,15 @@ impl Page {
             return Err(Error::protocol(format!("navigation failed: {err}")));
         }
         if r.get("loaderId").is_none() {
-            return Ok(()); // same-document navigation: no load event follows
+            return Ok(None); // same-document navigation: no load event follows
         }
         self.wait_load(rx).await
     }
 
-    async fn wait_load(&self, mut rx: broadcast::Receiver<Event>) -> Result<()> {
+    async fn wait_load(&self, mut rx: broadcast::Receiver<Event>) -> Result<Option<NavigationResponse>> {
         let deadline = tokio::time::Instant::now() + self.timeout();
         let mut poll_from = tokio::time::Instant::now() + Duration::from_millis(500);
+        let mut response: Option<NavigationResponse> = None;
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
@@ -249,17 +291,27 @@ impl Page {
                     if ev.method == CLOSED_EVENT {
                         return Err(Error::Closed);
                     }
-                    if ev.session_id.as_deref() == Some(self.inner.session.as_str())
-                        && (ev.method == "Page.loadEventFired" || (ev.method == "Page.lifecycleEvent" && ev.params["name"] == "load"))
-                    {
-                        return Ok(());
+                    if ev.session_id.as_deref() == Some(self.inner.session.as_str()) {
+                        if ev.method == "Network.responseReceived" && ev.params["type"] == "Document" {
+                            let r = &ev.params["response"];
+                            let status = r["status"].as_u64().unwrap_or(0) as u16;
+                            let mut headers: Vec<(String, String)> = r["headers"]
+                                .as_object()
+                                .map(|h| h.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.as_str().unwrap_or("").to_string())).collect())
+                                .unwrap_or_default();
+                            headers.sort();
+                            response = Some(NavigationResponse { url: r["url"].as_str().unwrap_or("").to_string(), status, headers });
+                        }
+                        if ev.method == "Page.loadEventFired" || (ev.method == "Page.lifecycleEvent" && ev.params["name"] == "load") {
+                            return Ok(response);
+                        }
                     }
                 }
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
                 Ok(Err(_)) => return Err(Error::Closed),
                 Err(_) => {
                     if tokio::time::Instant::now() >= poll_from && matches!(self.evaluate("document.readyState").await, Ok(Value::String(s)) if s == "complete") {
-                        return Ok(());
+                        return Ok(response);
                     }
                     poll_from = tokio::time::Instant::now() + Duration::from_millis(200);
                 }
@@ -619,7 +671,7 @@ impl Page {
         let rx = self.inner.browser.conn.subscribe();
         self.inner.state.lock().unwrap().layout = None;
         self.cdp("Page.navigateToHistoryEntry", json!({"entryId": id})).await?;
-        self.wait_load(rx).await
+        self.wait_load(rx).await.map(|_| ())
     }
 
     /// Uncaught exceptions and console/log errors since the page opened.

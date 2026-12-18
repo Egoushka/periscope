@@ -110,6 +110,14 @@ impl Server {
         self.events.lock().unwrap().take()
     }
 
+    /// Stops the browser and everything made from it.
+    pub async fn shutdown(&self) {
+        let b = self.reg.lock().unwrap().browser.take();
+        if let Some(b) = b {
+            let _ = b.close().await;
+        }
+    }
+
     fn forward(&self, id: String, page: Page, kinds: Arc<Mutex<HashSet<String>>>) {
         let out = self.out.clone();
         let mut events = page.events();
@@ -301,7 +309,16 @@ impl Server {
                 };
                 self.page(p)?.route_answer(text(p, "requestId")?, answer).await.map(|_| json!({}))
             }
-            "page.goto" => self.page(p)?.goto(text(p, "url")?).await.map(|_| json!({})),
+            "page.goto" => {
+                let r = self.page(p)?.goto_response(text(p, "url")?).await?;
+                Ok(json!({"response": match r {
+                    Some(r) => {
+                        let headers: serde_json::Map<String, Value> = r.headers.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
+                        json!({"url": r.url, "status": r.status, "headers": headers})
+                    }
+                    None => Value::Null,
+                }}))
+            }
             "page.url" => Ok(json!({"url": self.page(p)?.url().await?})),
             "page.title" => Ok(json!({"title": self.page(p)?.title().await?})),
             "page.evaluate" if flag(p, "expression") => Ok(json!({"value": self.page(p)?.evaluate_expression(text(p, "function")?).await?})),

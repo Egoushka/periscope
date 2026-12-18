@@ -163,3 +163,69 @@ A step is tagged by `kind`: `css {selector}`, `role {role, name?, level?, checke
 ## Locator engine
 
 One file, `crates/periscope-test/js/engine.js`, is injected once per document (as an init script, and again if a call finds it missing). It takes the driver's `walker.js` for role and accessible-name computation (`S.roleOf`, `S.nameOf`), so a role locator and the agent's snapshot agree on what a thing is called.
+
+## `@periscope/test`: the TypeScript package
+
+`ts/` is the Node-side surface for existing `@playwright/test` specs, plus the library binding.
+It runs on Node's built-in TypeScript stripping (no build step). `ts/src/hooks.ts` registers
+resolve hooks that map `@playwright/test` and `@periscope/test` to the package and resolve
+extensionless relative TypeScript imports the way the suites' bundler/tsconfig do.
+
+- `test`, `expect` (with `.not`, `.timeout`, `.soft`, `.poll`, `.resolves`, `.rejects` and
+  Playwright matcher names), `test.describe/beforeEach/afterEach/beforeAll/afterAll/use/
+  skip/only/fixme/slow/step`, `test.describe.configure`. Today `beforeAll`/`afterAll` are
+  accepted but do not run (no-op) and `test.step` runs its body without recording a step;
+  both are on the T2 list.
+- `Page`, `Locator`, `Context`, `Request`, `Response`, `Route`, `Dialog`, keyboard, mouse,
+  screenshots, navigation, `evaluate`, events (`page.on('request'|'response'|'console'|
+  'pageerror'|'dialog'|'framenavigated'|'load')`), `waitForRequest/Response`,
+  `page.route/unroute`, `addInitScript`, `context.cookies`, `context.setOffline`,
+  `context.newPage`, `page.setViewportSize`, `emulateMedia`/`setColorScheme`.
+- `chromium.launch()` for scripts that use Playwright as a library (`T8`).
+- Each test in a Node worker gets a fresh `BrowserContext` and `Page` from the worker's
+  `periscope-test serve` child; a test timeout rejects the body and closes its context.
+  Hooks run in Playwright order (`beforeEach`, `test`, `afterEach`).
+
+## Runner: `periscope-test run`
+
+`periscope-test run [filters...] [--config path] [--workers N] [--reporter list|json]`
+
+- Finds `playwright.config.{ts,mts,mjs,cjs,js}` in the cwd or `--config`; loads it with Node
+  (`worker.ts config`) so TypeScript/ESM configs work. Reads `testDir`, `projects` (`use`),
+  `use`, `webServer` (`command`, `url`, `reuseExistingServer`, `timeout`), `workers`,
+  `retries`, `timeout`, `expect.timeout`.
+- Discovers `*.spec.{ts,tsx,js,mjs}` and `*.test.{ts,tsx,js,mjs}` under `testDir`, skipping
+  `node_modules`, `.git`, `dist`, `build`, `.vite`.
+- Starts `webServer` in its own process group (stdout/stderr to `/dev/null`), waits for its
+  URL, reuses it when `reuseExistingServer` is true and the URL answers, and kills the whole
+  group on exit so no preview/browser process is left behind.
+- Spawns up to `--workers N` Node workers running `ts/src/worker.ts`; each worker spawns one
+  `periscope-test serve` child (stdin/stdout JSON lines) that owns the browser. The runner
+  asks each worker for its test list, then dispatches tests across the pool, applies
+  `retries`, and reports in list format or the JSON shape `{durationMs, passed, failed,
+  skipped, results:[{file, project, title, titlePath, status, durationMs, error}]}`.
+  Positional filters are case-insensitive substrings matched against the full title path.
+- Exit code is `0` when no test failed, `1` when tests failed, `2` for usage/setup errors.
+  `--reporter json` writes only JSON to stdout (progress goes to stderr).
+- `PERISCOPE_TEST_PACKAGE` overrides the `ts/` package location; `NODE` overrides the Node
+  binary.
+
+Limits today: no trace writer (T4), no sharding, no JUnit, no `--project` filter, no
+`--grep` flag (use a title substring positional filter), and `--last-failed`/UI mode are not
+built.
+
+## Bench: `periscope-test bench`
+
+`periscope-test bench --against playwright <suite> [--runs N] [--workers N] [--name S]
+[--config path] [--out file]`
+
+- Runs `<suite>` with `periscope-test run --config ... --reporter json` and with
+  `node_modules/.bin/playwright test --reporter=json`, alternating tool order each round,
+  same count of runs each.
+- Measures wall time (spawn → exit), peak process-tree RSS sampled every 100 ms from `/proc`,
+  and `/proc/loadavg` before and after each run.
+- Pairs cases by `file :: project :: full title path`; computes median/min–max wall and RSS,
+  flake rate (cases that passed at least once and failed at least once across runs, skipped
+  cases excluded) and stable failures per tool.
+- Writes `docs/measurements/<date>-<suite>.md` (or `--out`); `--name` overrides the suite
+  name in the filename. Only `--against playwright` is supported today.

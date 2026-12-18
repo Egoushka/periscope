@@ -1,0 +1,11 @@
+{
+  "name": "@periscope/test",
+  "version": "0.1.1",
+  "private": true,
+  "type": "module",
+  "description": "Playwright-compatible test API on periscope-test's own Rust runner and browser driver",
+  "exports": {
+    ".": "./src/index.ts",
+    "./package.json": "./package.json"
+  }
+}

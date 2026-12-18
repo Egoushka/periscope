@@ -36,9 +36,14 @@ impl Page {
 
     /// Navigates and waits for the load event, within the navigation timeout.
     pub async fn goto(&self, url: &str) -> Result<()> {
+        self.goto_response(url).await.map(|_| ())
+    }
+
+    /// Like `goto`, and returns the main document response when the engine reported one.
+    pub async fn goto_response(&self, url: &str) -> Result<Option<periscope_driver::NavigationResponse>> {
         let limit = self.inner.cfg.timeouts.navigation;
-        match timeout(limit, self.inner.page.goto(url)).await {
-            Ok(Ok(())) => Ok(()),
+        match timeout(limit, self.inner.page.goto_with_response(url)).await {
+            Ok(Ok(r)) => Ok(r),
             Ok(Err(e)) => Err(Error::new(ErrorKind::Navigation, format!("page.goto: {e}\nURL: {url}"))),
             Err(_) => Err(Error::new(ErrorKind::Timeout, format!("page.goto: Timeout {}ms exceeded.\nURL: {url}", limit.as_millis()))),
         }

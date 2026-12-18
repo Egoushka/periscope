@@ -269,7 +269,21 @@
     const r = el.getBoundingClientRect();
     if (!r.width && !r.height) return;
     const { vw, vh } = viewport();
-    if (r.top >= 0 && r.left >= 0 && r.bottom <= vh && r.right <= vw) return;
+    let needs = r.top < 0 || r.left < 0 || r.bottom > vh || r.right > vw;
+    if (!needs) {
+      // A phone's main area is its own scroller under a fixed tab bar: the window viewport says nothing about
+      // whether the element is clipped by an ancestor that scrolls.
+      for (let n = parentOf(el); n; n = parentOf(n)) {
+        const cs = getComputedStyle(n);
+        if (!/(auto|scroll|hidden|clip)/.test(cs.overflowY + ' ' + cs.overflowX)) continue;
+        const cr = n.getBoundingClientRect();
+        if (r.top < cr.top || r.left < cr.left || r.bottom > cr.bottom || r.right > cr.right) {
+          needs = true;
+          break;
+        }
+      }
+    }
+    if (!needs) return;
     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   }
 
@@ -475,7 +489,7 @@
       if (els.length > 1) return strict(els);
       if (els.length === 0) { w.last = 'element not found'; w.el = null; return undefined; }
       const el = els[0];
-      if (w.el !== el) { w.el = el; w.rect = null; w.still = 0; }
+      if (w.el !== el) { w.el = el; w.rect = null; w.still = 0; w.scrolled = false; }
       if (req.editable) checkFillable(el);
       if (req.scroll) scrollIfNeeded(el);
       if (req.visible && !isVisible(el)) { w.last = 'element is not visible'; w.rect = null; w.still = 0; return undefined; }
@@ -494,7 +508,18 @@
         point = clickPoint(el);
         if (!point) { w.last = 'element is outside of the viewport'; return undefined; }
         const why = hitBlocker(el, point);
-        if (why) { w.last = why; return undefined; }
+        if (why) {
+          // Something fixed covers the spot (a sticky footer or bar): bring the element to the middle of the
+          // viewport once so the point is free, as a person would scroll the page.
+          if (req.scroll && !w.scrolled) {
+            w.scrolled = true;
+            el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+            w.last = why;
+            return undefined;
+          }
+          w.last = why;
+          return undefined;
+        }
       }
       return { status: 'ready', point, value: runOp(el, req.op) };
     });

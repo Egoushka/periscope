@@ -1,6 +1,6 @@
 (function () {
   const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'META', 'LINK', 'TITLE']);
-  const NAME_FROM_CONTENT = new Set(['button', 'link', 'heading', 'option', 'tab', 'menuitem', 'cell', 'columnheader', 'rowheader', 'checkbox', 'radio', 'switch', 'treeitem', 'listitem', 'caption', 'legend', 'label']);
+  const NAME_FROM_CONTENT = new Set(['button', 'link', 'heading', 'option', 'tab', 'menuitem', 'cell', 'columnheader', 'rowheader', 'checkbox', 'radio', 'switch', 'treeitem', 'listitem', 'caption', 'legend', 'label', 'tooltip']);
   const SENSITIVE_AC = /^(cc-|one-time-code|current-password|new-password)/;
   const INPUT_ROLE = { button: 'button', submit: 'button', reset: 'button', image: 'button', checkbox: 'checkbox', radio: 'radio', range: 'slider', number: 'spinbutton', search: 'searchbox', email: 'textbox', tel: 'textbox', url: 'textbox', text: 'textbox', password: 'textbox', date: 'textbox', 'datetime-local': 'textbox', month: 'textbox', week: 'textbox', time: 'textbox', color: 'textbox', file: 'button' };
   const TAG_ROLE = { A: 'link', BUTTON: 'button', SELECT: 'combobox', TEXTAREA: 'textbox', OPTION: 'option', IMG: 'img', H1: 'heading', H2: 'heading', H3: 'heading', H4: 'heading', H5: 'heading', H6: 'heading', UL: 'list', OL: 'list', LI: 'listitem', NAV: 'navigation', MAIN: 'main', HEADER: 'banner', FOOTER: 'contentinfo', ASIDE: 'complementary', FORM: 'form', TABLE: 'table', TR: 'row', TD: 'cell', TH: 'columnheader', P: 'paragraph', DIALOG: 'dialog', FIELDSET: 'group', LABEL: 'label', SUMMARY: 'button', PRE: 'code', BLOCKQUOTE: 'blockquote', IFRAME: 'iframe', HR: 'separator', PROGRESS: 'progressbar', ARTICLE: 'article', SECTION: 'region', LEGEND: 'legend', CAPTION: 'caption' };
@@ -44,6 +44,24 @@
 
   function textOf(el) { return collapse(el.textContent); }
 
+  // Accessible name from content: text nodes joined with spaces at element boundaries, the way a person reading
+  // adjacent inline spans hears "M t3-memory-ttl" rather than "Mt3-memory-ttl".
+  function contentText(el) {
+    const parts = [];
+    const walk = (n) => {
+      for (let c = n.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 3) {
+          const t = collapse(c.data ?? c.nodeValue);
+          if (t) parts.push(t);
+        } else if (c.nodeType === 1 && !SKIP.has(c.tagName) && !hidden(c)) {
+          walk(c);
+        }
+      }
+    };
+    walk(el);
+    return collapse(parts.join(' '));
+  }
+
   function labelText(el) {
     const doc = el.ownerDocument;
     const parts = [];
@@ -75,7 +93,7 @@
     }
     if (tag === 'IMG') return collapse(attr(el, 'alt') || attr(el, 'title'));
     if (tag === 'IFRAME') return collapse(attr(el, 'title') || attr(el, 'name'));
-    if (NAME_FROM_CONTENT.has(role)) return textOf(el) || collapse(attr(el, 'title'));
+    if (NAME_FROM_CONTENT.has(role)) return contentText(el) || collapse(attr(el, 'title'));
     if (role === 'region' || role === 'form' || role === 'navigation' || role === 'dialog' || role === 'group') return collapse(attr(el, 'title'));
     return '';
   }
