@@ -58,6 +58,30 @@ Command: `PLAYWRIGHT_BROWSERS_PATH=... PERISCOPE_TEST_PACKAGE=... periscope-test
 
 The box was not quiet during these runs (other work held load1 around 24–30). One earlier run was discarded when a reused preview server closed mid-run (connection refused); reruns with the server lifecycle settled were clean. Loaded-box wall times are 26.1–28.5 s here, versus the earlier 22.565/23.990 s at load ~10–13, with all checks kept. The ≤15 s quiet-box target is **not yet met**.
 
+### Engine and axe hot-path follow-up
+
+- `axe.ts` caches `Color.prototype.parseString` per document and rewrites the known
+  axe-core `_flattenColors` shape with an identical normal-blend fast path (non-normal
+  blends keep the original). Installation, configuration and the marker are now one
+  evaluate; the first `analyze()` checks the marker and runs axe in as few as three
+  evaluates. On a page with low contrast, alpha layers, multiply blend and a gradient,
+  optimized minified and unminified builds had identical `violations` + `incomplete`
+  digests to the originals; the same held for `violations` on the console runs page.
+- The page engine now tries each wait synchronously before creating observers/frames.
+  Stability still requires two matching animation-frame samples after the initial
+  sample; a transition can report the same rect on the first frame, and a regression test
+  caught that before shipping. `waiting` covers stepping motion and moving transitions.
+
+| Run | Workers | Wall (ms) | Runner reported (ms) | Sum of test durations (s) | Result | load1 before → after |
+| ---: | ---: | ---: | ---: | ---: | --- | --- |
+| final | 12 | 23092 | 21445 | 249.53 | 121 passed / 0 failed / 2 skipped | 5.79 → 15.67 |
+| earlier official | 12 | 25971 | 24404 | 284.62 | 121 passed / 0 failed / 2 skipped | 7.54 → 16.87 |
+| worker trial | 16 | 25624 | 23642 | 357.53 | 121 passed / 0 failed / 2 skipped | 24.63 → 31.95 |
+| worker trial | 18 | 38368 | 36152 | 645.44 | 116 passed / 5 failed (5 s wait timeouts under overload) / 2 skipped | 16.28 → 24.63 |
+
+The default cap stays 12 workers. The final run is 0.5–2.9 s faster than the earlier
+12-worker runs in a similar load band, but the ≤15 s quiet-box target is still open.
+
 ## Paired bench (2026-12-18)
 
 `periscope-test bench --against playwright /home/node/work/personal/orchestrator/web/console --runs 3 --out docs/measurements/2026-12-18-console-speed-slice.md` ran alternating slots on the same box while load1 moved from 35.0 to 58.5. All periscope runs were green (121 passed / 2 skipped / 0 failed, exit 0); one Playwright run failed four `runs.spec.ts` cases.

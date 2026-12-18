@@ -418,7 +418,7 @@
 
   // ---- waiting -------------------------------------------------------------------------------------------------
 
-  // Calls `onTick(isFrame)` at once, on every animation frame, after every DOM mutation and when the page's
+  // Calls `onTick(isFrame)` on every animation frame, after every DOM mutation and when the page's
   // visibility changes. Returns the function that stops it.
   function watch(onTick) {
     let stopped = false;
@@ -438,7 +438,6 @@
       if (!stopped) raf = requestAnimationFrame(frame);
     };
     raf = requestAnimationFrame(frame);
-    onTick(false);
     return () => {
       stopped = true;
       mo.disconnect();
@@ -467,7 +466,7 @@
       };
       w.finish = finish;
       waiters.set(token, w);
-      stop = watch((isFrame) => {
+      const attempt = (isFrame) => {
         if (done) return;
         try {
           const v = tick(w, isFrame);
@@ -476,8 +475,13 @@
           if (e instanceof Retry) w.last = e.message;
           else finish(failure(e));
         }
-      });
-      if (done) stop();
+      };
+      // Most assertions and ready actions answer on this first look: no observer or frame is needed then.
+      attempt(false);
+      if (!done) {
+        stop = watch(attempt);
+        if (done) stop();
+      }
     });
   }
 
@@ -499,6 +503,8 @@
           if (w.rect === key) w.still++;
           else { w.rect = key; w.still = 0; }
         }
+        // Two matching samples on animation frames after the first: a transition may not have
+        // moved the element yet on the first frame, so one match is too early to click.
         if (w.still < 2) { w.last = 'element is not stable'; return undefined; }
       }
       if (req.enabled && isDisabled(el)) { w.last = 'element is not enabled'; return undefined; }

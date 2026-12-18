@@ -95,6 +95,34 @@ async fn a_moving_element_is_clicked_only_once_it_has_stopped() {
     assert_eq!(log, serde_json::json!(["click-after-stop"]));
 }
 
+const STEPPING: &str = r#"<body style="margin:0">
+<button id="go" style="position:absolute;left:20px;top:60px">Go</button>
+<script>
+window.stopped = false;
+window.clickedWhileMoving = null;
+const go = document.getElementById('go');
+let frames = 0;
+function step() {
+  frames++;
+  if (frames <= 8) {
+    go.style.left = (20 + frames * 80) + 'px';
+    requestAnimationFrame(step);
+  } else {
+    window.stopped = true;
+  }
+}
+go.onclick = () => { window.clickedWhileMoving = !window.stopped; };
+requestAnimationFrame(step);
+</script></body>"#;
+
+#[tokio::test]
+async fn an_element_moving_on_each_frame_is_not_clicked_until_it_stops() {
+    let f = Fixture::open(STEPPING).await;
+    f.page.locator("#go").click().await.unwrap();
+    let moving = f.page.evaluate("() => window.clickedWhileMoving", None).await.unwrap();
+    assert_eq!(moving, serde_json::json!(false));
+}
+
 #[tokio::test]
 async fn an_element_below_the_fold_is_scrolled_into_view_before_the_click() {
     let f = Fixture::open(r#"<body style="margin:0"><div style="height:4000px"></div><button id="far" onclick="window.hit = scrollY">Far</button></body>"#).await;

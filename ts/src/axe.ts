@@ -46,7 +46,63 @@ function axeSource(custom?: string): string {
     } catch {}
   }
   if (!source) throw new Error('@periscope/test: axe-core is not installed in this suite');
-  cachedSource = source;
+  cachedSource = optimizeAxeSource(source);
+  return cachedSource;
+}
+
+// `_flattenColors` runs for every element's background stack in color-contrast. With the default
+// `normal` blend mode the source channel is the blended channel, so the generic blend allocates a
+// temporary Color, walks three channels through an array/forEach and sets seven private fields per
+// call only to hand back the source channels. This replaces that function with the identical
+// arithmetic for `normal` and falls back to the original for every other blend mode. It matches
+// known axe-core builds by exact shape and leaves any other source untouched.
+export function optimizeAxeSource(source: string): string {
+  const minStart = 'function tg(e,t){';
+  const minEnd = '}function ng(e,t,n,r,a){';
+  if (source.split(minStart).length === 2) {
+    const a = source.indexOf(minStart);
+    const b = source.indexOf(minEnd, a);
+    const original = b >= 0 ? source.slice(a, b + 1) : '';
+    if (b >= 0 && original.includes('Qh.includes(r)') && source.indexOf(minEnd, b + 1) < 0) {
+      const renamed = original.replace(minStart, 'function __periscopeFlattenColors(e,t){');
+      const wrapper =
+        'function tg(e,t){var r=2<arguments.length&&void 0!==arguments[2]?arguments[2]:"normal";' +
+        'if("normal"!==r)return __periscopeFlattenColors(e,t,r);' +
+        'var a=ng(e.red,e.alpha,t.red,t.alpha,255*e.r),o=ng(e.green,e.alpha,t.green,t.alpha,255*e.g),' +
+        'i=ng(e.blue,e.alpha,t.blue,t.alpha,255*e.b),' +
+        's=Math.min(Math.max(e.alpha+t.alpha*(1-e.alpha),0),1);' +
+        'return 0===s?new O(a,o,i,s):new O(Math.round(a/s),Math.round(o/s),Math.round(i/s),s)}';
+      return source.slice(0, a) + renamed + wrapper + source.slice(b + 1);
+    }
+  }
+  const plainStart = '    function _flattenColors(sourceColor, backdrop) {';
+  const plainEnd = '\n    function simpleAlphaCompositing';
+  if (source.split(plainStart).length === 2) {
+    const a = source.indexOf(plainStart);
+    const b = source.indexOf(plainEnd, a);
+    const original = b >= 0 ? source.slice(a, b) : '';
+    if (b >= 0 && original.includes('blend(backdrop, sourceColor, blendMode)') && source.indexOf(plainEnd, b + 1) < 0) {
+      const renamed = original.replace(
+        plainStart,
+        '    function __periscopeFlattenColors(sourceColor, backdrop, blendMode) {',
+      ).replace(
+        "      var blendMode = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : 'normal';\n",
+        '',
+      );
+      const wrapper =
+        '    function _flattenColors(sourceColor, backdrop) {\n' +
+        "      var blendMode = arguments.length > 2 && arguments[2] !== undefined ? arguments[2] : 'normal';\n" +
+        "      if (blendMode !== 'normal') return __periscopeFlattenColors(sourceColor, backdrop, blendMode);\n" +
+        '      var r = simpleAlphaCompositing(sourceColor.red, sourceColor.alpha, backdrop.red, backdrop.alpha, 255 * sourceColor.r);\n' +
+        '      var g2 = simpleAlphaCompositing(sourceColor.green, sourceColor.alpha, backdrop.green, backdrop.alpha, 255 * sourceColor.g);\n' +
+        '      var b2 = simpleAlphaCompositing(sourceColor.blue, sourceColor.alpha, backdrop.blue, backdrop.alpha, 255 * sourceColor.b);\n' +
+        '      var \u03b1o = clamp2(sourceColor.alpha + backdrop.alpha * (1 - sourceColor.alpha), 0, 1);\n' +
+        '      if (\u03b1o === 0) return new color_default(r, g2, b2, \u03b1o);\n' +
+        '      return new color_default(Math.round(r / \u03b1o), Math.round(g2 / \u03b1o), Math.round(b2 / \u03b1o), \u03b1o);\n' +
+        '    }';
+      return source.slice(0, a) + renamed + '\n' + wrapper + source.slice(b);
+    }
+  }
   return source;
 }
 
@@ -132,43 +188,37 @@ export class AxeBuilder {
     const context = normalizeContext(this.includes, this.excludes);
     const options = { ...(this.option || {}) };
     if (!options.resultTypes) options.resultTypes = ['violations'];
-    const installed = await this.page.evaluate(
-      `!!(window.${MARKER} && window.axe && typeof window.axe.run === "function")`,
-    );
-    if (!installed) {
-      await this.page.evaluate(this.script());
-      await this.page.evaluate(`(function () {
-        window.axe.configure({
-          allowedOrigins: ["<same_origin>"],
-          branding: { application: "playwright" }
-        });
-        window.${MARKER} = true;
-      })()`);
-    }
     // axe's report is mostly redundant DOM snippets for the rules that passed: 300 KB to 900 KB of JSON goes
     // across CDP and the RPC pipe per view. The requested groups are kept as axe produced them; a large report
     // is also compressed (~15x for an HTML page's JSON) so it travels as gzip bytes and is decoded here.
-    const result = await this.page.evaluate(
-      async (input: any) => {
-        try {
-          const results = await (window as any).axe.run(input.context || document, input.options || {});
-          const json = JSON.stringify(results);
-          if (json.length < input.compressAbove || typeof CompressionStream !== 'function') {
-            return { error: null, results };
-          }
-          const stream = new Blob([json]).stream().pipeThrough(new CompressionStream('gzip'));
-          const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
-          let binary = '';
-          for (let i = 0; i < bytes.length; i += 0x8000) {
-            binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-          }
-          return { error: null, gzip: btoa(binary) };
-        } catch (e: any) {
-          return { error: e?.message ?? String(e), results: null };
+    const runInPage = async (input: any) => {
+      try {
+        const win = window as any;
+        if (!win.__periscopeAxeInjected || typeof (win.axe && win.axe.run) !== 'function') {
+          return { error: null, missing: true, results: null };
         }
-      },
-      { context, options, compressAbove: 16 * 1024 },
-    );
+        const results = await win.axe.run(input.context || document, input.options || {});
+        const json = JSON.stringify(results);
+        if (json.length < input.compressAbove || typeof CompressionStream !== 'function') {
+          return { error: null, missing: false, results };
+        }
+        const stream = new Blob([json]).stream().pipeThrough(new CompressionStream('gzip'));
+        const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        }
+        return { error: null, missing: false, gzip: btoa(binary) };
+      } catch (e: any) {
+        return { error: e?.message ?? String(e), missing: false, results: null };
+      }
+    };
+    const input = { context, options, compressAbove: 16 * 1024 };
+    let result = await this.page.evaluate(runInPage, input);
+    if (result.missing) {
+      await this.page.evaluate(this.installScript());
+      result = await this.page.evaluate(runInPage, input);
+    }
     if (result.error) {
       throw new Error(`${result.error}\n Please check out ${this.errorUrl}`);
     }
@@ -176,6 +226,42 @@ export class AxeBuilder {
       return JSON.parse(gunzipSync(Buffer.from(result.gzip, 'base64')).toString('utf8'));
     }
     return result.results;
+  }
+
+  private installScript(): string {
+    return (
+      this.script() +
+      `\n;(function () {
+        window.axe.configure({
+          allowedOrigins: ["<same_origin>"],
+          branding: { application: "playwright" }
+        });
+        // axe parses the same computed color strings (rgb(), rgba(), transparent, ...) thousands of times
+        // per run through a full color-space parser. Color is a plain value object, so remembering the
+        // parsed channels for each input string keeps identical results and avoids re-parsing each time.
+        var Color = window.axe && window.axe.commons && window.axe.commons.color &&
+          window.axe.commons.color.Color;
+        if (Color && Color.prototype && typeof Color.prototype.parseString === "function") {
+          var parse = Color.prototype.parseString;
+          var cache = new Map();
+          Color.prototype.parseString = function (input) {
+            var hit = cache.get(input);
+            if (hit !== undefined) {
+              this.r = hit[0];
+              this.g = hit[1];
+              this.b = hit[2];
+              this.alpha = hit[3];
+              return this;
+            }
+            parse.call(this, input);
+            if (cache.size >= 4096) cache.clear();
+            cache.set(input, [this.r, this.g, this.b, this.alpha]);
+            return this;
+          };
+        }
+        window.${MARKER} = true;
+      })();`
+    );
   }
 }
 
