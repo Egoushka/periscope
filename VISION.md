@@ -1,5 +1,18 @@
 # Vision
 
+## What it is for
+
+Two jobs on one core:
+
+1. **Tests should be near-instant.** The owner's existing Playwright suites run much faster
+   with the same checks, so feedback arrives in seconds, not minutes. Speed is the first
+   product requirement and is judged by wall time against Playwright on the same box.
+2. **Agents should use the internet for him, with him, and around the clock.** An agent can
+   sign in to his accounts, use websites and do work while he is away; he can open the same
+   session, watch, talk to it, take over or approve at any moment. Security is what makes
+   that possible: pages are untrusted, agents are limited, secrets never reach them, and he
+   stays in control.
+
 ## The problem
 
 Two problems share one cause: browser automation is built around a test tool that grew into a
@@ -49,6 +62,14 @@ a check it has no use for, and the browser's rules are never loosened to make a 
   Playwright median **157.9 s** (156.4–159.2 s) and **3.7 GiB**, both **0.0% flake** across
   121 pass/fail cases (2 skipped each), with no server or browser process left behind after
   the run (`docs/measurements/2026-12-18-console.md`).
+- **98 s is a starting point, not the target.** The runner adds little overhead (sum of
+  test times / 3 matches wall time), so the old default worker cap of 4 and the bench's
+  `--workers 3` were leaving most of a 24-core box idle. The default is now half the
+  logical cores, capped at 12: the same suite took **53.0 s wall** (50.0 s reported) at 12
+  workers on a loaded box (load 23–40) versus 132 s at 3 workers at load 27. The remaining
+  floor is the slowest test (ELK batch, 7.5–9.2 s when quiet); target is full `web/console`
+  **≤15 s** on a quiet 24-core box with every check kept, then lower per-action and
+  per-test cost.
 - **The research is measured, not guessed.** `docs/research/2026-12-18-playwright-replacement.md`
   scans the real suites: role/name and test id dominate; Node-side hooks, `poll`,
   `waitForTimeout`, `route`, events, `addInitScript` and contexts are the next tier. That
@@ -67,9 +88,10 @@ a check it has no use for, and the browser's rules are never loosened to make a 
   cancels at the deadline. Actionability is attached → scrolled into view → visible → stable
   → enabled → editable → receives events, and a timeout names the last check.
 - **Workers are processes with isolated contexts.** One Node worker per runner worker, one
-  fresh `BrowserContext`/`Page` per test, one `periscope-test serve` child per worker. The
-  `webServer` starts in its own process group and dies with the run, leaving no preview or
-  browser behind.
+  fresh `BrowserContext`/`Page` per test, one `periscope-test serve` child per worker.
+  Default worker count is half the logical cores (1–12), overridable by config, env or
+  `--workers`. The `webServer` starts in its own process group and dies with the run,
+  leaving no preview or browser behind.
 - **Engines are a seam, not a fork.** Chromium over CDP now; Firefox over WebDriver BiDi is
   the next seam; WebKit is not a test-runner engine in v1 (the Mac app drives the system
   WebKit instead). We do not fork a browser or speak Playwright's private server protocol.
@@ -113,14 +135,17 @@ A Mac app the owner can use as his main browser, and the same session an agent w
 
 ## What's next
 
-1. **T2**: run `labeler`, `packages/atlas`, `packages/ui`; close the missing-call list in
+1. **T9 speed first**: keep the suite green while driving `web/console` toward ≤15 s on a
+   quiet 24-core box. Default worker scaling is done; next profile and cut the longest
+   test (8-tab ELK batch) and per-action/test setup cost, and bench with default workers.
+2. **T2**: run `labeler`, `packages/atlas`, `packages/ui`; close the missing-call list in
    frequency order (`waitForTimeout`, `waitForFunction`, `expect.poll`, route/events,
    fixtures, `beforeAll`/`afterAll`, `page.request`, screenshots baseline).
-2. **T4–T8**: trace for a failing test, route/waitForResponse test, context isolation test,
+3. **T4–T8**: trace for a failing test, route/waitForResponse test, context isolation test,
    self-hosted CI on Periscope Test, library scripts in `personal-website` and `kiwi`.
-3. **B-a / B-b**: Mac app skeleton with hub sign-in and one live session, then the WebKit
+4. **B-a / B-b**: Mac app skeleton with hub sign-in and one live session, then the WebKit
    tab behind `PageDriver` in the app's control plane.
-4. **Then the browser's 4.5 table** in its order, video path, moves, and the later parts.
+5. **Then the browser's 4.5 table** in its order, video path, moves, and the later parts.
 
 ## How it is judged
 

@@ -369,7 +369,8 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
         .or_else(|| std::env::var("PERISCOPE_WORKERS").ok().and_then(|s| s.parse().ok()))
         .unwrap_or_else(|| {
             let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-            (cores / 2).clamp(1, 4)
+            // Playwright-style scaling: half the box, capped so one suite does not take the machine.
+            (cores / 2).clamp(1, 12)
         });
     let worker_count = requested_workers.max(1);
 

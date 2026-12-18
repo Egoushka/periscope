@@ -199,7 +199,9 @@ extensionless relative TypeScript imports the way the suites' bundler/tsconfig d
 - Starts `webServer` in its own process group (stdout/stderr to `/dev/null`), waits for its
   URL, reuses it when `reuseExistingServer` is true and the URL answers, and kills the whole
   group on exit so no preview/browser process is left behind.
-- Spawns up to `--workers N` Node workers running `ts/src/worker.ts`; each worker spawns one
+- Worker count precedence: `--workers N`, then config `workers`, then `PERISCOPE_WORKERS`, then
+  half the logical cores (1–12, so a 24-core box uses 12 by default).
+- Spawns up to the worker count Node workers running `ts/src/worker.ts`; each worker spawns one
   `periscope-test serve` child (stdin/stdout JSON lines) that owns the browser. The runner
   asks each worker for its test list, then dispatches tests across the pool, applies
   `retries`, and reports in list format or the JSON shape `{durationMs, passed, failed,
