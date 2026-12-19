@@ -2,21 +2,41 @@
 //! `{"id", "result"}` or `{"id", "error": {"kind", "message"}}`. Pages, contexts and locators are string ids the
 //! server hands out; arguments and results are plain JSON. `docs/test/library.md` lists every method.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::browser::{Browser, Context};
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, Result};
 use crate::expect::{expect, expect_page};
 use crate::locator::Locator;
 use crate::options::{LaunchOptions, Timeouts};
 use crate::page::Page;
+use crate::session::{LoadState, RouteAnswer};
 use crate::steps::{Step, TextMatch, WaitState};
+use periscope::manager::estimate_tokens;
+use periscope::netpolicy::{NetGuard, NetPolicy};
+use periscope::request::{audit_method, audit_target, upsert_cookie, Extract, Kernel, Mode, Request as KernelRequest, RequestError, RequestLimits, RequestScope};
+use periscope::safety::Policy;
+use periscope_driver::Cookie;
+
+/// A standalone API request jar, optionally linked to a browser context so cookies are shared.
+#[derive(Clone, Default)]
+struct RequestState {
+    jar: Vec<Cookie>,
+    context: Option<String>,
+}
+
+impl std::fmt::Debug for RequestState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestState").field("context", &self.context).field("cookie_count", &self.jar.len()).finish()
+    }
+}
 
 #[derive(Default)]
 struct Registry {
@@ -24,13 +44,30 @@ struct Registry {
     contexts: HashMap<String, Context>,
     pages: HashMap<String, Page>,
     locators: HashMap<String, Locator>,
+    /// The context each page was made in.
+    page_context: HashMap<String, String>,
+    /// The kinds of page event (`console`, `pageerror`, `request`, `route`) a client asked to be told about.
+    listening: HashMap<String, Arc<Mutex<HashSet<String>>>>,
+    requests: HashMap<String, RequestState>,
     next: u64,
 }
 
-/// One browser and everything made from it, driven by messages.
-#[derive(Default)]
+/// One browser and everything made from it, driven by messages. Page events the client asked for (`page.listen`)
+/// come out of `take_events` as `{"event": "page.console", "page": "p1", ...}` messages.
 pub struct Server {
     reg: Mutex<Registry>,
+    out: UnboundedSender<Value>,
+    events: Mutex<Option<UnboundedReceiver<Value>>>,
+    kernel: Kernel,
+    guard: NetGuard,
+}
+
+impl Default for Server {
+    fn default() -> Server {
+        let (out, rx) = unbounded_channel();
+        let guard = NetGuard::from_env().with_exempt("127.0.0.1,localhost,::1");
+        Server { reg: Mutex::new(Registry::default()), out, events: Mutex::new(Some(rx)), kernel: Kernel::new(guard.clone()), guard }
+    }
 }
 
 fn field<'a>(p: &'a Value, key: &str) -> Result<&'a Value> {
@@ -61,9 +98,141 @@ fn matching(p: &Value, key: &str) -> Result<TextMatch> {
     }
 }
 
+/// What `console.log(...)` printed, as the page's own text: strings as they are, other values as they read.
+fn console_text(args: &Value) -> String {
+    let one = |a: &Value| match &a["value"] {
+        Value::String(s) => s.clone(),
+        Value::Null => a["description"].as_str().or(a["unserializableValue"].as_str()).unwrap_or(if a["type"] == "undefined" { "undefined" } else { "null" }).to_string(),
+        other => other.to_string(),
+    };
+    args.as_array().map(|v| v.iter().map(one).collect::<Vec<_>>().join(" ")).unwrap_or_default()
+}
+
+/// An uncaught error's message without the stack or the class name.
+fn error_message(details: &Value) -> String {
+    let d = &details["exception"]["description"];
+    let first = d.as_str().and_then(|s| s.lines().next()).or(details["text"].as_str()).unwrap_or("");
+    match first.split_once(": ") {
+        Some((class, rest)) if class.chars().all(|c| c.is_ascii_alphanumeric()) && class.ends_with("Error") => rest.to_string(),
+        _ => first.to_string(),
+    }
+}
+
+fn request_event(r: &Value) -> Value {
+    json!({"url": r["url"], "method": r["method"], "headers": r["headers"], "postData": r["postData"]})
+}
+
+fn headers_from_value(v: Option<&Value>) -> Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    match v {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(o)) => {
+            for (k, v) in o {
+                let value = v.as_str().ok_or_else(|| Error::invalid(format!("header \"{k}\" must be a string")))?;
+                out.insert(k.clone(), value.to_string());
+            }
+        }
+        Some(Value::Array(a)) => {
+            for pair in a {
+                let arr = pair.as_array().filter(|a| a.len() == 2).ok_or_else(|| Error::invalid("header pairs must be [name, value]"))?;
+                let k = arr[0].as_str().ok_or_else(|| Error::invalid("header name must be a string"))?;
+                let val = arr[1].as_str().ok_or_else(|| Error::invalid("header value must be a string"))?;
+                out.insert(k.to_string(), val.to_string());
+            }
+        }
+        Some(_) => return Err(Error::invalid("headers must be an object or pairs")),
+    }
+    Ok(out)
+}
+
+fn status_text(status: u16) -> &'static str {
+    match status {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        410 => "Gone",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
+    }
+}
+
+fn request_error(e: RequestError) -> Error {
+    let kind = match &e {
+        RequestError::Timeout(_) => ErrorKind::Timeout,
+        RequestError::BadUrl(_) | RequestError::InvalidHeader(_) | RequestError::InvalidMethod(_) | RequestError::InvalidMode(_) | RequestError::Extract(_) | RequestError::RenderOptions => ErrorKind::Invalid,
+        _ => ErrorKind::Browser,
+    };
+    Error::new(kind, e.to_string())
+}
+
 impl Server {
     pub fn new() -> Server {
         Server::default()
+    }
+
+    /// The stream of page events; the first caller gets it, later ones get nothing.
+    pub fn take_events(&self) -> Option<UnboundedReceiver<Value>> {
+        self.events.lock().unwrap().take()
+    }
+
+    /// Stops the browser and everything made from it.
+    pub async fn shutdown(&self) {
+        let b = self.reg.lock().unwrap().browser.take();
+        if let Some(b) = b {
+            let _ = b.close().await;
+        }
+    }
+
+    fn forward(&self, id: String, page: Page, kinds: Arc<Mutex<HashSet<String>>>) {
+        let out = self.out.clone();
+        let mut events = page.events();
+        tokio::spawn(async move {
+            while let Some(e) = events.next().await {
+                let (kind, mut body) = match e.method.as_str() {
+                    "Runtime.consoleAPICalled" => ("console", json!({"type": e.params["type"], "text": console_text(&e.params["args"])})),
+                    "Runtime.exceptionThrown" => ("pageerror", json!({"message": error_message(&e.params["exceptionDetails"])})),
+                    "Network.requestWillBeSent" => ("request", request_event(&e.params["request"])),
+                    "Fetch.requestPaused" => {
+                        let mut b = request_event(&e.params["request"]);
+                        b["requestId"] = e.params["requestId"].clone();
+                        b["resourceType"] = e.params["resourceType"].clone();
+                        ("route", b)
+                    }
+                    _ => continue,
+                };
+                if !kinds.lock().unwrap().contains(kind) {
+                    continue;
+                }
+                body["event"] = json!(format!("page.{kind}"));
+                body["page"] = json!(id);
+                if out.send(body).is_err() {
+                    return;
+                }
+            }
+        });
     }
 
     /// Answers one request message. Never panics on a bad message: it answers with an `invalid` error.
@@ -99,9 +268,12 @@ impl Server {
         self.reg.lock().unwrap().pages.get(id).cloned().ok_or_else(|| Error::invalid(format!("unknown page \"{id}\"")))
     }
 
+    /// A locator is named by an id from `locator.create`, or given whole as `{"page": id, "steps": [...]}`.
     fn locator(&self, p: &Value) -> Result<Locator> {
-        let id = text(p, "locator")?;
-        let l = self.reg.lock().unwrap().locators.get(id).cloned().ok_or_else(|| Error::invalid(format!("unknown locator \"{id}\"")))?;
+        let l = match field(p, "locator")? {
+            Value::String(id) => self.reg.lock().unwrap().locators.get(id).cloned().ok_or_else(|| Error::invalid(format!("unknown locator \"{id}\"")))?,
+            whole => Locator::new(self.page(whole)?, typed(whole, "steps")?),
+        };
         Ok(match limit(p) {
             Some(t) => l.with_timeout(t),
             None => l,
@@ -140,6 +312,7 @@ impl Server {
                 reg.contexts.clear();
                 reg.pages.clear();
                 reg.locators.clear();
+                reg.requests.retain(|_, st| st.context.is_none());
                 Ok(json!({}))
             }
             "context.new" => {
@@ -147,25 +320,130 @@ impl Server {
                 Ok(json!({"context": self.put("c", c, |r| &mut r.contexts)}))
             }
             "context.close" => {
+                let cid = text(p, "context")?.to_string();
                 self.context(p)?.close().await?;
-                self.reg.lock().unwrap().contexts.remove(text(p, "context")?);
+                let mut reg = self.reg.lock().unwrap();
+                reg.contexts.remove(&cid);
+                for st in reg.requests.values_mut() {
+                    if st.context.as_deref() == Some(cid.as_str()) {
+                        st.context = None;
+                    }
+                }
                 Ok(json!({}))
             }
             "context.cookies" => Ok(json!({"cookies": self.context(p)?.cookies().await?})),
+            "request.new" => {
+                let context = p.get("context").and_then(Value::as_str).map(|s| s.to_string());
+                if let Some(cid) = &context {
+                    let known = self.reg.lock().unwrap().contexts.contains_key(cid);
+                    if !known {
+                        return Err(Error::invalid(format!("unknown context \"{cid}\"")));
+                    }
+                }
+                let st = RequestState { jar: Vec::new(), context };
+                Ok(json!({"request": self.put("r", st, |r| &mut r.requests)}))
+            }
+            "request.dispose" => {
+                let id = text(p, "request")?;
+                let mut reg = self.reg.lock().unwrap();
+                if reg.requests.remove(id).is_none() {
+                    return Err(Error::invalid(format!("unknown request \"{id}\"")));
+                }
+                Ok(json!({}))
+            }
+            "request.fetch" => self.fetch_request(p).await,
             "page.new" => {
                 let page = self.context(p)?.new_page().await?;
-                Ok(json!({"page": self.put("p", page, |r| &mut r.pages)}))
+                let kinds = Arc::new(Mutex::new(HashSet::new()));
+                let id = self.put("p", page.clone(), |r| &mut r.pages);
+                {
+                    let mut reg = self.reg.lock().unwrap();
+                    reg.page_context.insert(id.clone(), text(p, "context")?.to_string());
+                    reg.listening.insert(id.clone(), kinds.clone());
+                }
+                self.forward(id.clone(), page, kinds);
+                Ok(json!({"page": id}))
+            }
+            "page.context" => {
+                let id = text(p, "page")?;
+                let c = self.reg.lock().unwrap().page_context.get(id).cloned();
+                c.map(|c| json!({"context": c})).ok_or_else(|| Error::invalid(format!("unknown page \"{id}\"")))
             }
             "page.close" => {
                 self.page(p)?.close().await?;
-                self.reg.lock().unwrap().pages.remove(text(p, "page")?);
+                let id = text(p, "page")?;
+                let mut reg = self.reg.lock().unwrap();
+                reg.pages.remove(id);
+                reg.page_context.remove(id);
+                reg.listening.remove(id);
                 Ok(json!({}))
             }
-            "page.goto" => self.page(p)?.goto(text(p, "url")?).await.map(|_| json!({})),
+            "page.listen" => {
+                let page = self.page(p)?;
+                let kind = text(p, "kind")?;
+                if !matches!(kind, "console" | "pageerror" | "request" | "route") {
+                    return Err(Error::invalid(format!("unknown page event \"{kind}\"")));
+                }
+                if matches!(kind, "console" | "pageerror") {
+                    page.enable_runtime_events().await?;
+                }
+                let set = self.reg.lock().unwrap().listening.get(text(p, "page")?).cloned();
+                if let Some(set) = set {
+                    set.lock().unwrap().insert(kind.to_string());
+                }
+                Ok(json!({}))
+            }
+            "page.reload" => self.page(p)?.reload().await.map(|_| json!({})),
+            "page.waitForLoadState" => self.page(p)?.wait_for_load_state(typed::<LoadState>(p, "state")?).await.map(|_| json!({})),
+            "page.setViewport" => self.page(p)?.set_viewport(typed(p, "width")?, typed(p, "height")?).await.map(|_| json!({})),
+            "page.setColorScheme" => self.page(p)?.set_color_scheme(text(p, "scheme")?).await.map(|_| json!({})),
+            "page.addInitScript" => self.page(p)?.add_init_script(text(p, "source")?).await.map(|_| json!({})),
+            "page.press" => self.page(p)?.press_key(text(p, "key")?).await.map(|_| json!({})),
+            "page.mouseMove" => self.page(p)?.mouse_move(typed(p, "x")?, typed(p, "y")?).await.map(|_| json!({})),
+            "page.routePatterns" => {
+                let patterns: Vec<String> = typed(p, "patterns")?;
+                self.page(p)?.route_patterns(&patterns).await.map(|_| json!({}))
+            }
+            "page.routeAnswer" => {
+                let pairs = |key: &str| -> Result<Option<Vec<(String, String)>>> {
+                    match p.get(key).filter(|v| !v.is_null()) {
+                        None => Ok(None),
+                        Some(_) => Ok(Some(typed::<Vec<(String, String)>>(p, key)?)),
+                    }
+                };
+                let bytes = |key: &str| -> Result<Option<Vec<u8>>> {
+                    match p.get(key).and_then(Value::as_str) {
+                        None => Ok(None),
+                        Some(b) => base64::engine::general_purpose::STANDARD.decode(b).map(Some).map_err(|e| Error::invalid(format!("parameter \"{key}\": {e}"))),
+                    }
+                };
+                let answer = match text(p, "action")? {
+                    "continue" => RouteAnswer::Continue { url: p.get("url").and_then(Value::as_str).map(str::to_string), headers: pairs("headers")?, post_data: bytes("postData")? },
+                    "fulfill" => RouteAnswer::Fulfill { status: typed(p, "status")?, headers: pairs("headers")?.unwrap_or_default(), body: bytes("body")?.unwrap_or_default() },
+                    "fail" => RouteAnswer::Fail { reason: p.get("reason").and_then(Value::as_str).unwrap_or("Failed").to_string() },
+                    other => return Err(Error::invalid(format!("unknown route action \"{other}\""))),
+                };
+                self.page(p)?.route_answer(text(p, "requestId")?, answer).await.map(|_| json!({}))
+            }
+            "page.goto" => {
+                let r = self.page(p)?.goto_response(text(p, "url")?).await?;
+                Ok(json!({"response": match r {
+                    Some(r) => {
+                        let headers: serde_json::Map<String, Value> = r.headers.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
+                        json!({"url": r.url, "status": r.status, "headers": headers})
+                    }
+                    None => Value::Null,
+                }}))
+            }
             "page.url" => Ok(json!({"url": self.page(p)?.url().await?})),
             "page.title" => Ok(json!({"title": self.page(p)?.title().await?})),
+            "page.evaluate" if flag(p, "expression") => Ok(json!({"value": self.page(p)?.evaluate_expression(text(p, "function")?).await?})),
             "page.evaluate" => Ok(json!({"value": self.page(p)?.evaluate(text(p, "function")?, p.get("arg").cloned()).await?})),
-            "page.screenshot" => Ok(json!({"base64": base64::engine::general_purpose::STANDARD.encode(self.page(p)?.screenshot().await?)})),
+            "page.screenshot" => {
+                let page = self.page(p)?;
+                let png = if flag(p, "fullPage") { page.screenshot_full().await? } else { page.screenshot().await? };
+                Ok(json!({"base64": base64::engine::general_purpose::STANDARD.encode(png)}))
+            }
             "locator.create" => {
                 let step: Step = typed(p, "step")?;
                 let parent = text(p, "parent")?;
@@ -190,6 +468,110 @@ impl Server {
             m if m.starts_with("expect.") => self.assert(&m["expect.".len()..], p).await,
             other => Err(Error::invalid(format!("unknown method \"{other}\""))),
         }
+    }
+
+    async fn fetch_request(&self, p: &Value) -> Result<Value> {
+        let rid = text(p, "request")?.to_string();
+        let mut state = {
+            let reg = self.reg.lock().unwrap();
+            reg.requests.get(&rid).cloned().ok_or_else(|| Error::invalid(format!("unknown request \"{rid}\"")))?
+        };
+        let method = p.get("method").and_then(Value::as_str).unwrap_or("GET").to_string();
+        let url = text(p, "url")?.to_string();
+        let headers = headers_from_value(p.get("headers"))?;
+        let body = if let Some(body) = p.get("body").and_then(Value::as_str) {
+            Some(body.to_string())
+        } else if let Some(b64) = p.get("bodyBase64").and_then(Value::as_str) {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| Error::invalid(format!("bodyBase64: {e}")))?;
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        } else {
+            None
+        };
+
+        // Browser sign-in cookies are part of the same test identity: merge them into this jar before the call.
+        if let Some(cid) = state.context.clone() {
+            let ctx = self.reg.lock().unwrap().contexts.get(&cid).cloned();
+            if let Some(ctx) = ctx {
+                for c in ctx.cookies().await? {
+                    upsert_cookie(&mut state.jar, &c);
+                }
+            }
+        }
+
+        let mut limits = RequestLimits::from_env();
+        if let Some(t) = limit(p) {
+            limits.timeout = t;
+        }
+        if let Some(n) = p.get("maxRedirects").and_then(Value::as_u64) {
+            limits.max_redirects = n as usize;
+        }
+        let req = KernelRequest {
+            method: method.clone(),
+            url: url.clone(),
+            headers,
+            body,
+            mode: Mode::Http,
+            extract: Extract::Auto,
+            limits,
+            auth: None,
+        };
+        let mut policy = NetPolicy::default();
+        policy.guard = self.guard.clone();
+        let scope = RequestScope::new(policy).with_policy(Policy::Act).with_cookies(state.jar.clone());
+        let started = Instant::now();
+        let out = self.kernel.execute_with_cookies(req, &scope).await.map_err(request_error)?;
+        let duration_ms = started.elapsed().as_millis() as u64;
+
+        for c in &out.cookies {
+            upsert_cookie(&mut state.jar, c);
+        }
+        if !out.cookies.is_empty() {
+            if let Some(cid) = state.context.clone() {
+                let ctx = self.reg.lock().unwrap().contexts.get(&cid).cloned();
+                if let Some(ctx) = ctx {
+                    ctx.set_cookies(&out.cookies).await?;
+                }
+            }
+        }
+        {
+            let mut reg = self.reg.lock().unwrap();
+            if let Some(st) = reg.requests.get_mut(&rid) {
+                st.jar = state.jar;
+            }
+        }
+
+        let mut hdrs = serde_json::Map::new();
+        for (k, v) in &out.headers {
+            if matches!(k.as_str(), "set-cookie" | "set-cookie2") {
+                continue;
+            }
+            hdrs.insert(k.clone(), Value::String(v.clone()));
+        }
+        let body_len = out.body.len();
+        let status = out.resource.status;
+        let final_url = out.resource.final_url.clone();
+        let shown = audit_target(&final_url);
+        let trace_url = if shown.is_empty() { audit_target(&url) } else { shown };
+        let target_url = if final_url.is_empty() { url.clone() } else { final_url.clone() };
+        Ok(json!({
+            "url": target_url,
+            "status": status,
+            "statusText": status_text(status),
+            "ok": (200..300).contains(&status),
+            "headers": Value::Object(hdrs),
+            "bodyBase64": base64::engine::general_purpose::STANDARD.encode(&out.body),
+            "bytes": body_len,
+            "trace": {
+                "type": "request",
+                "method": audit_method(&method),
+                "url": trace_url,
+                "status": status,
+                "durationMs": duration_ms,
+                "bytes": body_len,
+                "tokens": estimate_tokens(body_len),
+                "fromCache": out.resource.from_cache,
+            }
+        }))
     }
 
     async fn act(&self, name: &str, p: &Value) -> Result<Value> {
@@ -219,6 +601,10 @@ impl Server {
             "evaluate" => Ok(json!({"value": l.evaluate(text(p, "function")?, p.get("arg").cloned()).await?})),
             "screenshot" => Ok(json!({"base64": base64::engine::general_purpose::STANDARD.encode(l.screenshot().await?)})),
             "waitFor" => nothing(l.wait_for(typed::<WaitState>(p, "state")?).await),
+            "boundingBox" => Ok(json!({"value": l.bounding_box().await?})),
+            "scrollIntoViewIfNeeded" => nothing(l.scroll_into_view_if_needed().await),
+            "focus" => nothing(l.focus().await),
+            "evaluateAll" => Ok(json!({"value": l.evaluate_all(text(p, "function")?, p.get("arg").cloned()).await?})),
             other => Err(Error::invalid(format!("unknown method \"locator.{other}\""))),
         }
     }
@@ -250,8 +636,24 @@ impl Server {
             "toBeDisabled" => e.to_be_disabled().await,
             "toBeEditable" => e.to_be_editable().await,
             "toBeChecked" => e.to_be_checked().await,
+            "toHaveText" | "toContainText" if field(p, "expected")?.is_array() => {
+                let want: Vec<TextMatch> = typed::<Vec<Value>>(p, "expected")?
+                    .into_iter()
+                    .map(|v| match v {
+                        Value::String(s) if name == "toContainText" => Ok(TextMatch::contains(s)),
+                        Value::String(s) => Ok(TextMatch::exact(s)),
+                        other => serde_json::from_value(other).map_err(|e| Error::invalid(format!("parameter \"expected\": {e}"))),
+                    })
+                    .collect::<Result<_>>()?;
+                e.to_have_texts(want, name == "toContainText").await
+            }
             "toHaveText" => e.to_have_text(matching(p, "expected")?).await,
-            "toContainText" => e.to_contain_text(text(p, "expected")?).await,
+            "toContainText" => match field(p, "expected")? {
+                Value::String(s) => e.to_contain_text(s).await,
+                _ => e.to_have_text(typed::<TextMatch>(p, "expected")?).await,
+            },
+            "toHaveClass" => e.to_have_class(matching(p, "expected")?).await,
+            "toBeFocused" => e.to_be_focused().await,
             "toHaveValue" => e.to_have_value(matching(p, "expected")?).await,
             "toHaveCount" => e.to_have_count(typed(p, "expected")?).await,
             "toHaveAttribute" => e.to_have_attribute(text(p, "name")?, matching(p, "expected")?).await,

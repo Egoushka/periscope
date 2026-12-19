@@ -144,6 +144,60 @@ async fn network_idle_waits_for_inflight_requests_then_a_quiet_period() {
 }
 
 #[tokio::test]
+async fn a_new_document_drops_requests_aborted_by_navigation() {
+    let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let p = b.default_context().new_page().await.unwrap();
+    // A preload started by the old document and aborted by navigation never reports loadingFinished.
+    fake.event("S1", "Network.requestWillBeSent", json!({"requestId": "preload", "type": "Script"}));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(matches!(p.wait_network_idle(Duration::from_millis(100)).await, Err(Error::Timeout(_))));
+    fake.event("S1", "Page.frameNavigated", json!({"frame": {"id": "main", "url": "http://x.test/next"}}));
+    p.wait_network_idle(Duration::from_secs(2)).await.unwrap();
+    // A subframe navigating must not clear the main document's requests.
+    fake.event("S1", "Network.requestWillBeSent", json!({"requestId": "sub", "type": "XHR"}));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    fake.event("S1", "Page.frameNavigated", json!({"frame": {"id": "sub", "parentId": "main", "url": "http://x.test/frame"}}));
+    assert!(matches!(p.wait_network_idle(Duration::from_millis(100)).await, Err(Error::Timeout(_))));
+}
+
+#[tokio::test]
+async fn worker_network_events_count_for_idle_and_auto_attach_resumes() {
+    let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let p = b.default_context().new_page().await.unwrap();
+    let auto = fake.calls_of("Target.setAutoAttach");
+    assert_eq!(auto.len(), 1);
+    assert_eq!(auto[0].params["autoAttach"], true);
+    assert_eq!(auto[0].params["waitForDebuggerOnStart"], true);
+    assert_eq!(auto[0].params["flatten"], true);
+    // The worker attaches paused; the driver enables Network and resumes it.
+    fake.event("S1", "Target.attachedToTarget", json!({"sessionId": "W1", "targetInfo": {"type": "worker"}, "waitingForDebugger": true}));
+    for _ in 0..100 {
+        let enabled = fake.calls_of("Network.enable").iter().any(|c| c.session.as_deref() == Some("W1"));
+        let resumed = fake.calls_of("Runtime.runIfWaitingForDebugger").iter().any(|c| c.session.as_deref() == Some("W1"));
+        if enabled && resumed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(fake.calls_of("Network.enable").iter().any(|c| c.session.as_deref() == Some("W1")));
+    assert!(fake.calls_of("Runtime.runIfWaitingForDebugger").iter().any(|c| c.session.as_deref() == Some("W1")));
+    // A dotless worker-script request starts on the page session and finishes on the worker session.
+    fake.event("S1", "Network.requestWillBeSent", json!({"requestId": "worker-script", "type": "Script"}));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(matches!(p.wait_network_idle(Duration::from_millis(150)).await, Err(Error::Timeout(_))));
+    fake.event("W1", "Network.loadingFinished", json!({"requestId": "worker-script"}));
+    p.wait_network_idle(Duration::from_secs(2)).await.unwrap();
+    // A fetch inside the worker is tracked as page activity too.
+    fake.event("W1", "Network.requestWillBeSent", json!({"requestId": "worker-fetch", "type": "Fetch"}));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(matches!(p.wait_network_idle(Duration::from_millis(150)).await, Err(Error::Timeout(_))));
+    fake.event("W1", "Network.loadingFinished", json!({"requestId": "worker-fetch"}));
+    p.wait_network_idle(Duration::from_secs(2)).await.unwrap();
+}
+
+#[tokio::test]
 async fn network_idle_on_closed_page_errors() {
     let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
     let b = connect(&fake.http, Engine::Chromium).await.unwrap();

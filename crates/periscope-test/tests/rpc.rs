@@ -1,6 +1,7 @@
 mod common;
 
-use common::Site;
+use base64::Engine as _;
+use common::{Reply, Site};
 use periscope_test::rpc::Server;
 use serde_json::{json, Value};
 
@@ -75,4 +76,145 @@ async fn a_call_before_any_launch_says_to_launch_first() {
     let r = call(&server, 1, "context.new", json!({})).await;
     assert_eq!(r["error"]["kind"], json!("invalid"));
     assert!(r["error"]["message"].as_str().unwrap().contains("browser.launch"), "{r}");
+}
+
+#[tokio::test]
+async fn k6_request_rpc_api_only_keeps_cookie_and_scrubs_trace() {
+    use std::sync::{Arc, Mutex};
+    let seen = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+    let capture = seen.clone();
+    let site = Site::serve(move |r| {
+        capture.lock().unwrap().push((r.path.clone(), r.cookie.clone()));
+        if r.path.starts_with("/login") {
+            Reply::json(r#"{"ok":true}"#).header("Set-Cookie", "sid=abc; Path=/")
+        } else if r.path.starts_with("/api/me") {
+            if r.cookie.as_deref().is_some_and(|c| c.contains("sid=abc")) {
+                Reply::json(r#"{"name":"owner"}"#)
+            } else {
+                Reply::json(r#"{"error":"no"}"#).status(401)
+            }
+        } else {
+            Reply::not_found()
+        }
+    })
+    .await;
+    let server = Server::new();
+    let req = result(&call(&server, 1, "request.new", json!({})).await)["request"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // No browser.launch: the request fixture must work without an engine.
+    let login = call(
+        &server,
+        2,
+        "request.fetch",
+        json!({"request": req, "method": "GET", "url": site.url("/login")}),
+    )
+    .await;
+    assert_eq!(result(&login)["status"], json!(200), "{login}");
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(result(&login)["bodyBase64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(raw, br#"{"ok":true}"#);
+
+    let me = call(
+        &server,
+        3,
+        "request.fetch",
+        json!({"request": req, "method": "GET", "url": site.url("/api/me?token=supersecret")}),
+    )
+    .await;
+    let me = result(&me);
+    assert_eq!(me["status"], json!(200), "{me}");
+    let trace = &me["trace"];
+    assert_eq!(trace["url"], json!(site.url("/api/me")));
+    assert_eq!(
+        trace["tokens"],
+        json!(me["bytes"].as_u64().unwrap().div_ceil(4))
+    );
+    assert!(!trace.to_string().contains("supersecret"), "{trace}");
+    assert!(
+        seen.lock().unwrap().iter().any(|(path, cookie)| {
+            path.starts_with("/api/me")
+                && cookie.as_deref().is_some_and(|c| c.contains("sid=abc"))
+        }),
+        "{:?}",
+        seen.lock().unwrap()
+    );
+
+    result(&call(&server, 4, "request.dispose", json!({"request": req})).await);
+    let unknown = call(&server, 5, "request.dispose", json!({"request": req})).await;
+    assert_eq!(unknown["error"]["kind"], json!("invalid"), "{unknown}");
+}
+
+#[tokio::test]
+async fn k6_request_rpc_shares_cookies_with_browser_context() {
+    let site = Site::serve(move |r| match r.path.as_str() {
+        "/login" => Reply::html("<p>signed in</p>").header("Set-Cookie", "sid=browser; Path=/"),
+        "/api/me" => {
+            if r.cookie.as_deref().is_some_and(|c| c.contains("sid=browser")) {
+                Reply::json(r#"{"name":"owner"}"#)
+            } else {
+                Reply::json(r#"{"error":"no"}"#).status(401)
+            }
+        }
+        "/api/set" => Reply::json(r#"{"ok":true}"#).header("Set-Cookie", "api=yes; Path=/"),
+        "/show" => Reply::html(&format!("<p>{}</p>", r.cookie.as_deref().unwrap_or(""))),
+        _ => Reply::not_found(),
+    })
+    .await;
+    let server = Server::new();
+    result(&call(&server, 1, "browser.launch", json!({"timeouts": common::timeouts()})).await);
+    let context = result(&call(&server, 2, "context.new", json!({})).await)["context"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let page = result(&call(&server, 3, "page.new", json!({"context": context})).await)["page"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    result(&call(&server, 4, "page.goto", json!({"page": page, "url": site.url("/login")})).await);
+
+    let req = result(&call(&server, 5, "request.new", json!({"context": context})).await)
+        ["request"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let me = call(
+        &server,
+        6,
+        "request.fetch",
+        json!({"request": req, "method": "GET", "url": site.url("/api/me")}),
+    )
+    .await;
+    assert_eq!(result(&me)["status"], json!(200), "{me}");
+
+    result(&call(
+        &server,
+        7,
+        "request.fetch",
+        json!({"request": req, "method": "POST", "url": site.url("/api/set"), "body": "{}"}),
+    )
+    .await);
+    let cookies = call(&server, 8, "context.cookies", json!({"context": context})).await;
+    assert!(
+        result(&cookies)["cookies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "api" && c["value"] == "yes"),
+        "{cookies}"
+    );
+    result(&call(&server, 9, "page.goto", json!({"page": page, "url": site.url("/show")})).await);
+    let text = call(
+        &server,
+        10,
+        "page.evaluate",
+        json!({"page": page, "function": "document.body.innerText", "expression": true}),
+    )
+    .await;
+    let shown = result(&text)["value"].as_str().unwrap_or("");
+    assert!(shown.contains("api=yes"), "{text}");
+    result(&call(&server, 11, "browser.close", json!({})).await);
 }

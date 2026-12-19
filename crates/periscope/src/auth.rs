@@ -1,11 +1,11 @@
 //! Bearer tiers for /mcp and /api; browser sign-in (trusted proxy or session cookie) for /api only.
 //! A tier with no configured token is refused, never open.
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use axum::http::{header, HeaderMap};
+use axum::http::{HeaderMap, header};
 
 use crate::people::{self, TokenStore};
 use crate::safety::Policy;
@@ -46,29 +46,55 @@ impl ProxyConfig {
         if user_header.is_empty() || users.is_empty() || secret.is_empty() {
             return None;
         }
-        Some(ProxyConfig { user_header: user_header.to_string(), users, admins: Vec::new(), secret: secret.to_string() })
+        Some(ProxyConfig {
+            user_header: user_header.to_string(),
+            users,
+            admins: Vec::new(),
+            secret: secret.to_string(),
+        })
     }
 
     pub fn from_env() -> Option<Self> {
         let get = |k: &str| std::env::var(k).unwrap_or_default();
-        Self::new(&get("PERISCOPE_PROXY_USER_HEADER"), &get("PERISCOPE_PROXY_USERS"), &get("PERISCOPE_PROXY_SECRET")).map(|p| p.with_admins(&get("PERISCOPE_ADMINS")))
+        Self::new(
+            &get("PERISCOPE_PROXY_USER_HEADER"),
+            &get("PERISCOPE_PROXY_USERS"),
+            &get("PERISCOPE_PROXY_SECRET"),
+        )
+        .map(|p| p.with_admins(&get("PERISCOPE_ADMINS")))
     }
 
     /// Comma list; a name that is not also a proxy user is ignored.
     pub fn with_admins(mut self, admins: &str) -> Self {
-        self.admins = admins.split(',').map(str::trim).filter(|a| self.users.iter().any(|u| u == a)).map(String::from).collect();
+        self.admins = admins
+            .split(',')
+            .map(str::trim)
+            .filter(|a| self.users.iter().any(|u| u == a))
+            .map(String::from)
+            .collect();
         self
     }
 
     /// The configured person the header names, once the secret has matched.
     fn matches(&self, headers: &HeaderMap) -> Option<&str> {
-        let secret = headers.get(PROXY_SECRET_HEADER).map(|v| v.as_bytes()).unwrap_or(b"");
+        let secret = headers
+            .get(PROXY_SECRET_HEADER)
+            .map(|v| v.as_bytes())
+            .unwrap_or(b"");
         // The user header is not even read unless the secret matches.
         if secret.is_empty() || !ct_eq(self.secret.as_bytes(), secret) {
             return None;
         }
-        let user = headers.get(self.user_header.as_str()).map(|v| v.as_bytes())?;
-        self.users.iter().fold(None, |acc, u| if ct_eq(u.as_bytes(), user) { Some(u.as_str()) } else { acc })
+        let user = headers
+            .get(self.user_header.as_str())
+            .map(|v| v.as_bytes())?;
+        self.users.iter().fold(None, |acc, u| {
+            if ct_eq(u.as_bytes(), user) {
+                Some(u.as_str())
+            } else {
+                acc
+            }
+        })
     }
 }
 
@@ -114,7 +140,12 @@ pub struct Principal {
 
 impl Principal {
     fn built_in(tier: Tier, via: Via) -> Self {
-        Principal { person: people::BUILT_IN.into(), role: Role::Admin, tier, via }
+        Principal {
+            person: people::BUILT_IN.into(),
+            role: Role::Admin,
+            tier,
+            via,
+        }
     }
 }
 
@@ -173,11 +204,18 @@ impl Auth {
     }
 
     pub fn from_env() -> Self {
-        let secs = std::env::var("PERISCOPE_LOGIN_SECS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|v| *v > 0).unwrap_or(DEFAULT_LOGIN_SECS);
-        Self::new(std::env::var("PERISCOPE_OWNER_TOKEN").ok(), std::env::var("PERISCOPE_AGENT_TOKEN").ok())
-            .with_proxy(ProxyConfig::from_env())
-            .with_login_life(Duration::from_secs(secs))
-            .with_public_url(std::env::var("PERISCOPE_PUBLIC_URL").ok().as_deref())
+        let secs = std::env::var("PERISCOPE_LOGIN_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(DEFAULT_LOGIN_SECS);
+        Self::new(
+            std::env::var("PERISCOPE_OWNER_TOKEN").ok(),
+            std::env::var("PERISCOPE_AGENT_TOKEN").ok(),
+        )
+        .with_proxy(ProxyConfig::from_env())
+        .with_login_life(Duration::from_secs(secs))
+        .with_public_url(std::env::var("PERISCOPE_PUBLIC_URL").ok().as_deref())
     }
 
     pub fn with_proxy(mut self, p: Option<ProxyConfig>) -> Self {
@@ -211,16 +249,26 @@ impl Auth {
 
     /// Bearer, then proxy identity, then session cookie. The last two are always Owner tier.
     pub fn authenticate_request(&self, headers: &HeaderMap) -> Result<Principal, AuthError> {
-        let authz = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+        let authz = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
         if let Ok(p) = self.authenticate_bearer(authz) {
             return Ok(p);
         }
-        if let Some(user) = self.proxy.as_ref().and_then(|p| p.matches(headers).map(|u| (u, p.admins.iter().any(|a| a == u)))) {
+        if let Some(user) = self.proxy.as_ref().and_then(|p| {
+            p.matches(headers)
+                .map(|u| (u, p.admins.iter().any(|a| a == u)))
+        }) {
             if self.tokens.is_disabled(user.0) {
                 return Err(AuthError::Unauthorized);
             }
             let role = if user.1 { Role::Admin } else { Role::Member };
-            return Ok(Principal { person: user.0.to_string(), role, tier: Tier::Owner, via: Via::Ambient });
+            return Ok(Principal {
+                person: user.0.to_string(),
+                role,
+                tier: Tier::Owner,
+                via: Via::Ambient,
+            });
         }
         if self.session_valid(headers) {
             return Ok(Principal::built_in(Tier::Owner, Via::Ambient));
@@ -229,14 +277,21 @@ impl Auth {
     }
 
     fn cookie_value(headers: &HeaderMap) -> Option<String> {
-        headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|c| c.split(';')).find_map(|kv| {
-            let (k, v) = kv.trim().split_once('=')?;
-            (k == SESSION_COOKIE && !v.is_empty()).then(|| v.to_string())
-        })
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|c| c.split(';'))
+            .find_map(|kv| {
+                let (k, v) = kv.trim().split_once('=')?;
+                (k == SESSION_COOKIE && !v.is_empty()).then(|| v.to_string())
+            })
     }
 
     pub fn session_valid(&self, headers: &HeaderMap) -> bool {
-        let Some(id) = Self::cookie_value(headers) else { return false };
+        let Some(id) = Self::cookie_value(headers) else {
+            return false;
+        };
         let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         match map.get(&id) {
             Some(exp) if *exp > Instant::now() => true,
@@ -250,12 +305,19 @@ impl Auth {
 
     /// Owner token in, session id out. Wrong tokens (including the agent token) wait before the answer.
     pub async fn login(&self, token: &str) -> Option<String> {
-        let ok = !token.is_empty() && self.owner.as_ref().is_some_and(|t| ct_eq(t.as_bytes(), token.as_bytes()));
+        let ok = !token.is_empty()
+            && self
+                .owner
+                .as_ref()
+                .is_some_and(|t| ct_eq(t.as_bytes(), token.as_bytes()));
         if !ok {
             let n = self.failed_logins.fetch_add(1, Ordering::Relaxed) + 1;
             tracing::warn!(failed_logins = n, "login refused");
             // Delay grows with the log of failures seen since the last success, so it stays bounded.
-            tokio::time::sleep(Duration::from_millis(LOGIN_DELAY_MS * (1 + u64::from(n.ilog2())))).await;
+            tokio::time::sleep(Duration::from_millis(
+                LOGIN_DELAY_MS * (1 + u64::from(n.ilog2())),
+            ))
+            .await;
             return None;
         }
         self.failed_logins.store(0, Ordering::Relaxed);
@@ -269,7 +331,10 @@ impl Auth {
 
     pub fn logout(&self, headers: &HeaderMap) {
         if let Some(id) = Self::cookie_value(headers) {
-            self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            self.sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
             let _ = self.ended.send(id);
         }
     }
@@ -277,13 +342,21 @@ impl Auth {
     /// The cookie sign-in a request carries, with the moment it expires. `None` when it carries none or it is over.
     pub fn cookie_signin(&self, headers: &HeaderMap) -> Option<(String, Instant)> {
         let id = Self::cookie_value(headers)?;
-        let exp = *self.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(&id)?;
+        let exp = *self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)?;
         (exp > Instant::now()).then_some((id, exp))
     }
 
     /// Whether the cookie sign-in `id` still holds.
     pub fn signin_holds(&self, id: &str) -> bool {
-        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(id).is_some_and(|exp| *exp > Instant::now())
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .is_some_and(|exp| *exp > Instant::now())
     }
 
     /// Fires with the id of each cookie sign-in that logout ends.
@@ -313,7 +386,13 @@ impl Auth {
 
     /// Cross-site guard for ambient credentials: Origin must name this server.
     pub fn origin_ok(&self, headers: &HeaderMap) -> bool {
-        let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()).and_then(authority) else { return false };
+        let Some(origin) = headers
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .and_then(authority)
+        else {
+            return false;
+        };
         let want = match &self.public_host {
             Some(h) => h.clone(),
             None => match headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
@@ -331,20 +410,37 @@ impl Auth {
 
     /// Fixed tokens are the built-in person; a per-person token is that person at Agent tier.
     pub fn authenticate_bearer(&self, header: Option<&str>) -> Result<Principal, AuthError> {
-        let token = header.and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer "))).map(str::trim).unwrap_or("");
+        let token = header
+            .and_then(|h| {
+                h.strip_prefix("Bearer ")
+                    .or_else(|| h.strip_prefix("bearer "))
+            })
+            .map(str::trim)
+            .unwrap_or("");
         if token.is_empty() {
             return Err(AuthError::Unauthorized);
         }
         // Both comparisons always run so timing does not reveal which tier exists.
-        let owner = self.owner.as_ref().is_some_and(|t| ct_eq(t.as_bytes(), token.as_bytes()));
-        let agent = self.agent.as_ref().is_some_and(|t| ct_eq(t.as_bytes(), token.as_bytes()));
+        let owner = self
+            .owner
+            .as_ref()
+            .is_some_and(|t| ct_eq(t.as_bytes(), token.as_bytes()));
+        let agent = self
+            .agent
+            .as_ref()
+            .is_some_and(|t| ct_eq(t.as_bytes(), token.as_bytes()));
         let person = self.tokens.find(token);
         if owner {
             Ok(Principal::built_in(Tier::Owner, Via::Bearer))
         } else if agent {
             Ok(Principal::built_in(Tier::Agent, Via::Bearer))
         } else if let Some(person) = person {
-            Ok(Principal { person, role: Role::Member, tier: Tier::Agent, via: Via::Bearer })
+            Ok(Principal {
+                person,
+                role: Role::Member,
+                tier: Tier::Agent,
+                via: Via::Bearer,
+            })
         } else {
             Err(AuthError::Unauthorized)
         }
@@ -355,8 +451,12 @@ impl Tier {
     pub fn may_open(self, policy: Policy, has_profile: bool) -> Result<(), AuthError> {
         match self {
             Tier::Owner => Ok(()),
-            Tier::Agent if policy == Policy::Act => Err(AuthError::Forbidden("this token may only open read sessions".into())),
-            Tier::Agent if has_profile => Err(AuthError::Forbidden("this token may not use profiles".into())),
+            Tier::Agent if policy == Policy::Act => Err(AuthError::Forbidden(
+                "this token may only open read sessions".into(),
+            )),
+            Tier::Agent if has_profile => Err(AuthError::Forbidden(
+                "this token may not use profiles".into(),
+            )),
             Tier::Agent => Ok(()),
         }
     }
@@ -364,8 +464,17 @@ impl Tier {
 
 /// Agent name for the audit trail from `X-Periscope-Agent`; control characters and long values are cut.
 pub fn agent_name(header: Option<&str>) -> String {
-    let n: String = header.unwrap_or("").chars().filter(|c| !c.is_control()).take(64).collect();
-    if n.trim().is_empty() { "agent".into() } else { n.trim().to_string() }
+    let n: String = header
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    if n.trim().is_empty() {
+        "agent".into()
+    } else {
+        n.trim().to_string()
+    }
 }
 
 #[cfg(test)]
@@ -380,17 +489,32 @@ mod tests {
     fn tiers() {
         assert_eq!(auth().authenticate(Some("Bearer own")), Ok(Tier::Owner));
         assert_eq!(auth().authenticate(Some("Bearer rdr")), Ok(Tier::Agent));
-        assert_eq!(auth().authenticate(Some("Bearer nope")), Err(AuthError::Unauthorized));
+        assert_eq!(
+            auth().authenticate(Some("Bearer nope")),
+            Err(AuthError::Unauthorized)
+        );
         assert_eq!(auth().authenticate(None), Err(AuthError::Unauthorized));
-        assert_eq!(auth().authenticate(Some("own")), Err(AuthError::Unauthorized));
-        assert_eq!(auth().authenticate(Some("Bearer ")), Err(AuthError::Unauthorized));
+        assert_eq!(
+            auth().authenticate(Some("own")),
+            Err(AuthError::Unauthorized)
+        );
+        assert_eq!(
+            auth().authenticate(Some("Bearer ")),
+            Err(AuthError::Unauthorized)
+        );
     }
 
     #[test]
     fn unconfigured_fails_closed() {
         let a = Auth::new(None, Some(String::new()));
-        assert_eq!(a.authenticate(Some("Bearer ")), Err(AuthError::Unauthorized));
-        assert_eq!(a.authenticate(Some("Bearer anything")), Err(AuthError::Unauthorized));
+        assert_eq!(
+            a.authenticate(Some("Bearer ")),
+            Err(AuthError::Unauthorized)
+        );
+        assert_eq!(
+            a.authenticate(Some("Bearer anything")),
+            Err(AuthError::Unauthorized)
+        );
         let only_agent = Auth::new(None, Some("rdr".into()));
         assert_eq!(only_agent.authenticate(Some("Bearer rdr")), Ok(Tier::Agent));
     }

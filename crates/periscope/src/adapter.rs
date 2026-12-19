@@ -1,12 +1,15 @@
 //! The seam over `periscope-driver` (real engines) and the fetch tier.
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
-use periscope_driver::{Browser, Context, Error, MouseButton, Page, Screencast, Snapshot, StorageState};
+use periscope_driver::{
+    Browser, Context, Error, MouseButton, Page, Screencast, Snapshot, StorageState,
+};
 use tokio::sync::Mutex;
 
-use crate::driver_seam::{ContextHost, DriverResult, InputEvent, PageDriver};
+use crate::driver_seam::{ContextHost, DriverResult, InputEvent, PageDriver, RenderedPage};
 use crate::fetch::{FetchLimits, FetchPage};
 use crate::netpolicy::{NetGuard, NetPolicy};
 use crate::registry::{Engine, Registry};
@@ -30,7 +33,10 @@ type Slot = Arc<Mutex<Option<Arc<dyn ContextHost>>>>;
 
 impl DriverConnector {
     pub fn new(registry: Arc<Registry>) -> Self {
-        Self { registry, hosts: Mutex::new(HashMap::new()) }
+        Self {
+            registry,
+            hosts: Mutex::new(HashMap::new()),
+        }
     }
 }
 
@@ -47,7 +53,9 @@ impl Connector for DriverConnector {
 
     async fn host(&self, engine: Engine) -> DriverResult<Arc<dyn ContextHost>> {
         if engine == Engine::Fetch {
-            return Ok(Arc::new(FetchHost(NetGuard::from_env().with_services(self.registry.service_hosts()))));
+            return Ok(Arc::new(FetchHost(
+                NetGuard::from_env().with_services(self.registry.service_hosts()),
+            )));
         }
         let slot = self.hosts.lock().await.entry(engine).or_default().clone();
         let mut held = slot.lock().await;
@@ -57,12 +65,34 @@ impl Connector for DriverConnector {
             return Ok(h.clone());
         }
         *held = None;
-        let cfg = self.registry.config(engine).ok_or_else(|| Error::Connect(format!("{} is not configured", engine.name())))?;
-        let base = cfg.base_url.clone().ok_or_else(|| Error::Connect(format!("{} is not configured", engine.name())))?;
-        let de: periscope_driver::Engine = engine.name().parse().map_err(|_| Error::Connect(format!("no driver for {}", engine.name())))?;
+        let cfg = self
+            .registry
+            .config(engine)
+            .ok_or_else(|| Error::Connect(format!("{} is not configured", engine.name())))?;
+        let base = cfg
+            .base_url
+            .clone()
+            .ok_or_else(|| Error::Connect(format!("{} is not configured", engine.name())))?;
+        let de: periscope_driver::Engine = engine
+            .name()
+            .parse()
+            .map_err(|_| Error::Connect(format!("no driver for {}", engine.name())))?;
         let token = cfg.token.as_ref().map(|t| t.expose().to_string());
-        let browser = periscope_driver::connect_with(&base, de, periscope_driver::ConnectOptions { token: token.clone(), ..Default::default() }).await?;
-        let host: Arc<dyn ContextHost> = Arc::new(DriverHost { browser, stats_url: cfg.stats_url.clone(), token, http: reqwest::Client::new() });
+        let browser = periscope_driver::connect_with(
+            &base,
+            de,
+            periscope_driver::ConnectOptions {
+                token: token.clone(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let host: Arc<dyn ContextHost> = Arc::new(DriverHost {
+            browser,
+            stats_url: cfg.stats_url.clone(),
+            token,
+            http: reqwest::Client::new(),
+        });
         *held = Some(host.clone());
         Ok(host)
     }
@@ -76,7 +106,10 @@ struct DriverHost {
 }
 
 /// Runs `cleanup` whether or not `first` failed, so a context is never left open. The first error wins.
-async fn finally<T>(first: DriverResult<T>, cleanup: impl std::future::Future<Output = DriverResult<()>>) -> DriverResult<T> {
+async fn finally<T>(
+    first: DriverResult<T>,
+    cleanup: impl std::future::Future<Output = DriverResult<()>>,
+) -> DriverResult<T> {
     let second = cleanup.await;
     match first {
         Err(e) => Err(e),
@@ -107,12 +140,20 @@ impl ContextHost for DriverHost {
             Ok(p) => p,
             Err(e) => return finally(Err(e), ctx.close()).await,
         };
-        Ok(Box::new(DriverPage { ctx, page, cast: Mutex::new(None) }))
+        Ok(Box::new(DriverPage {
+            ctx,
+            page,
+            cast: Mutex::new(None),
+        }))
     }
 
     async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)> {
-        let Some(base) = &self.stats_url else { return Ok((None, None)) };
-        let mut req = self.http.get(format!("{}/stats", base.trim_end_matches('/')));
+        let Some(base) = &self.stats_url else {
+            return Ok((None, None));
+        };
+        let mut req = self
+            .http
+            .get(format!("{}/stats", base.trim_end_matches('/')));
         if let Some(t) = &self.token {
             req = req.bearer_auth(t);
         }
@@ -164,10 +205,18 @@ impl PageDriver for DriverPage {
         self.page.screenshot_png().await
     }
     async fn js_exception_count(&self) -> DriverResult<u32> {
-        Ok(self.page.js_errors().await.iter().filter(|e| e.kind == "exception").count() as u32)
+        Ok(self
+            .page
+            .js_errors()
+            .await
+            .iter()
+            .filter(|e| e.kind == "exception")
+            .count() as u32)
     }
     async fn set_net_policy(&self, policy: Arc<NetPolicy>) -> DriverResult<()> {
-        self.page.set_request_filter(Arc::new(move |u: &str| policy.check(u).is_ok())).await
+        self.page
+            .set_request_filter(Arc::new(move |u: &str| policy.check(u).is_ok()))
+            .await
     }
     fn take_blocked(&self) -> Vec<String> {
         self.page.take_blocked()
@@ -195,7 +244,11 @@ impl PageDriver for DriverPage {
             "up" => self.page.mouse_up(x, y, MouseButton::Left).await,
             "key" => self.page.key(e.key.as_deref().unwrap_or("")).await,
             "text" => self.page.insert_text(e.text.as_deref().unwrap_or("")).await,
-            "scroll" => self.page.scroll(x, y, e.dx.unwrap_or(0.0), e.dy.unwrap_or(0.0)).await,
+            "scroll" => {
+                self.page
+                    .scroll(x, y, e.dx.unwrap_or(0.0), e.dy.unwrap_or(0.0))
+                    .await
+            }
             other => Err(Error::Unsupported(format!("unknown input type {other}"))),
         }
     }
@@ -206,6 +259,41 @@ impl PageDriver for DriverPage {
         }
         Ok(cast.as_mut().unwrap().next().await.map(|f| f.jpeg))
     }
+    async fn render_page(&self, url: &str) -> DriverResult<RenderedPage> {
+        let nav = self.page.goto_with_response(url).await?;
+        match self.page.wait_network_idle(Duration::from_secs(10)).await {
+            Ok(()) | Err(Error::Timeout(_)) => {}
+            Err(e) => return Err(e),
+        }
+        let html = self
+            .page
+            .evaluate(
+                "document.documentElement ? document.documentElement.outerHTML : (document.body ? document.body.outerHTML : '')",
+            )
+            .await?
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let cur = self.page.url().await.unwrap_or_else(|_| url.to_string());
+        let (status, content_type, headers) = match nav {
+            Some(r) => {
+                let ct = r
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, v)| v.clone());
+                (r.status, ct, r.headers)
+            }
+            None => (200, Some("text/html".to_string()), Vec::new()),
+        };
+        Ok(RenderedPage {
+            url: if cur.is_empty() { url.to_string() } else { cur },
+            status,
+            content_type,
+            html,
+            headers,
+        })
+    }
 }
 
 /// The no-JS fetch tier as a host: no browser, no screencast, no stats.
@@ -215,7 +303,10 @@ pub struct FetchHost(pub NetGuard);
 #[async_trait]
 impl ContextHost for FetchHost {
     async fn new_page(&self, _state: Option<&StorageState>) -> DriverResult<Box<dyn PageDriver>> {
-        Ok(Box::new(FetchDriver(Mutex::new(FetchPage::with_config(self.0.clone(), FetchLimits::from_env())))))
+        Ok(Box::new(FetchDriver(Mutex::new(FetchPage::with_config(
+            self.0.clone(),
+            FetchLimits::from_env(),
+        )))))
     }
     async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)> {
         Ok((None, None))
@@ -257,7 +348,9 @@ impl PageDriver for FetchDriver {
         Err(Error::Unsupported(FETCH_READS_ONLY.into()))
     }
     async fn screenshot_png(&self) -> DriverResult<Vec<u8>> {
-        Err(Error::Unsupported("the fetch tier has no screenshot".into()))
+        Err(Error::Unsupported(
+            "the fetch tier has no screenshot".into(),
+        ))
     }
     async fn js_exception_count(&self) -> DriverResult<u32> {
         Ok(0)
@@ -289,19 +382,43 @@ mod tests {
     /// followed, and what the tier cannot do is refused in words that say which tier this is and what to open instead.
     #[tokio::test]
     async fn the_fetch_tier_follows_listed_links_and_says_what_it_cannot_do() {
-        use crate::driver_seam::{guarded_click, guarded_type, GuardError};
+        use crate::driver_seam::{GuardError, guarded_click, guarded_type};
         use crate::safety::Policy;
-        let base = crate::fetch::tests::serve(vec![("/", "<title>One</title><a href=\"/two\">go</a><input name=q>".into()), ("/two", "<title>Two</title><h2>Second</h2>".into())]).await;
-        let d = FetchDriver(Mutex::new(FetchPage::with_config(NetGuard::default().with_exempt("127.0.0.1"), FetchLimits::default())));
+        let base = crate::fetch::tests::serve(vec![
+            (
+                "/",
+                "<title>One</title><a href=\"/two\">go</a><input name=q>".into(),
+            ),
+            ("/two", "<title>Two</title><h2>Second</h2>".into()),
+        ])
+        .await;
+        let d = FetchDriver(Mutex::new(FetchPage::with_config(
+            NetGuard::default().with_exempt("127.0.0.1"),
+            FetchLimits::default(),
+        )));
         d.goto(&format!("{base}/")).await.unwrap();
         assert!(d.snapshot().await.unwrap().text().contains("go"));
 
         let typed = guarded_type(&d, Policy::Act, "e2", "x").await.unwrap_err();
-        assert!(!matches!(typed, GuardError::Driver(Error::ElementNotFound(_))), "a listed ref was not found");
-        assert!(typed.to_string().contains("fetch tier") && typed.to_string().contains("engine chromium"), "{typed}");
+        assert!(
+            !matches!(typed, GuardError::Driver(Error::ElementNotFound(_))),
+            "a listed ref was not found"
+        );
+        assert!(
+            typed.to_string().contains("fetch tier")
+                && typed.to_string().contains("engine chromium"),
+            "{typed}"
+        );
         let pressed = guarded_click(&d, Policy::Act, "e2").await.unwrap_err();
-        assert!(pressed.to_string().contains("fetch tier") && pressed.to_string().contains("engine chromium"), "{pressed}");
-        assert!(matches!(guarded_click(&d, Policy::Act, "e9").await, Err(GuardError::Driver(Error::ElementNotFound(_)))));
+        assert!(
+            pressed.to_string().contains("fetch tier")
+                && pressed.to_string().contains("engine chromium"),
+            "{pressed}"
+        );
+        assert!(matches!(
+            guarded_click(&d, Policy::Act, "e9").await,
+            Err(GuardError::Driver(Error::ElementNotFound(_)))
+        ));
 
         guarded_click(&d, Policy::Read, "e1").await.unwrap();
         assert!(d.snapshot().await.unwrap().text().contains("Second"));
@@ -310,7 +427,8 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_failure_is_returned_when_the_work_succeeded() {
-        let r: DriverResult<u8> = finally(Ok(7), async { Err(Error::Connect("second".into())) }).await;
+        let r: DriverResult<u8> =
+            finally(Ok(7), async { Err(Error::Connect("second".into())) }).await;
         assert!(r.unwrap_err().to_string().contains("second"));
         assert_eq!(finally(Ok(7), async { Ok(()) }).await.unwrap(), 7);
     }

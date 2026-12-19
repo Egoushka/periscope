@@ -1,24 +1,26 @@
 //! Owns the sessions: open, close, hand-off, escalation, profiles, audit. One context per session.
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::Serialize;
-use serde_json::{json, Value};
-use tokio::sync::{broadcast, Mutex, Notify};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, Notify, broadcast, watch};
 
 use crate::adapter::Connector;
 use crate::audit::{AuditLog, Entry};
+use crate::auth::Tier as Caller;
 use crate::capacity::{self, Candidate, Decision};
 use crate::driver_seam::{InputEvent, PageDriver};
 use crate::escalation::{self, Plan, Signals, Trigger};
 use crate::handoff::{self, Blocklist, DoneWhen, Handoff, Readback, State};
 use crate::netpolicy::{NetGuard, NetPolicy};
-use crate::profiles::{ProfileError, ProfileInfo, ProfileStore};
-use crate::auth::Tier as Caller;
 use crate::people;
+use crate::profiles::{ProfileError, ProfileInfo, ProfileStore};
 use crate::registry::{CostBook, Driver, Engine, EngineInfo, Registry, Tier};
+use crate::request::{Credential, Kernel, Mode, Request, RequestError, RequestScope, Resource};
 use crate::safety::Policy;
+use crate::search::{SearchResult, SearchSource};
 use crate::util;
 
 const MB: u64 = 1024 * 1024;
@@ -32,23 +34,45 @@ pub struct Limits {
     pub handoff_secs: u64,
     /// Upper bound for `wait_for`'s `timeout_ms`.
     pub wait_max_ms: u64,
+    /// `request` calls one session may make before the request budget refuses more.
+    pub request_budget: u64,
+    /// Upstream response bytes one session may fetch before the byte budget refuses more.
+    pub request_byte_budget: u64,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { idle_secs: 900, handoff_secs: 1800, wait_max_ms: 60_000 }
+        Limits {
+            idle_secs: 900,
+            handoff_secs: 1800,
+            wait_max_ms: 60_000,
+            request_budget: 10_000,
+            request_byte_budget: 256 * MB,
+        }
     }
 }
 
 impl Limits {
     pub fn from_env() -> Self {
         let d = Self::default();
-        let get = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).filter(|v| *v > 0).unwrap_or(d);
-        Limits { idle_secs: get("PERISCOPE_IDLE_SECS", d.idle_secs), handoff_secs: get("PERISCOPE_HANDOFF_SECS", d.handoff_secs), wait_max_ms: get("PERISCOPE_WAIT_MAX_MS", d.wait_max_ms) }
+        let get = |k: &str, d: u64| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(d)
+        };
+        Limits {
+            idle_secs: get("PERISCOPE_IDLE_SECS", d.idle_secs),
+            handoff_secs: get("PERISCOPE_HANDOFF_SECS", d.handoff_secs),
+            wait_max_ms: get("PERISCOPE_WAIT_MAX_MS", d.wait_max_ms),
+            request_budget: get("PERISCOPE_REQUEST_BUDGET", d.request_budget),
+            request_byte_budget: get("PERISCOPE_REQUEST_BYTE_BUDGET", d.request_byte_budget),
+        }
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ManagerError {
     #[error("no such session")]
     NotFound,
@@ -62,6 +86,8 @@ pub enum ManagerError {
     Driver(String),
     #[error("{0}")]
     Profile(String),
+    #[error("{0}")]
+    Request(#[from] RequestError),
     #[error("input is accepted only while the person drives this session")]
     NotDriving,
 }
@@ -105,7 +131,10 @@ pub struct Who {
 
 impl Who {
     pub fn new(person: impl Into<String>, tier: Caller) -> Self {
-        Who { person: person.into(), tier }
+        Who {
+            person: person.into(),
+            tier,
+        }
     }
 
     /// The built-in person at the owner tier.
@@ -144,12 +173,26 @@ pub struct SessionView {
 /// only Agent-opened sessions. Every public `Manager` method that takes a session id goes through this;
 /// the id-only helpers (`record`, `check_done`, `check_break`, `escalate`, `expire_handoff`, `wait_handback`,
 /// `blocked_note`, `activity`, `meter`) are called only after a check here in the same handler.
-fn visible<'a>(sessions: &'a HashMap<String, Session>, id: &str, who: &Who) -> Result<&'a Session, ManagerError> {
-    sessions.get(id).filter(|s| s.seen_by(who)).ok_or(ManagerError::NotFound)
+fn visible<'a>(
+    sessions: &'a HashMap<String, Session>,
+    id: &str,
+    who: &Who,
+) -> Result<&'a Session, ManagerError> {
+    sessions
+        .get(id)
+        .filter(|s| s.seen_by(who))
+        .ok_or(ManagerError::NotFound)
 }
 
-fn visible_mut<'a>(sessions: &'a mut HashMap<String, Session>, id: &str, who: &Who) -> Result<&'a mut Session, ManagerError> {
-    sessions.get_mut(id).filter(|s| s.seen_by(who)).ok_or(ManagerError::NotFound)
+fn visible_mut<'a>(
+    sessions: &'a mut HashMap<String, Session>,
+    id: &str,
+    who: &Who,
+) -> Result<&'a mut Session, ManagerError> {
+    sessions
+        .get_mut(id)
+        .filter(|s| s.seen_by(who))
+        .ok_or(ManagerError::NotFound)
 }
 
 struct Session {
@@ -179,6 +222,8 @@ struct Session {
     acted_on: Vec<String>,
     /// The person took control without the agent asking.
     unasked: bool,
+    /// Serializes rendered transports on this session's one page.
+    render_lock: Arc<tokio::sync::Mutex<()>>,
     viewers: Arc<AtomicUsize>,
     released: Arc<Notify>,
     events: broadcast::Sender<Value>,
@@ -191,7 +236,10 @@ impl Session {
 
     /// The caller identity this session was opened with, for work the control plane does on its behalf.
     fn opener(&self) -> Who {
-        Who { person: self.person.clone(), tier: self.owner_tier }
+        Who {
+            person: self.person.clone(),
+            tier: self.owner_tier,
+        }
     }
 }
 
@@ -220,13 +268,204 @@ pub struct Manager {
     /// Last snapshot handed to the agent per session, the base for the next diff. Dropped when the session ends.
     pub(crate) snapshots: Mutex<HashMap<String, periscope_driver::Snapshot>>,
     limits: Limits,
+    /// One pooled HTTP client for the request kernel, sharing the same network guard as navigation.
+    kernel: Kernel,
+    /// Per-person credential references; values are injected at egress and never shown.
+    credentials: std::sync::Mutex<HashMap<String, HashMap<String, Credential>>>,
+    /// Per-person configured search sources; no built-in third-party source.
+    search_sources: std::sync::Mutex<HashMap<String, Vec<SearchSource>>>,
+    /// Per-session GET cache: session id -> cache key -> resource + freshness. Dropped when the session ends.
+    resource_cache: std::sync::Mutex<HashMap<String, HashMap<String, CacheEntry>>>,
+    /// Concurrent identical requests in a session share one upstream call until it answers.
+    inflight: std::sync::Mutex<HashMap<String, Arc<Flight>>>,
+    /// Per-session request count and upstream response bytes against the configured budgets.
+    budgets: std::sync::Mutex<HashMap<String, BudgetUsage>>,
+    /// Pending render/hand-off continuations keyed by an opaque per-request token. Dropped with the session.
+    continuations: std::sync::Mutex<HashMap<String, Continuation>>,
     /// People an admin has switched off: no new session for them, checked under the same lock that closes theirs.
     barred: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+/// A request paused for a person: only this descriptor resumes under its token.
+struct Continuation {
+    session: String,
+    request: Request,
+}
+
+struct ContinuationGuard<'a> {
+    manager: &'a Manager,
+    token: String,
+}
+
+impl Drop for ContinuationGuard<'_> {
+    fn drop(&mut self) {
+        self.manager
+            .continuations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.token);
+    }
+}
+
+fn renderable_request(req: &Request) -> bool {
+    req.method.trim().eq_ignore_ascii_case("GET")
+        && req.body.is_none()
+        && req.auth.is_none()
+        && req.headers.is_empty()
+}
+
+fn withheld_error() -> ManagerError {
+    ManagerError::Conflict("that address is withheld from you after a hand-off".into())
+}
+
+/// A cached GET resource plus when it may be served without revalidation (`None` = stale now).
+#[derive(Debug, Clone)]
+struct CacheEntry {
+    resource: Resource,
+    fresh_until: Option<tokio::time::Instant>,
+}
+
+impl CacheEntry {
+    fn is_fresh(&self, now: tokio::time::Instant) -> bool {
+        self.fresh_until.is_some_and(|until| now < until)
+    }
+
+    fn has_validator(&self) -> bool {
+        self.resource.etag.is_some() || self.resource.last_modified.is_some()
+    }
+}
+
+/// Response cache rules: no-store or `Vary: *` never cache; `no-cache`/`max-age=0` are stale at
+/// once; a positive `max-age` is fresh for that long (capped at an hour); otherwise a validator
+/// makes the entry stale-at-once (revalidate next time) and a plain response stays fresh briefly.
+fn cache_entry_from(resource: Resource, now: tokio::time::Instant) -> Option<CacheEntry> {
+    let cc = resource
+        .cache_control
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut no_store = false;
+    let mut no_cache = false;
+    let mut max_age: Option<u64> = None;
+    for part in cc.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let (name, value) = p
+            .split_once('=')
+            .map(|(k, v)| (k.trim(), v.trim().trim_matches('"')))
+            .unwrap_or((p, ""));
+        match name {
+            "no-store" => no_store = true,
+            "no-cache" => no_cache = true,
+            "max-age" => {
+                if let Ok(secs) = value.parse::<u64>() {
+                    max_age = Some(secs);
+                }
+            }
+            _ => {}
+        }
+    }
+    let vary_star = resource
+        .vary
+        .as_deref()
+        .is_some_and(|v| v.split(',').any(|x| x.trim() == "*"));
+    if no_store || vary_star {
+        return None;
+    }
+    let validated = resource.etag.is_some() || resource.last_modified.is_some();
+    let fresh_until = if no_cache {
+        None
+    } else if let Some(secs) = max_age {
+        if secs == 0 {
+            None
+        } else {
+            Some(now + std::time::Duration::from_secs(secs.min(3600)))
+        }
+    } else if validated {
+        None
+    } else {
+        Some(now + std::time::Duration::from_secs(300))
+    };
+    if fresh_until.is_none() && !validated {
+        return None;
+    }
+    Some(CacheEntry {
+        resource,
+        fresh_until,
+    })
+}
+
+/// One shared upstream fetch; watch waiters read the same result.
+struct Flight {
+    tx: watch::Sender<Option<Result<Resource, RequestError>>>,
+}
+
+/// Removes the flight entry on every exit path and releases waiters with a named error if the
+/// leader is cancelled before it could answer.
+struct FlightGuard<'a> {
+    manager: &'a Manager,
+    key: String,
+    finished: bool,
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut flights = self
+            .manager
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = flights.remove(&self.key) {
+            if !self.finished {
+                let _ = f.tx.send(Some(Err(RequestError::Http(
+                    "the shared request was cancelled".into(),
+                ))));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BudgetUsage {
+    requests: u64,
+    bytes: u64,
 }
 
 /// Rough token estimate: bytes / 4, rounded up. An estimate, not the model's tokenizer.
 pub fn estimate_tokens(bytes: usize) -> u64 {
     bytes.div_ceil(4) as u64
+}
+
+/// Cache key for an idempotent GET: method+URL+extract+auth+headers plus the scope's cookie and
+/// credential fingerprint, hashed so no header or secret is retained in the key itself.
+fn request_cache_key(req: &Request, scope: &RequestScope) -> Option<String> {
+    use sha2::Digest as _;
+    if !req.method.trim().eq_ignore_ascii_case("GET") || req.body.is_some() {
+        return None;
+    }
+    let mut u = url::Url::parse(&req.url).ok()?;
+    u.set_fragment(None);
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
+    let mut parts = vec![
+        format!("GET {}", u.as_str()),
+        format!("mode={:?}", req.mode),
+        format!("extract={:?}", req.extract),
+        format!("auth={}", req.auth.as_deref().unwrap_or("")),
+        format!("scope={}", crate::request::scope_fingerprint(scope)),
+    ];
+    let mut headers: Vec<String> = req
+        .headers
+        .iter()
+        .map(|(k, v)| format!("{}={}", k.to_ascii_lowercase(), v))
+        .collect();
+    headers.sort();
+    parts.extend(headers);
+    let digest = sha2::Sha256::digest(parts.join("\n").as_bytes());
+    Some(format!("{digest:x}"))
 }
 
 /// The one sentence a caller gets when `auto` settled for fetch because the browser engines refused.
@@ -236,20 +475,102 @@ fn unreachable_why(err: &periscope_driver::Error) -> &'static str {
     match err {
         periscope_driver::Error::Timeout(_) => "it did not answer in time",
         periscope_driver::Error::Closed => "it closed the connection",
-        periscope_driver::Error::Connect(m) if m.contains("403") || m.contains("401") => "it refused the control plane",
-        periscope_driver::Error::Connect(m) if m.contains("not configured") => "it is not configured",
+        periscope_driver::Error::Connect(m) if m.contains("403") || m.contains("401") => {
+            "it refused the control plane"
+        }
+        periscope_driver::Error::Connect(m) if m.contains("not configured") => {
+            "it is not configured"
+        }
         _ => "it could not be connected to",
     }
 }
 
 fn degraded_note(passed: &[String]) -> String {
-    format!("opened on the fetch tier (plain HTTP: no JavaScript, no click or type, no screenshot) because no browser engine took the session: {}", passed.join("; "))
+    format!(
+        "opened on the fetch tier (plain HTTP: no JavaScript, no click or type, no screenshot) because no browser engine took the session: {}",
+        passed.join("; ")
+    )
 }
 
 impl Manager {
-    pub fn new(registry: Arc<Registry>, connector: Arc<dyn Connector>, profiles: ProfileStore, costs: CostBook, data_dir: std::path::PathBuf) -> Self {
+    pub fn new(
+        registry: Arc<Registry>,
+        connector: Arc<dyn Connector>,
+        profiles: ProfileStore,
+        costs: CostBook,
+        data_dir: std::path::PathBuf,
+    ) -> Self {
         let guard = NetGuard::from_env().with_services(registry.service_hosts());
-        Self { registry, connector, profiles, costs: Mutex::new(costs), data_dir, guard, probed: Default::default(), notify_url: None, public_url: None, sessions: Mutex::new(HashMap::new()), tokens: Default::default(), snapshots: Default::default(), limits: Limits::default(), barred: Default::default() }
+        let kernel = Kernel::new(guard.clone());
+        let mut search_sources: HashMap<String, Vec<SearchSource>> = HashMap::new();
+        if let Ok(raw) = std::env::var("PERISCOPE_SEARCH_SOURCES") {
+            if !raw.trim().is_empty() {
+                match crate::search::parse_configured_sources(&raw) {
+                    Ok(list) => {
+                        for (person, source) in list {
+                            search_sources.entry(person).or_default().push(source);
+                        }
+                    }
+                    Err(_) => {
+                        tracing::warn!("ignoring PERISCOPE_SEARCH_SOURCES: invalid configuration")
+                    }
+                }
+            }
+        }
+        Self {
+            registry,
+            connector,
+            profiles,
+            costs: Mutex::new(costs),
+            data_dir,
+            guard,
+            kernel,
+            credentials: Default::default(),
+            search_sources: std::sync::Mutex::new(search_sources),
+            resource_cache: Default::default(),
+            inflight: Default::default(),
+            budgets: Default::default(),
+            continuations: Default::default(),
+            probed: Default::default(),
+            notify_url: None,
+            public_url: None,
+            sessions: Mutex::new(HashMap::new()),
+            tokens: Default::default(),
+            snapshots: Default::default(),
+            limits: Limits::default(),
+            barred: Default::default(),
+        }
+    }
+
+    /// Registers a credential reference scoped to one person and exact origins.
+    pub fn add_credential(
+        &self,
+        person: &str,
+        reference: impl Into<String>,
+        credential: Credential,
+    ) {
+        self.credentials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(person.to_string())
+            .or_default()
+            .insert(reference.into(), credential);
+    }
+
+    /// Registers one search source for a person (replacing an existing source with the same id).
+    pub fn add_search_source(&self, person: &str, source: SearchSource) -> Result<(), String> {
+        crate::search::validate_source(&source)?;
+        let mut all = self
+            .search_sources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let list = all.entry(person.to_string()).or_default();
+        if let Some(existing) = list.iter_mut().find(|s| s.id == source.id) {
+            *existing = source;
+        } else {
+            list.push(source);
+        }
+        Ok(())
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -259,6 +580,34 @@ impl Manager {
 
     pub fn limits(&self) -> Limits {
         self.limits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_request_state(&self, id: &str) -> bool {
+        let cached = self
+            .resource_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(id);
+        let budgeted = self
+            .budgets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(id);
+        let prefix = format!("{id}\0");
+        let flying = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .any(|k| k.starts_with(&prefix));
+        let continuing = self
+            .continuations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|c| c.session == id);
+        cached || budgeted || flying || continuing
     }
 
     /// Adds `bytes` to the session's running total for the page at `url` (a new URL starts a new
@@ -274,13 +623,739 @@ impl Manager {
         (t, e.1)
     }
 
+    /// Charges bytes to the session's current page total without resetting it (for non-navigation
+    /// tools like search whose result is not a new page).
+    pub fn meter_charge(&self, id: &str, bytes: usize) -> (u64, u64) {
+        let t = estimate_tokens(bytes);
+        let mut m = self.tokens.lock().unwrap();
+        let e = m.entry(id.to_string()).or_default();
+        e.1 += t;
+        (t, e.1)
+    }
+
     /// Replaces the env-derived guard (tests set the local-fixture exemption here, not through process env).
     pub fn with_private_hosts(mut self, list: &str) -> Self {
-        self.guard = NetGuard::default().with_exempt(list).with_services(self.registry.service_hosts());
+        self.guard = NetGuard::default()
+            .with_exempt(list)
+            .with_services(self.registry.service_hosts());
+        self.kernel.set_guard(self.guard.clone());
         self
     }
 
-    /// Refuses a navigation to a non-http(s) scheme or a non-public host before any driver is called.
+    /// Builds the per-request scope of a session: exported cookie jar, policy, domain lists and
+    /// per-person credential references. Requires the session to belong to the caller and the
+    /// agent to be driving; `block_url` additionally checks withholding for that target.
+    async fn session_scope(
+        &self,
+        who: &Who,
+        id: &str,
+        block_url: Option<&str>,
+    ) -> Result<
+        (
+            Arc<dyn PageDriver>,
+            RequestScope,
+            Engine,
+            Arc<tokio::sync::Mutex<()>>,
+        ),
+        ManagerError,
+    > {
+        let (page, policy, net, engine, render_lock) = {
+            let sessions = self.sessions.lock().await;
+            let s = visible(&sessions, id, who)?;
+            if !s.handoff.agent_may_act() {
+                return Err(ManagerError::Conflict(format!(
+                    "the session is {:?}; the agent may act only while it drives",
+                    s.handoff.state()
+                )));
+            }
+            if let Some(url) = block_url {
+                if s.blocks.is_blocked(url) {
+                    return Err(withheld_error());
+                }
+            }
+            (
+                s.page.clone(),
+                s.policy,
+                s.net.clone(),
+                s.engine,
+                s.render_lock.clone(),
+            )
+        };
+        let state = page.export_state().await.ok();
+        let cookies = state.map(|s| s.cookies).unwrap_or_default();
+        let credentials = self
+            .credentials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&who.person)
+            .cloned()
+            .unwrap_or_default();
+        let mut scope = RequestScope::new((*net).clone())
+            .with_policy(policy)
+            .with_cookies(cookies);
+        scope.credentials = credentials;
+        Ok((page, scope, engine, render_lock))
+    }
+
+    /// One request on the session's behalf: same cookie jar, domain policy and write policy as the page.
+    /// The session must belong to the caller, the agent must be driving, and withheld targets are refused.
+    /// HTTP GETs are cached per session (keyed by the jar/credentials so two persons never share),
+    /// stale entries revalidate with validators, concurrent identical calls share one upstream request,
+    /// and every session has named request-count and response-byte budgets. `auto` escalates a shell
+    /// or login step to the session's rendered page; `render` runs the session page directly and
+    /// pauses for a person when the page asks for a password, card, one-time code or captcha.
+    pub async fn request(
+        &self,
+        who: &Who,
+        id: &str,
+        actor: &str,
+        req: Request,
+    ) -> Result<Resource, ManagerError> {
+        let target = crate::request::audit_target(&req.url);
+        let refused_target = if self.guard.is_internal(&req.url) || target.is_empty() {
+            "refused target".to_string()
+        } else {
+            target.clone()
+        };
+        let method = crate::request::audit_method(&req.method);
+        let (page, scope, engine, render_lock) =
+            self.session_scope(who, id, Some(&req.url)).await?;
+        let result = match self.charge_request(id) {
+            Err(err) => Err(ManagerError::Request(err)),
+            Ok(()) => match req.mode {
+                Mode::Http => self
+                    .request_http(id, req, &scope)
+                    .await
+                    .map_err(ManagerError::Request),
+                Mode::Auto => {
+                    self.request_auto(who, id, actor, req, page, scope, engine, render_lock)
+                        .await
+                }
+                Mode::Render => {
+                    self.request_render(who, id, actor, req, page, scope, engine, render_lock)
+                        .await
+                }
+            },
+        };
+        self.finish_request(id, actor, &method, &target, &refused_target, result)
+            .await
+    }
+
+    async fn request_http(
+        &self,
+        id: &str,
+        req: Request,
+        scope: &RequestScope,
+    ) -> Result<Resource, RequestError> {
+        match request_cache_key(&req, scope) {
+            Some(key) => self.request_cached(id, &key, req, scope).await,
+            None => self.request_uncached(id, req, scope).await,
+        }
+    }
+
+    async fn request_auto(
+        &self,
+        who: &Who,
+        id: &str,
+        actor: &str,
+        req: Request,
+        page: Arc<dyn PageDriver>,
+        scope: RequestScope,
+        engine: Engine,
+        render_lock: Arc<tokio::sync::Mutex<()>>,
+    ) -> Result<Resource, ManagerError> {
+        let key = request_cache_key(&req, &scope);
+        let resource = match &key {
+            Some(k) => self
+                .request_cached(id, k, req.clone(), &scope)
+                .await
+                .map_err(ManagerError::Request)?,
+            None => self
+                .request_uncached(id, req.clone(), &scope)
+                .await
+                .map_err(ManagerError::Request)?,
+        };
+        if engine.tier() == Tier::Fetch {
+            return Ok(resource);
+        }
+        let escalate = resource.needs_render == Some(true) || resource.needs_person;
+        if !escalate || !renderable_request(&req) {
+            return Ok(resource);
+        }
+        let _lock = render_lock.lock().await;
+        if let Some(k) = &key {
+            if let Some(mut hit) = self.fresh_cache_hit(id, k) {
+                if hit.needs_render != Some(true) && !hit.needs_person {
+                    hit.from_cache = true;
+                    return Ok(hit);
+                }
+            }
+        }
+        let (rendered, fresh_scope) = match self
+            .render_transport(who, id, actor, &req, page, &scope, engine)
+            .await
+        {
+            Ok(v) => v,
+            Err(ManagerError::Request(RequestError::RenderUnavailable)) => return Ok(resource),
+            Err(e) => return Err(e),
+        };
+        self.store_rendered(id, &req, key.as_deref(), &fresh_scope, &rendered);
+        Ok(rendered)
+    }
+
+    async fn request_render(
+        &self,
+        who: &Who,
+        id: &str,
+        actor: &str,
+        req: Request,
+        page: Arc<dyn PageDriver>,
+        scope: RequestScope,
+        engine: Engine,
+        render_lock: Arc<tokio::sync::Mutex<()>>,
+    ) -> Result<Resource, ManagerError> {
+        if engine.tier() == Tier::Fetch {
+            return Err(ManagerError::Request(RequestError::RenderUnavailable));
+        }
+        if !renderable_request(&req) {
+            return Err(ManagerError::Request(RequestError::RenderOptions));
+        }
+        let key = request_cache_key(&req, &scope);
+        if let Some(k) = &key {
+            if let Some(mut hit) = self.fresh_cache_hit(id, k) {
+                hit.from_cache = true;
+                return Ok(hit);
+            }
+        }
+        let _lock = render_lock.lock().await;
+        if let Some(k) = &key {
+            if let Some(mut hit) = self.fresh_cache_hit(id, k) {
+                hit.from_cache = true;
+                return Ok(hit);
+            }
+        }
+        let (rendered, fresh_scope) = self
+            .render_transport(who, id, actor, &req, page, &scope, engine)
+            .await?;
+        self.store_rendered(id, &req, key.as_deref(), &fresh_scope, &rendered);
+        Ok(rendered)
+    }
+
+    fn store_rendered(
+        &self,
+        id: &str,
+        req: &Request,
+        old_key: Option<&str>,
+        fresh_scope: &RequestScope,
+        rendered: &Resource,
+    ) {
+        let new_key = request_cache_key(req, fresh_scope);
+        if let (Some(old), Some(new)) = (old_key, new_key.as_deref()) {
+            if old != new {
+                self.remove_cache(id, old);
+            }
+        }
+        if !(200..300).contains(&rendered.status) {
+            return;
+        }
+        let Some(key) = new_key else {
+            return;
+        };
+        if let Some(entry) = cache_entry_from(rendered.clone(), tokio::time::Instant::now()) {
+            self.store_cache(id, &key, entry);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn render_transport(
+        &self,
+        who: &Who,
+        id: &str,
+        actor: &str,
+        req: &Request,
+        page: Arc<dyn PageDriver>,
+        scope: &RequestScope,
+        _engine: Engine,
+    ) -> Result<(Resource, RequestScope), ManagerError> {
+        let requested =
+            crate::request::parse_request_url(&req.url).map_err(ManagerError::Request)?;
+        crate::request::check_request_hop(&self.guard, scope, &requested)
+            .map_err(ManagerError::Request)?;
+        let rendered = self
+            .render_page_checked(id, &page, &req.url, req.limits.timeout)
+            .await?;
+        let final_url =
+            crate::request::parse_request_url(&rendered.url).map_err(ManagerError::Request)?;
+        crate::request::check_request_hop(&self.guard, scope, &final_url)
+            .map_err(ManagerError::Request)?;
+        if self.is_blocked(who, id, &rendered.url).await? {
+            return Err(withheld_error());
+        }
+        let mut active_scope = scope.clone();
+        let rendered = if crate::request::rendered_needs_person(&rendered) {
+            let token = util::random_id(16);
+            self.continuations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    token.clone(),
+                    Continuation {
+                        session: id.to_string(),
+                        request: req.clone(),
+                    },
+                );
+            let _guard = ContinuationGuard {
+                manager: self,
+                token: token.clone(),
+            };
+            self.request_handoff(
+                who,
+                id,
+                "sign in or complete the step on this page",
+                None,
+                actor,
+            )
+            .await?;
+            self.wait_for_handback(id).await?;
+            let cont = self
+                .continuations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&token)
+                .ok_or_else(|| {
+                    ManagerError::Conflict("the request continuation was dropped".into())
+                })?;
+            if cont.session != id
+                || cont.request.url != req.url
+                || cont.request.method != req.method
+                || cont.request.mode != req.mode
+                || cont.request.extract != req.extract
+                || cont.request.headers != req.headers
+                || cont.request.body != req.body
+                || cont.request.auth != req.auth
+            {
+                return Err(ManagerError::Conflict(
+                    "the request continuation did not match".into(),
+                ));
+            }
+            let (_p, fresh_scope, _e, _l) = self.session_scope(who, id, Some(&req.url)).await?;
+            active_scope = fresh_scope;
+            crate::request::check_request_hop(&self.guard, &active_scope, &requested)
+                .map_err(ManagerError::Request)?;
+            let again = self
+                .render_page_checked(id, &page, &req.url, req.limits.timeout)
+                .await?;
+            let again_url =
+                crate::request::parse_request_url(&again.url).map_err(ManagerError::Request)?;
+            crate::request::check_request_hop(&self.guard, &active_scope, &again_url)
+                .map_err(ManagerError::Request)?;
+            if self.is_blocked(who, id, &again.url).await? {
+                return Err(withheld_error());
+            }
+            if crate::request::rendered_needs_person(&again) {
+                return Err(ManagerError::Request(RequestError::NeedsPerson));
+            }
+            again
+        } else {
+            rendered
+        };
+        let resource =
+            crate::request::rendered_resource(&req.url, &rendered, &req.extract, &active_scope)
+                .map_err(ManagerError::Request)?;
+        self.charge_bytes(id, resource.bytes)
+            .map_err(ManagerError::Request)?;
+        Ok((resource, active_scope))
+    }
+
+    async fn render_page_checked(
+        &self,
+        id: &str,
+        page: &Arc<dyn PageDriver>,
+        url: &str,
+        timeout: std::time::Duration,
+    ) -> Result<crate::driver_seam::RenderedPage, ManagerError> {
+        match page.render_page(url).await {
+            Ok(rendered) => {
+                let _ = self.blocked_note(id).await;
+                Ok(rendered)
+            }
+            Err(periscope_driver::Error::Unsupported(_)) => {
+                Err(ManagerError::Request(RequestError::RenderUnavailable))
+            }
+            Err(periscope_driver::Error::Timeout(_)) => {
+                Err(ManagerError::Request(RequestError::Timeout(timeout)))
+            }
+            Err(_) => {
+                let blocked = self.blocked_note(id).await.ok().flatten().is_some();
+                if blocked {
+                    Err(ManagerError::Request(RequestError::BlockedByPolicy(
+                        "the page request was blocked by the session policy".into(),
+                    )))
+                } else {
+                    Err(ManagerError::Request(RequestError::Http(
+                        "the page could not be rendered".into(),
+                    )))
+                }
+            }
+        }
+    }
+
+    async fn wait_for_handback(&self, id: &str) -> Result<(), ManagerError> {
+        let limit = self.limits.handoff_secs;
+        let mut deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(limit);
+        let mut seen = self.activity(id).await;
+        loop {
+            let (state, released) = {
+                let sessions = self.sessions.lock().await;
+                let Some(s) = sessions.get(id) else {
+                    return Err(ManagerError::Conflict(
+                        "the session was closed while waiting for the person".into(),
+                    ));
+                };
+                (s.handoff.state(), s.released.clone())
+            };
+            if state == State::Agent {
+                return Ok(());
+            }
+            if !matches!(state, State::NeedsYou | State::Human) {
+                return Err(ManagerError::Conflict(
+                    "the session was closed while waiting for the person".into(),
+                ));
+            }
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(1), released.notified()).await;
+            let now_seen = match self.activity(id).await {
+                Some(a) => Some(a),
+                None => {
+                    return Err(ManagerError::Conflict(
+                        "the session was closed while waiting for the person".into(),
+                    ));
+                }
+            };
+            if now_seen != seen {
+                seen = now_seen;
+                deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(limit);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                self.expire_handoff(id).await;
+                return Err(ManagerError::Conflict(format!(
+                    "hand-off timed out: the person did not respond within {limit} s; the session is closed"
+                )));
+            }
+        }
+    }
+
+    fn charge_request(&self, id: &str) -> Result<(), RequestError> {
+        let limit = self.limits.request_budget;
+        let mut budgets = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+        let usage = budgets.entry(id.to_string()).or_default();
+        if usage.requests >= limit {
+            return Err(RequestError::RequestBudget(limit));
+        }
+        usage.requests += 1;
+        Ok(())
+    }
+
+    fn charge_bytes(&self, id: &str, bytes: usize) -> Result<(), RequestError> {
+        let limit = self.limits.request_byte_budget;
+        let mut budgets = self.budgets.lock().unwrap_or_else(|e| e.into_inner());
+        let usage = budgets.entry(id.to_string()).or_default();
+        let next = usage.bytes.saturating_add(bytes as u64);
+        if next > limit {
+            return Err(RequestError::ByteBudget(limit));
+        }
+        usage.bytes = next;
+        Ok(())
+    }
+
+    async fn request_uncached(
+        &self,
+        id: &str,
+        req: Request,
+        scope: &RequestScope,
+    ) -> Result<Resource, RequestError> {
+        let resource = self.kernel.execute(req, scope).await?;
+        self.charge_bytes(id, resource.bytes)?;
+        Ok(resource)
+    }
+
+    async fn request_cached(
+        &self,
+        id: &str,
+        key: &str,
+        req: Request,
+        scope: &RequestScope,
+    ) -> Result<Resource, RequestError> {
+        if let Some(mut cached) = self.fresh_cache_hit(id, key) {
+            cached.from_cache = true;
+            return Ok(cached);
+        }
+        let flight_key = format!("{id}\u{0}{key}");
+        let (flight, leader) = {
+            let mut flights = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = flights.get(&flight_key) {
+                (existing.clone(), false)
+            } else {
+                let (tx, _) = watch::channel(None);
+                let flight = Arc::new(Flight { tx });
+                flights.insert(flight_key.clone(), flight.clone());
+                (flight, true)
+            }
+        };
+        if !leader {
+            let mut rx = flight.tx.subscribe();
+            loop {
+                let current = rx.borrow_and_update().clone();
+                if let Some(result) = current {
+                    return result;
+                }
+                if rx.changed().await.is_err() {
+                    return Err(RequestError::Http(
+                        "the shared request ended without a result".into(),
+                    ));
+                }
+            }
+        }
+        let mut guard = FlightGuard {
+            manager: self,
+            key: flight_key,
+            finished: false,
+        };
+        let result = self.fetch_and_cache(id, key, req, scope).await;
+        let _ = flight.tx.send(Some(result.clone()));
+        guard.finished = true;
+        drop(guard);
+        result
+    }
+
+    fn fresh_cache_hit(&self, id: &str, key: &str) -> Option<Resource> {
+        let now = tokio::time::Instant::now();
+        let cache = self
+            .resource_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache
+            .get(id)
+            .and_then(|m| m.get(key))
+            .filter(|e| e.is_fresh(now))
+            .map(|e| e.resource.clone())
+    }
+
+    fn cached_entry(&self, id: &str, key: &str) -> Option<CacheEntry> {
+        let cache = self
+            .resource_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.get(id).and_then(|m| m.get(key)).cloned()
+    }
+
+    fn store_cache(&self, id: &str, key: &str, entry: CacheEntry) {
+        self.resource_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id.to_string())
+            .or_default()
+            .insert(key.to_string(), entry);
+    }
+
+    fn remove_cache(&self, id: &str, key: &str) {
+        let mut cache = self
+            .resource_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = cache.get_mut(id) {
+            map.remove(key);
+        }
+    }
+
+    async fn fetch_and_cache(
+        &self,
+        id: &str,
+        key: &str,
+        req: Request,
+        scope: &RequestScope,
+    ) -> Result<Resource, RequestError> {
+        // Another flight may have filled the cache between the first lookup and leader claim.
+        if let Some(mut cached) = self.fresh_cache_hit(id, key) {
+            cached.from_cache = true;
+            return Ok(cached);
+        }
+        let stale = self.cached_entry(id, key);
+        let mut req = req;
+        let mut conditional = false;
+        if let Some(entry) = stale.as_ref().filter(|e| e.has_validator()) {
+            if let Some(etag) = &entry.resource.etag {
+                if !req
+                    .headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("if-none-match"))
+                {
+                    req.headers.insert("If-None-Match".into(), etag.clone());
+                    conditional = true;
+                }
+            }
+            if let Some(last_modified) = &entry.resource.last_modified {
+                if !req
+                    .headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("if-modified-since"))
+                {
+                    req.headers
+                        .insert("If-Modified-Since".into(), last_modified.clone());
+                    conditional = true;
+                }
+            }
+        }
+        let probe = self.kernel.execute(req, scope).await?;
+        if conditional && probe.status == 304 {
+            if let Some(entry) = stale {
+                let mut cached = entry.resource;
+                if let Some(etag) = probe.etag {
+                    cached.etag = Some(etag);
+                }
+                if let Some(last_modified) = probe.last_modified {
+                    cached.last_modified = Some(last_modified);
+                }
+                if let Some(cache_control) = probe.cache_control {
+                    cached.cache_control = Some(cache_control);
+                }
+                if let Some(vary) = probe.vary {
+                    cached.vary = Some(vary);
+                }
+                if let Some(new_entry) =
+                    cache_entry_from(cached.clone(), tokio::time::Instant::now())
+                {
+                    self.store_cache(id, key, new_entry);
+                } else {
+                    self.remove_cache(id, key);
+                }
+                let mut out = cached;
+                out.from_cache = true;
+                return Ok(out);
+            }
+        }
+        self.charge_bytes(id, probe.bytes)?;
+        if (200..300).contains(&probe.status) {
+            if let Some(entry) = cache_entry_from(probe.clone(), tokio::time::Instant::now()) {
+                self.store_cache(id, key, entry);
+            } else {
+                self.remove_cache(id, key);
+            }
+        }
+        Ok(probe)
+    }
+
+    async fn finish_request(
+        &self,
+        id: &str,
+        actor: &str,
+        method: &str,
+        target: &str,
+        refused_target: &str,
+        result: Result<Resource, ManagerError>,
+    ) -> Result<Resource, ManagerError> {
+        match result {
+            Ok(resource) => {
+                let cached = if resource.from_cache { " cached" } else { "" };
+                let outcome = format!(
+                    "status={} kind={} bytes={}{cached}",
+                    resource.status,
+                    serde_json::to_string(&resource.kind).unwrap_or_default(),
+                    resource.bytes
+                );
+                self.record(
+                    id,
+                    actor,
+                    "request",
+                    &format!("{method} {target}"),
+                    &outcome,
+                )
+                .await?;
+                Ok(resource)
+            }
+            Err(err) => {
+                if let ManagerError::Request(req_err) = &err {
+                    if req_err.is_blocked() {
+                        let _ = self
+                            .record(id, actor, "blocked_request", refused_target, "blocked")
+                            .await;
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Federated search over the person's configured sources (or the named subset). Each source
+    /// runs independently under the session's policy/jar; blocked or failed sources are reported
+    /// by id and fixed status only, never with their address or error text.
+    pub async fn search(
+        &self,
+        who: &Who,
+        id: &str,
+        actor: &str,
+        query: &str,
+        source_ids: Option<Vec<String>>,
+        limit: usize,
+    ) -> Result<SearchResult, ManagerError> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err(ManagerError::Request(RequestError::BadUrl(
+                "search query must not be empty".into(),
+            )));
+        }
+        if query.len() > 2000 {
+            return Err(ManagerError::Request(RequestError::BadUrl(
+                "search query is too long".into(),
+            )));
+        }
+        if limit == 0 || limit > 50 {
+            return Err(ManagerError::Request(RequestError::BadUrl(
+                "search limit must be between 1 and 50".into(),
+            )));
+        }
+        let (_page, scope, _engine, _render_lock) = self.session_scope(who, id, None).await?;
+        let configured = self
+            .search_sources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&who.person)
+            .cloned()
+            .unwrap_or_default();
+        let sources: Vec<SearchSource> = match source_ids {
+            None => configured,
+            Some(ids) => {
+                let mut picked = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                for id in ids {
+                    if !seen.insert(id.clone()) {
+                        continue;
+                    }
+                    let source = configured.iter().find(|s| s.id == id).ok_or_else(|| {
+                        ManagerError::Request(RequestError::BadUrl(format!(
+                            "unknown search source {id:?}"
+                        )))
+                    })?;
+                    picked.push(source.clone());
+                }
+                picked
+            }
+        };
+        let result = crate::search::federated(&self.kernel, &scope, &sources, query, limit).await;
+        let outcome = format!(
+            "hits={} sources={}",
+            result.hits.len(),
+            result
+                .sources
+                .iter()
+                .map(|s| format!("{}:{}:{}", s.source, s.status, s.hits))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        self.record(id, actor, "search", "search", &outcome).await?;
+        Ok(result)
+    }
+
     pub async fn guard_navigate(&self, url: &str) -> Result<(), String> {
         self.guard.check_navigate(url).await
     }
@@ -331,7 +1406,13 @@ impl Manager {
 
     // ---- capacity ----
 
-    async fn decision_for(&self, sessions: &HashMap<String, Session>, engine: Engine, exclude: Option<&str>, who: &Who) -> Decision {
+    async fn decision_for(
+        &self,
+        sessions: &HashMap<String, Session>,
+        engine: Engine,
+        exclude: Option<&str>,
+        who: &Who,
+    ) -> Decision {
         if engine == Engine::Fetch {
             return Decision::Admit;
         }
@@ -340,7 +1421,10 @@ impl Manager {
             Err(e) => return Decision::Refuse(self.unreachable(engine, &e)),
         };
         let (rss, limit) = host.stats().await.unwrap_or((None, None));
-        let same: Vec<&Session> = sessions.values().filter(|s| s.engine == engine && Some(s.id.as_str()) != exclude).collect();
+        let same: Vec<&Session> = sessions
+            .values()
+            .filter(|s| s.engine == engine && Some(s.id.as_str()) != exclude)
+            .collect();
         let free = capacity::free_memory(limit, rss, util::mem_available_bytes());
         let cost = capacity::estimate_cost(self.costs.lock().await.get(engine), rss, same.len());
         let now = util::unix_now();
@@ -351,7 +1435,8 @@ impl Manager {
             .map(|s| Candidate {
                 id: s.id.clone(),
                 idle_secs: now.saturating_sub(s.last_activity),
-                has_viewer: s.viewers.load(Ordering::SeqCst) > 0 || s.handoff.state() == State::NeedsYou,
+                has_viewer: s.viewers.load(Ordering::SeqCst) > 0
+                    || s.handoff.state() == State::NeedsYou,
                 same_engine: true,
                 cost: s.cost,
             })
@@ -369,20 +1454,42 @@ impl Manager {
         }
         self.snapshots.lock().await.remove(id);
         self.tokens.lock().unwrap().remove(id);
+        self.resource_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        self.budgets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        self.continuations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, c| c.session != id);
     }
 
     /// The one place an admin action ends another person's sessions. Returns nothing about them.
     pub async fn close_person(&self, person: &str) {
         let mut sessions = self.sessions.lock().await;
-        self.barred.lock().unwrap_or_else(|e| e.into_inner()).insert(person.to_string());
-        let ids: Vec<String> = sessions.values().filter(|s| s.person == person).map(|s| s.id.clone()).collect();
+        self.barred
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(person.to_string());
+        let ids: Vec<String> = sessions
+            .values()
+            .filter(|s| s.person == person)
+            .map(|s| s.id.clone())
+            .collect();
         for id in &ids {
             self.close_inner(&mut sessions, id, "person disabled").await;
         }
     }
 
     pub fn allow_person(&self, person: &str) {
-        self.barred.lock().unwrap_or_else(|e| e.into_inner()).remove(person);
+        self.barred
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(person);
     }
 
     /// Account-level trail, one line per admin action: who, what, on whom. Nothing else.
@@ -397,7 +1504,11 @@ impl Manager {
         let stale: Vec<String> = sessions
             .values()
             .filter(|s| {
-                let limit = if matches!(s.handoff.state(), State::NeedsYou | State::Human) { self.limits.handoff_secs } else { self.limits.idle_secs };
+                let limit = if matches!(s.handoff.state(), State::NeedsYou | State::Human) {
+                    self.limits.handoff_secs
+                } else {
+                    self.limits.idle_secs
+                };
                 now.saturating_sub(s.last_activity) >= limit
             })
             .map(|s| s.id.clone())
@@ -414,7 +1525,8 @@ impl Manager {
         let mut sessions = self.sessions.lock().await;
         let ids: Vec<String> = sessions.keys().cloned().collect();
         for id in &ids {
-            self.close_inner(&mut sessions, id, "control plane shutdown").await;
+            self.close_inner(&mut sessions, id, "control plane shutdown")
+                .await;
         }
         drop(sessions);
         self.connector.shutdown().await;
@@ -424,7 +1536,9 @@ impl Manager {
     pub fn spawn_sweeper(self: &Arc<Self>) {
         let m = self.clone();
         tokio::spawn(async move {
-            let period = std::time::Duration::from_secs((m.limits.idle_secs.min(m.limits.handoff_secs) / 4).max(1));
+            let period = std::time::Duration::from_secs(
+                (m.limits.idle_secs.min(m.limits.handoff_secs) / 4).max(1),
+            );
             loop {
                 tokio::time::sleep(period).await;
                 m.sweep_at(util::unix_now()).await;
@@ -442,10 +1556,14 @@ impl Manager {
     /// where the person may be half way through typing a card or password.
     pub async fn expire_handoff(&self, id: &str) {
         let mut sessions = self.sessions.lock().await;
-        let Some(s) = sessions.get_mut(id) else { return };
-        s.audit.record("control-plane", "handoff", "hand-off timed out", "timeout");
+        let Some(s) = sessions.get_mut(id) else {
+            return;
+        };
+        s.audit
+            .record("control-plane", "handoff", "hand-off timed out", "timeout");
         s.released.notify_waiters();
-        self.close_inner(&mut sessions, id, "hand-off timed out").await;
+        self.close_inner(&mut sessions, id, "hand-off timed out")
+            .await;
     }
 
     async fn rss_of(&self, engine: Engine) -> Option<u64> {
@@ -456,23 +1574,34 @@ impl Manager {
     // ---- open / close ----
 
     pub async fn open(&self, req: OpenRequest) -> Result<SessionView, ManagerError> {
-        let pinned_engine = if req.engine == "auto" {
-            None
-        } else {
-            Some(Engine::parse(&req.engine).ok_or_else(|| ManagerError::Invalid(format!("unknown engine {}", req.engine)))?)
-        };
+        let pinned_engine =
+            if req.engine == "auto" {
+                None
+            } else {
+                Some(Engine::parse(&req.engine).ok_or_else(|| {
+                    ManagerError::Invalid(format!("unknown engine {}", req.engine))
+                })?)
+            };
         let state = match &req.profile {
             Some(name) => Some(self.profiles.scoped(&req.person).load(name)?),
             None => None,
         };
         let mut sessions = self.sessions.lock().await;
-        if self.barred.lock().unwrap_or_else(|e| e.into_inner()).contains(&req.person) {
+        if self
+            .barred
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&req.person)
+        {
             return Err(ManagerError::Conflict("this person is disabled".into()));
         }
         let order = match pinned_engine {
             Some(e) => {
                 if !self.registry.configured(e) {
-                    return Err(ManagerError::Invalid(format!("engine {} is not available", e.name())));
+                    return Err(ManagerError::Invalid(format!(
+                        "engine {} is not available",
+                        e.name()
+                    )));
                 }
                 vec![e]
             }
@@ -487,18 +1616,31 @@ impl Manager {
         let mut chosen = None;
         for e in order {
             if e.tier() == Tier::Fetch && (req.profile.is_some() || req.driver == Driver::Human) {
-                passed.push("the fetch tier cannot hold a profile or be driven by a person".to_string());
+                passed.push(
+                    "the fetch tier cannot hold a profile or be driven by a person".to_string(),
+                );
                 continue;
             }
             if e.tier() == Tier::Fetch && !req.net.is_empty() {
-                passed.push("the fetch tier cannot enforce a domain policy at the network level".to_string());
+                passed.push(
+                    "the fetch tier cannot enforce a domain policy at the network level"
+                        .to_string(),
+                );
                 continue;
             }
             if req.driver == Driver::Human && !e.can_host_input() {
                 passed.push(format!("{} cannot show a page to a person", e.name()));
                 continue;
             }
-            match self.decision_for(&sessions, e, None, &Who::new(req.person.clone(), req.owner_tier)).await {
+            match self
+                .decision_for(
+                    &sessions,
+                    e,
+                    None,
+                    &Who::new(req.person.clone(), req.owner_tier),
+                )
+                .await
+            {
                 Decision::Admit => {
                     chosen = Some((e, vec![]));
                     break;
@@ -511,16 +1653,31 @@ impl Manager {
             }
         }
         let Some((engine, close)) = chosen else {
-            let msg = if passed.is_empty() { "no engine could take the session".to_string() } else { passed.join("; ") };
-            return Err(if msg.contains("memory") { ManagerError::Capacity(msg) } else { ManagerError::Invalid(msg) });
+            let msg = if passed.is_empty() {
+                "no engine could take the session".to_string()
+            } else {
+                passed.join("; ")
+            };
+            return Err(if msg.contains("memory") {
+                ManagerError::Capacity(msg)
+            } else {
+                ManagerError::Invalid(msg)
+            });
         };
-        let degraded = (engine == Engine::Fetch && !passed.is_empty()).then(|| degraded_note(&passed));
+        let degraded =
+            (engine == Engine::Fetch && !passed.is_empty()).then(|| degraded_note(&passed));
         for id in close {
-            self.close_inner(&mut sessions, &id, "closed to make room for a new session").await;
+            self.close_inner(&mut sessions, &id, "closed to make room for a new session")
+                .await;
         }
         let host = self.connector.host(engine).await.map_err(drv)?;
-        let before = if engine == Engine::Fetch { None } else { self.rss_of(engine).await };
-        let page: Arc<dyn PageDriver> = Arc::from(host.new_page(state.as_ref()).await.map_err(drv)?);
+        let before = if engine == Engine::Fetch {
+            None
+        } else {
+            self.rss_of(engine).await
+        };
+        let page: Arc<dyn PageDriver> =
+            Arc::from(host.new_page(state.as_ref()).await.map_err(drv)?);
         let mut net = req.net;
         net.guard = self.guard.clone();
         let net = Arc::new(net);
@@ -534,7 +1691,11 @@ impl Manager {
                 }
             }
         }
-        let cost = if engine == Engine::Fetch { None } else { CostBook::measure(before, self.rss_of(engine).await) };
+        let cost = if engine == Engine::Fetch {
+            None
+        } else {
+            CostBook::measure(before, self.rss_of(engine).await)
+        };
         if let Some(c) = cost {
             self.costs.lock().await.record(engine, c);
         }
@@ -545,7 +1706,17 @@ impl Manager {
             let _ = handoff.takeover();
         }
         let mut audit = AuditLog::persisted(&people::data_root(&self.data_dir, &req.person), &id);
-        audit.record(&req.actor, "session_open", format!("engine={} policy={:?} purpose={}", engine.name(), req.policy, req.purpose), "ok");
+        audit.record(
+            &req.actor,
+            "session_open",
+            format!(
+                "engine={} policy={:?} purpose={}",
+                engine.name(),
+                req.policy,
+                req.purpose
+            ),
+            "ok",
+        );
         if let Some(d) = &degraded {
             audit.record(&req.actor, "engine_fallback", d.clone(), "degraded");
             eprintln!("session {id}: {d}");
@@ -580,6 +1751,7 @@ impl Manager {
                 url_at_handoff: String::new(),
                 acted_on: Vec::new(),
                 unasked: req.driver == Driver::Human,
+                render_lock: Arc::new(tokio::sync::Mutex::new(())),
                 viewers: Arc::new(AtomicUsize::new(0)),
                 released: Arc::new(Notify::new()),
                 events,
@@ -588,24 +1760,39 @@ impl Manager {
         Ok(self.view(sessions.get(&id).unwrap(), req.owner_tier).await)
     }
 
-    pub async fn close(&self, who: &Who, id: &str, save_profile: Option<&str>, actor: &str) -> Result<(), ManagerError> {
+    pub async fn close(
+        &self,
+        who: &Who,
+        id: &str,
+        save_profile: Option<&str>,
+        actor: &str,
+    ) -> Result<(), ManagerError> {
         let mut sessions = self.sessions.lock().await;
         let s = visible_mut(&mut sessions, id, who)?;
         if let Some(name) = save_profile {
             let st = s.page.export_state().await.map_err(drv)?;
             self.profiles.scoped(&s.person).save(name, &st)?;
-            s.audit.record(actor, "profile_save", format!("saved as {name}"), "ok");
+            s.audit
+                .record(actor, "profile_save", format!("saved as {name}"), "ok");
         }
-        self.close_inner(&mut sessions, id, &format!("closed by {actor}")).await;
+        self.close_inner(&mut sessions, id, &format!("closed by {actor}"))
+            .await;
         Ok(())
     }
 
-    pub async fn save_profile(&self, who: &Who, name: &str, id: &str, actor: &str) -> Result<(), ManagerError> {
+    pub async fn save_profile(
+        &self,
+        who: &Who,
+        name: &str,
+        id: &str,
+        actor: &str,
+    ) -> Result<(), ManagerError> {
         let mut sessions = self.sessions.lock().await;
         let s = visible_mut(&mut sessions, id, who)?;
         let st = s.page.export_state().await.map_err(drv)?;
         self.profiles.scoped(&who.person).save(name, &st)?;
-        s.audit.record(actor, "profile_save", format!("saved as {name}"), "ok");
+        s.audit
+            .record(actor, "profile_save", format!("saved as {name}"), "ok");
         Ok(())
     }
 
@@ -623,10 +1810,15 @@ impl Manager {
     /// is on or that is withheld.
     async fn view(&self, s: &Session, tier: Caller) -> SessionView {
         let url = s.page.url().await.unwrap_or_default();
-        let human = matches!(s.handoff.state(), State::Human) || (s.handoff.state() == State::NeedsYou && s.handoff.taken_over());
+        let human = matches!(s.handoff.state(), State::Human)
+            || (s.handoff.state() == State::NeedsYou && s.handoff.taken_over());
         // A withheld page, or one the person is on, may sit at a one-use address no shape test recognises.
         let url = match tier {
-            Caller::Agent if human || s.handoff.state() == State::NeedsYou || s.blocks.is_blocked(&url) => handoff::origin_only(&url),
+            Caller::Agent
+                if human || s.handoff.state() == State::NeedsYou || s.blocks.is_blocked(&url) =>
+            {
+                handoff::origin_only(&url)
+            }
             Caller::Agent => handoff::origin_path(&url),
             _ => url,
         };
@@ -640,7 +1832,11 @@ impl Manager {
             state: s.handoff.state(),
             driver: if human { "human" } else { "agent" },
             url,
-            viewer: if s.engine.tier() == Tier::Fetch { "none" } else { "screencast" },
+            viewer: if s.engine.tier() == Tier::Fetch {
+                "none"
+            } else {
+                "screencast"
+            },
             escalated_from: s.escalated_from.map(|e| e.name()),
             degraded: s.degraded.clone(),
             handoff_reason: s.handoff.reason().map(String::from),
@@ -678,12 +1874,22 @@ impl Manager {
         let sessions = self.sessions.lock().await;
         let s = visible(&sessions, id, who)?;
         if who.tier == Caller::Agent && !s.handoff.agent_may_act() {
-            return Err(ManagerError::Conflict(format!("the session is {:?}; the agent may read its log only while it drives", s.handoff.state())));
+            return Err(ManagerError::Conflict(format!(
+                "the session is {:?}; the agent may read its log only while it drives",
+                s.handoff.state()
+            )));
         }
         Ok(s.audit.entries().to_vec())
     }
 
-    pub async fn record(&self, id: &str, actor: &str, tool: &str, summary: &str, outcome: &str) -> Result<(), ManagerError> {
+    pub async fn record(
+        &self,
+        id: &str,
+        actor: &str,
+        tool: &str,
+        summary: &str,
+        outcome: &str,
+    ) -> Result<(), ManagerError> {
         let mut sessions = self.sessions.lock().await;
         let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
         s.last_activity = util::unix_now();
@@ -702,17 +1908,27 @@ impl Manager {
         let sessions = self.sessions.lock().await;
         let s = visible(&sessions, id, who)?;
         if who.tier == Caller::Agent && !s.handoff.agent_may_act() {
-            return Err(ManagerError::Conflict(format!("the session is {:?}; the agent may read it only while it drives", s.handoff.state())));
+            return Err(ManagerError::Conflict(format!(
+                "the session is {:?}; the agent may read it only while it drives",
+                s.handoff.state()
+            )));
         }
         Ok(s.page.clone())
     }
 
     /// For agent tools: the page, the policy, and the blocklist verdict for its current URL.
-    pub async fn agent_page(&self, who: &Who, id: &str) -> Result<(Arc<dyn PageDriver>, Policy), ManagerError> {
+    pub async fn agent_page(
+        &self,
+        who: &Who,
+        id: &str,
+    ) -> Result<(Arc<dyn PageDriver>, Policy), ManagerError> {
         let mut sessions = self.sessions.lock().await;
         let s = visible_mut(&mut sessions, id, who)?;
         if !s.handoff.agent_may_act() {
-            return Err(ManagerError::Conflict(format!("the session is {:?}; the agent may act only while it drives", s.handoff.state())));
+            return Err(ManagerError::Conflict(format!(
+                "the session is {:?}; the agent may act only while it drives",
+                s.handoff.state()
+            )));
         }
         s.last_activity = util::unix_now();
         Ok((s.page.clone(), s.policy))
@@ -725,12 +1941,21 @@ impl Manager {
 
     async fn blocked_by_id(&self, id: &str, url: &str) -> Result<bool, ManagerError> {
         let sessions = self.sessions.lock().await;
-        Ok(sessions.get(id).ok_or(ManagerError::NotFound)?.blocks.is_blocked(url))
+        Ok(sessions
+            .get(id)
+            .ok_or(ManagerError::NotFound)?
+            .blocks
+            .is_blocked(url))
     }
 
     // ---- hand-off ----
 
-    pub async fn takeover(&self, who: &Who, id: &str, actor: &str) -> Result<SessionView, ManagerError> {
+    pub async fn takeover(
+        &self,
+        who: &Who,
+        id: &str,
+        actor: &str,
+    ) -> Result<SessionView, ManagerError> {
         {
             let sessions = self.sessions.lock().await;
             let s = visible(&sessions, id, who)?;
@@ -741,31 +1966,55 @@ impl Manager {
         }
         let mut sessions = self.sessions.lock().await;
         let s = visible_mut(&mut sessions, id, who)?;
-        s.handoff.takeover().map_err(|e| ManagerError::Conflict(e.to_string()))?;
+        s.handoff
+            .takeover()
+            .map_err(|e| ManagerError::Conflict(e.to_string()))?;
         s.url_at_handoff = s.page.url().await.unwrap_or_default();
         // Sticky until the hand-back: a `handoff` call made while the person already drives must not turn
         // their own take-over into one the agent asked for.
         s.unasked |= s.handoff.reason().is_none();
         s.last_activity = util::unix_now();
         s.audit.record(actor, "takeover", "person took over", "ok");
-        let _ = s.events.send(json!({"type": "state", "state": s.handoff.state()}));
+        let _ = s
+            .events
+            .send(json!({"type": "state", "state": s.handoff.state()}));
         Ok(self.view(s, who.tier).await)
     }
 
     /// Agent asks the person to step in.
-    pub async fn request_handoff(&self, who: &Who, id: &str, reason: &str, done_when: Option<DoneWhen>, actor: &str) -> Result<SessionView, ManagerError> {
+    pub async fn request_handoff(
+        &self,
+        who: &Who,
+        id: &str,
+        reason: &str,
+        done_when: Option<DoneWhen>,
+        actor: &str,
+    ) -> Result<SessionView, ManagerError> {
         let mut sessions = self.sessions.lock().await;
         let s = visible_mut(&mut sessions, id, who)?;
-        s.handoff.request(reason).map_err(|e| ManagerError::Conflict(e.to_string()))?;
+        s.handoff
+            .request(reason)
+            .map_err(|e| ManagerError::Conflict(e.to_string()))?;
         s.last_activity = util::unix_now();
         s.done_when = done_when;
         s.url_at_handoff = s.page.url().await.unwrap_or_default();
-        let cond = s.done_when.as_ref().map(|d| format!(" (returns when {})", d.describe())).unwrap_or_default();
-        s.audit.record(actor, "handoff", format!("{reason}{cond}"), "requested");
-        let _ = s.events.send(json!({"type": "state", "state": s.handoff.state()}));
+        let cond = s
+            .done_when
+            .as_ref()
+            .map(|d| format!(" (returns when {})", d.describe()))
+            .unwrap_or_default();
+        s.audit
+            .record(actor, "handoff", format!("{reason}{cond}"), "requested");
+        let _ = s
+            .events
+            .send(json!({"type": "state", "state": s.handoff.state()}));
         let view = self.view(s, who.tier).await;
         // One process-wide target belongs to the operator: only the built-in person's hand-offs go there until a person has their own.
-        if let Some(url) = self.notify_url.clone().filter(|_| s.person == people::BUILT_IN) {
+        if let Some(url) = self
+            .notify_url
+            .clone()
+            .filter(|_| s.person == people::BUILT_IN)
+        {
             let body = json!({
                 "session": view.id, "reason": handoff::scrub_urls(reason),
                 "url": self.public_url.as_ref().map(|p| format!("{}/sessions/{}", p.trim_end_matches('/'), view.id)),
@@ -777,23 +2026,42 @@ impl Manager {
         Ok(view)
     }
 
-    pub async fn handback(&self, who: &Who, id: &str, actor: &str) -> Result<(SessionView, Readback), ManagerError> {
+    pub async fn handback(
+        &self,
+        who: &Who,
+        id: &str,
+        actor: &str,
+    ) -> Result<(SessionView, Readback), ManagerError> {
         self.handback_as(who, id, actor, false).await
     }
 
     /// `private`: the person asks that what they did stays from the agent, whatever the reason said.
-    pub async fn handback_as(&self, who: &Who, id: &str, actor: &str, private: bool) -> Result<(SessionView, Readback), ManagerError> {
+    pub async fn handback_as(
+        &self,
+        who: &Who,
+        id: &str,
+        actor: &str,
+        private: bool,
+    ) -> Result<(SessionView, Readback), ManagerError> {
         let mut sessions = self.sessions.lock().await;
         let s = visible_mut(&mut sessions, id, who)?;
         self.handback_in(s, actor, who.tier, private).await
     }
 
-    async fn handback_in(&self, s: &mut Session, actor: &str, tier: Caller, private: bool) -> Result<(SessionView, Readback), ManagerError> {
+    async fn handback_in(
+        &self,
+        s: &mut Session,
+        actor: &str,
+        tier: Caller,
+        private: bool,
+    ) -> Result<(SessionView, Readback), ManagerError> {
         // A take-over the agent did not ask for has no reason: nothing says the agent should see its result.
         let asked = s.handoff.reason().is_some();
         let reason = s.handoff.reason().unwrap_or("").to_string();
         s.done_when = None;
-        s.handoff.handback().map_err(|e| ManagerError::Conflict(e.to_string()))?;
+        s.handoff
+            .handback()
+            .map_err(|e| ManagerError::Conflict(e.to_string()))?;
         let after = s.page.url().await.unwrap_or_default();
         let before = s.url_at_handoff.clone();
         let acted = std::mem::take(&mut s.acted_on);
@@ -805,8 +2073,11 @@ impl Manager {
         }
         let readback = handoff::complete_handback(&reason, private, &before, &after, &mut s.blocks);
         s.last_activity = util::unix_now();
-        s.audit.record(actor, "handback", "person handed back", "ok");
-        let _ = s.events.send(json!({"type": "state", "state": s.handoff.state()}));
+        s.audit
+            .record(actor, "handback", "person handed back", "ok");
+        let _ = s
+            .events
+            .send(json!({"type": "state", "state": s.handoff.state()}));
         s.released.notify_waiters();
         Ok((self.view(s, tier).await, readback))
     }
@@ -823,7 +2094,11 @@ impl Manager {
             }
         };
         let url = page.url().await.unwrap_or_default();
-        let text = if cond.needs_text() && !self.blocked_by_id(id, &url).await? { page.snapshot_text().await.ok() } else { None };
+        let text = if cond.needs_text() && !self.blocked_by_id(id, &url).await? {
+            page.snapshot_text().await.ok()
+        } else {
+            None
+        };
         if !cond.met(&url, text.as_deref()) {
             return Ok(None);
         }
@@ -837,7 +2112,15 @@ impl Manager {
         };
         match handed {
             Ok(_) => {
-                let _ = self.record(id, "done_when", "handoff", &format!("condition met: {what}"), "ok").await;
+                let _ = self
+                    .record(
+                        id,
+                        "done_when",
+                        "handoff",
+                        &format!("condition met: {what}"),
+                        "ok",
+                    )
+                    .await;
                 Ok(Some(what))
             }
             // The person handed back first.
@@ -857,13 +2140,21 @@ impl Manager {
         let mut shown = Vec::new();
         for u in &urls {
             // A page chose these targets: an internal one must not tell the agent or the log what exists there.
-            let o = if self.guard.is_internal(u) { "an internal address".to_string() } else { handoff::origin_path(u) };
+            let o = if self.guard.is_internal(u) {
+                "an internal address".to_string()
+            } else {
+                handoff::origin_path(u)
+            };
             s.audit.record("policy", "blocked_request", &o, "blocked");
             if !shown.contains(&o) {
                 shown.push(o);
             }
         }
-        Ok(Some(format!("note: the session's domain policy blocked {} request(s): {}", urls.len(), shown.join(", "))))
+        Ok(Some(format!(
+            "note: the session's domain policy blocked {} request(s): {}",
+            urls.len(),
+            shown.join(", ")
+        )))
     }
 
     /// Blocks until the person hands back (or the session closes). Callers bound it with a timeout.
@@ -884,12 +2175,29 @@ impl Manager {
 
     // ---- live ----
 
-    pub async fn subscribe(&self, who: &Who, id: &str) -> Result<(broadcast::Receiver<Value>, ViewerGuard, Arc<dyn PageDriver>, Value), ManagerError> {
+    pub async fn subscribe(
+        &self,
+        who: &Who,
+        id: &str,
+    ) -> Result<
+        (
+            broadcast::Receiver<Value>,
+            ViewerGuard,
+            Arc<dyn PageDriver>,
+            Value,
+        ),
+        ManagerError,
+    > {
         let sessions = self.sessions.lock().await;
         let s = visible(&sessions, id, who)?;
         s.viewers.fetch_add(1, Ordering::SeqCst);
         let hello = json!({"type": "state", "state": s.handoff.state()});
-        Ok((s.events.subscribe(), ViewerGuard(s.viewers.clone()), s.page.clone(), hello))
+        Ok((
+            s.events.subscribe(),
+            ViewerGuard(s.viewers.clone()),
+            s.page.clone(),
+            hello,
+        ))
     }
 
     /// Raw input from the live socket; only while the person drives.
@@ -903,7 +2211,10 @@ impl Manager {
             s.last_activity = util::unix_now();
             // The hand-back blocks only the first and last page. Every page the person acts on in between
             // is recorded here, or the agent could go `back` to a page that showed what the person typed.
-            (s.page.clone(), !matches!(ev.kind.as_str(), "move" | "scroll"))
+            (
+                s.page.clone(),
+                !matches!(ev.kind.as_str(), "move" | "scroll"),
+            )
         };
         let (page, record) = page;
         if record {
@@ -922,19 +2233,33 @@ impl Manager {
     // ---- escalation ----
 
     /// Agent-side check after a page load: moves a light session to a full engine when the page is broken.
-    pub async fn check_break(&self, id: &str, actor: &str) -> Result<Option<SessionView>, ManagerError> {
+    pub async fn check_break(
+        &self,
+        id: &str,
+        actor: &str,
+    ) -> Result<Option<SessionView>, ManagerError> {
         let (page, engine) = {
             let sessions = self.sessions.lock().await;
             let s = sessions.get(id).ok_or(ManagerError::NotFound)?;
             (s.page.clone(), s.engine)
         };
         let snapshot_empty = if engine == Engine::Fetch {
-            page.snapshot_text().await.map(|t| t.trim().is_empty()).unwrap_or(false)
+            page.snapshot_text()
+                .await
+                .map(|t| t.trim().is_empty())
+                .unwrap_or(false)
         } else {
-            page.snapshot().await.map(|s| escalation::snapshot_looks_empty(&s)).unwrap_or(false)
+            page.snapshot()
+                .await
+                .map(|s| escalation::snapshot_looks_empty(&s))
+                .unwrap_or(false)
         };
         let js = page.js_exception_count().await.unwrap_or(0);
-        let reason = escalation::detect_break(&Signals { snapshot_empty, js_exceptions: js, element_missing_after_retry: false });
+        let reason = escalation::detect_break(&Signals {
+            snapshot_empty,
+            js_exceptions: js,
+            element_missing_after_retry: false,
+        });
         match reason {
             None => Ok(None),
             Some(r) => Ok(self.escalate(id, Trigger::Break, Some(r), actor).await?),
@@ -942,7 +2267,13 @@ impl Manager {
     }
 
     /// Moves the session to a full engine keeping its id. `Ok(None)` when it stays.
-    pub async fn escalate(&self, id: &str, trigger: Trigger, reason: Option<&str>, actor: &str) -> Result<Option<SessionView>, ManagerError> {
+    pub async fn escalate(
+        &self,
+        id: &str,
+        trigger: Trigger,
+        reason: Option<&str>,
+        actor: &str,
+    ) -> Result<Option<SessionView>, ManagerError> {
         let mut sessions = self.sessions.lock().await;
         let (engine, pinned, opener) = {
             let s = sessions.get(id).ok_or(ManagerError::NotFound)?;
@@ -957,14 +2288,20 @@ impl Manager {
             Plan::Fail(m) => Err(ManagerError::Conflict(m)),
             Plan::Escalate { target, close } => {
                 for c in close {
-                    self.close_inner(&mut sessions, &c, "closed to make room for an escalated session").await;
+                    self.close_inner(
+                        &mut sessions,
+                        &c,
+                        "closed to make room for an escalated session",
+                    )
+                    .await;
                 }
                 let host = self.connector.host(target).await.map_err(drv)?;
                 let old = sessions.get(id).ok_or(ManagerError::NotFound)?.page.clone();
                 let url = old.url().await.unwrap_or_default();
                 let state = old.export_state().await.ok();
                 let before = self.rss_of(target).await;
-                let page: Arc<dyn PageDriver> = Arc::from(host.new_page(state.as_ref()).await.map_err(drv)?);
+                let page: Arc<dyn PageDriver> =
+                    Arc::from(host.new_page(state.as_ref()).await.map_err(drv)?);
                 let net = sessions.get(id).ok_or(ManagerError::NotFound)?.net.clone();
                 if target != Engine::Fetch {
                     let ruled = !net.is_empty();
@@ -993,8 +2330,20 @@ impl Manager {
                 s.engine = target;
                 s.cost = cost;
                 s.last_activity = util::unix_now();
-                s.audit.record(actor, "escalate", format!("{} -> {}: {}", engine.name(), target.name(), reason.unwrap_or("person takeover")), "ok");
-                let _ = s.events.send(json!({"type": "escalated", "from": engine.name(), "to": target.name()}));
+                s.audit.record(
+                    actor,
+                    "escalate",
+                    format!(
+                        "{} -> {}: {}",
+                        engine.name(),
+                        target.name(),
+                        reason.unwrap_or("person takeover")
+                    ),
+                    "ok",
+                );
+                let _ = s
+                    .events
+                    .send(json!({"type": "escalated", "from": engine.name(), "to": target.name()}));
                 let _ = old.close().await;
                 Ok(Some(self.view(s, Caller::Agent).await))
             }
@@ -1011,11 +2360,28 @@ mod tests {
     #[test]
     fn the_reason_an_engine_is_unreachable_never_carries_the_drivers_own_text() {
         let raw = "ws://10.89.0.7:9222/devtools/browser/3f1c: HTTP error: 403 Forbidden";
-        assert_eq!(unreachable_why(&Error::Connect(raw.into())), "it refused the control plane");
-        assert_eq!(unreachable_why(&Error::Connect("tcp connect error: periscope-chromium:9222".into())), "it could not be connected to");
-        assert_eq!(unreachable_why(&Error::Timeout(raw.into())), "it did not answer in time");
+        assert_eq!(
+            unreachable_why(&Error::Connect(raw.into())),
+            "it refused the control plane"
+        );
+        assert_eq!(
+            unreachable_why(&Error::Connect(
+                "tcp connect error: periscope-chromium:9222".into()
+            )),
+            "it could not be connected to"
+        );
+        assert_eq!(
+            unreachable_why(&Error::Timeout(raw.into())),
+            "it did not answer in time"
+        );
         assert_eq!(unreachable_why(&Error::Closed), "it closed the connection");
-        let note = degraded_note(&[format!("chromium is unreachable: {}", unreachable_why(&Error::Connect(raw.into())))]);
-        assert!(!note.contains("10.89") && !note.contains("devtools") && !note.contains("://"), "{note}");
+        let note = degraded_note(&[format!(
+            "chromium is unreachable: {}",
+            unreachable_why(&Error::Connect(raw.into()))
+        )]);
+        assert!(
+            !note.contains("10.89") && !note.contains("devtools") && !note.contains("://"),
+            "{note}"
+        );
     }
 }

@@ -53,7 +53,11 @@ pub struct ProfileStore {
 }
 
 pub fn valid_name(name: &str) -> bool {
-    !name.is_empty() && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 impl ProfileStore {
@@ -61,18 +65,33 @@ impl ProfileStore {
     pub fn new(data_dir: impl Into<PathBuf>, key: Option<&str>) -> Self {
         let identity = key.and_then(|k| k.trim().parse::<Identity>().ok());
         let base = data_dir.into();
-        ProfileStore { dir: base.join("profiles"), base, person: crate::people::BUILT_IN.into(), identity: identity.map(Arc::new) }
+        ProfileStore {
+            dir: base.join("profiles"),
+            base,
+            person: crate::people::BUILT_IN.into(),
+            identity: identity.map(Arc::new),
+        }
     }
 
     pub fn with_identity(data_dir: impl Into<PathBuf>, identity: Identity) -> Self {
         let base = data_dir.into();
-        ProfileStore { dir: base.join("profiles"), base, person: crate::people::BUILT_IN.into(), identity: Some(Arc::new(identity)) }
+        ProfileStore {
+            dir: base.join("profiles"),
+            base,
+            person: crate::people::BUILT_IN.into(),
+            identity: Some(Arc::new(identity)),
+        }
     }
 
     /// The store of one person: their own directory under the person's data root, the same key. Every
     /// caller-facing profile call goes through this, so a name can only ever resolve inside the caller's directory.
     pub fn scoped(&self, person: &str) -> ProfileStore {
-        ProfileStore { base: self.base.clone(), dir: crate::people::data_root(&self.base, person).join("profiles"), person: person.into(), identity: self.identity.clone() }
+        ProfileStore {
+            base: self.base.clone(),
+            dir: crate::people::data_root(&self.base, person).join("profiles"),
+            person: person.into(),
+            identity: self.identity.clone(),
+        }
     }
 
     pub fn is_configured(&self) -> bool {
@@ -89,9 +108,17 @@ impl ProfileStore {
     pub fn save(&self, name: &str, state: &StorageState) -> Result<(), ProfileError> {
         let path = self.path(name)?;
         let id: &Identity = self.identity.as_deref().ok_or(ProfileError::NoKey)?;
-        let plain = serde_json::to_vec(&Envelope { format: FORMAT, name: name.into(), person: self.person.clone(), state: state.clone() }).map_err(|e| ProfileError::Io(e.to_string()))?;
+        let plain = serde_json::to_vec(&Envelope {
+            format: FORMAT,
+            name: name.into(),
+            person: self.person.clone(),
+            state: state.clone(),
+        })
+        .map_err(|e| ProfileError::Io(e.to_string()))?;
         let recipient = id.to_public();
-        let enc = age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient)).map_err(|e| ProfileError::Io(e.to_string()))?;
+        let enc =
+            age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
+                .map_err(|e| ProfileError::Io(e.to_string()))?;
         let mut out = Vec::new();
         let mut w = enc.wrap_output(&mut out).map_err(io)?;
         w.write_all(&plain).map_err(io)?;
@@ -105,14 +132,24 @@ impl ProfileStore {
     pub fn load(&self, name: &str) -> Result<StorageState, ProfileError> {
         let path = self.path(name)?;
         let id: &Identity = self.identity.as_deref().ok_or(ProfileError::NoKey)?;
-        let bytes = std::fs::read(&path).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { ProfileError::NotFound } else { io(e) })?;
+        let bytes = std::fs::read(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ProfileError::NotFound
+            } else {
+                io(e)
+            }
+        })?;
         let dec = age::Decryptor::new(&bytes[..]).map_err(|_| ProfileError::Tampered)?;
-        let mut r = dec.decrypt(std::iter::once(id as &dyn age::Identity)).map_err(|_| ProfileError::Tampered)?;
+        let mut r = dec
+            .decrypt(std::iter::once(id as &dyn age::Identity))
+            .map_err(|_| ProfileError::Tampered)?;
         let mut plain = Vec::new();
-        r.read_to_end(&mut plain).map_err(|_| ProfileError::Tampered)?;
+        r.read_to_end(&mut plain)
+            .map_err(|_| ProfileError::Tampered)?;
         let env: Envelope = serde_json::from_slice(&plain).map_err(|_| ProfileError::Tampered)?;
         // A file renamed to another profile's name, or copied from another person's directory, must not load.
-        let bound = (env.format == FORMAT && env.person == self.person) || (env.format == FORMAT_UNBOUND && self.person == crate::people::BUILT_IN);
+        let bound = (env.format == FORMAT && env.person == self.person)
+            || (env.format == FORMAT_UNBOUND && self.person == crate::people::BUILT_IN);
         if !bound || env.name != name {
             return Err(ProfileError::Tampered);
         }
@@ -128,19 +165,36 @@ impl ProfileStore {
         };
         for ent in rd.flatten() {
             let fname = ent.file_name().to_string_lossy().into_owned();
-            let Some(name) = fname.strip_suffix(".age") else { continue };
+            let Some(name) = fname.strip_suffix(".age") else {
+                continue;
+            };
             if !valid_name(name) {
                 continue;
             }
-            let secs = ent.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
-            out.push(ProfileInfo { name: name.into(), created_at: iso_from_unix(secs) });
+            let secs = ent
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            out.push(ProfileInfo {
+                name: name.into(),
+                created_at: iso_from_unix(secs),
+            });
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
 
     pub fn delete(&self, name: &str) -> Result<(), ProfileError> {
-        std::fs::remove_file(self.path(name)?).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { ProfileError::NotFound } else { io(e) })
+        std::fs::remove_file(self.path(name)?).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ProfileError::NotFound
+            } else {
+                io(e)
+            }
+        })
     }
 }
 
@@ -160,7 +214,16 @@ mod tests {
 
     fn state() -> StorageState {
         StorageState {
-            cookies: vec![Cookie { name: "sid".into(), value: "SECRET-VALUE".into(), domain: "a.test".into(), path: "/".into(), expires: None, http_only: true, secure: true, same_site: None }],
+            cookies: vec![Cookie {
+                name: "sid".into(),
+                value: "SECRET-VALUE".into(),
+                domain: "a.test".into(),
+                path: "/".into(),
+                expires: None,
+                http_only: true,
+                secure: true,
+                same_site: None,
+            }],
             origins: vec![],
         }
     }
@@ -172,7 +235,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = ProfileStore::new(dir.path(), Some(&generate_key()));
         s.save("work", &state()).unwrap();
-        let mode = |p: std::path::PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let mode =
+            |p: std::path::PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(dir.path().join("profiles/work.age")), 0o600);
         assert_eq!(mode(dir.path().join("profiles")), 0o700);
     }
@@ -211,12 +275,23 @@ mod tests {
         let s = ProfileStore::new(dir.path(), Some(&generate_key()));
         s.scoped("anna").save("bank", &state()).unwrap();
         std::fs::create_dir_all(dir.path().join("people/bob/profiles")).unwrap();
-        std::fs::copy(dir.path().join("people/anna/profiles/bank.age"), dir.path().join("people/bob/profiles/bank.age")).unwrap();
-        assert!(matches!(s.scoped("bob").load("bank"), Err(ProfileError::Tampered)));
+        std::fs::copy(
+            dir.path().join("people/anna/profiles/bank.age"),
+            dir.path().join("people/bob/profiles/bank.age"),
+        )
+        .unwrap();
+        assert!(matches!(
+            s.scoped("bob").load("bank"),
+            Err(ProfileError::Tampered)
+        ));
         assert!(s.scoped("anna").load("bank").is_ok());
         // The built-in person's store does not take another person's file either.
         std::fs::create_dir_all(dir.path().join("profiles")).unwrap();
-        std::fs::copy(dir.path().join("people/anna/profiles/bank.age"), dir.path().join("profiles/bank.age")).unwrap();
+        std::fs::copy(
+            dir.path().join("people/anna/profiles/bank.age"),
+            dir.path().join("profiles/bank.age"),
+        )
+        .unwrap();
         assert!(matches!(s.load("bank"), Err(ProfileError::Tampered)));
     }
 
@@ -226,7 +301,11 @@ mod tests {
         let key = generate_key();
         let s = ProfileStore::new(dir.path(), Some(&key));
         s.save("a", &state()).unwrap();
-        std::fs::copy(dir.path().join("profiles/a.age"), dir.path().join("profiles/b.age")).unwrap();
+        std::fs::copy(
+            dir.path().join("profiles/a.age"),
+            dir.path().join("profiles/b.age"),
+        )
+        .unwrap();
         assert!(matches!(s.load("b"), Err(ProfileError::Tampered)));
         let other = ProfileStore::new(dir.path(), Some(&generate_key()));
         assert!(matches!(other.load("a"), Err(ProfileError::Tampered)));
@@ -237,7 +316,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = ProfileStore::new(dir.path(), Some(&generate_key()));
         for bad in ["", ".x", "a/b", "..", "a b"] {
-            assert!(matches!(s.save(bad, &state()), Err(ProfileError::BadName)), "{bad}");
+            assert!(
+                matches!(s.save(bad, &state()), Err(ProfileError::BadName)),
+                "{bad}"
+            );
         }
         let none = ProfileStore::new(dir.path(), None);
         assert!(!none.is_configured());

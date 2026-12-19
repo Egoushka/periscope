@@ -44,7 +44,7 @@ impl Page {
 
     /// Runs one engine call until it settles or `deadline` passes. `build` makes the expression for a fresh token.
     /// A call that waits is cancelled by token when the deadline wins, so the page stops watching.
-    pub(crate) async fn call_script(&self, deadline: Instant, waits: bool, build: &dyn Fn(&str) -> String) -> Result<Settled> {
+    pub(crate) async fn call_script(&self, deadline: Instant, waits: bool, build: &(dyn Fn(&str) -> String + Sync)) -> Result<Settled> {
         let slack = self.inner.cfg.timeouts.longest();
         loop {
             let now = Instant::now();

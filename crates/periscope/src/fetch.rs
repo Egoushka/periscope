@@ -1,5 +1,6 @@
 //! Tier 0: plain HTTP plus a small HTML-to-text pass. No JavaScript, reading only.
-use crate::netpolicy::{is_public_ip, NetGuard};
+use crate::netpolicy::{NetGuard, system_resolver};
+use hickory_resolver::TokioResolver;
 use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
@@ -15,16 +16,31 @@ pub fn wrap_untrusted(text: &str) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
-    Heading { level: u8, text: String },
+    Heading {
+        level: u8,
+        text: String,
+    },
     Text(String),
-    Link { reference: String, text: String, href: String },
-    Control { reference: String, role: String, name: String, input_type: Option<String> },
+    Link {
+        reference: String,
+        text: String,
+        href: String,
+    },
+    Control {
+        reference: String,
+        role: String,
+        name: String,
+        input_type: Option<String>,
+    },
 }
 
 #[derive(Debug)]
 enum Tok {
     Text(String),
-    Open { name: String, attrs: Vec<(String, String)> },
+    Open {
+        name: String,
+        attrs: Vec<(String, String)>,
+    },
     Close(String),
 }
 
@@ -38,7 +54,10 @@ fn decode_entities(s: &str) -> String {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
         // Bytes, not str: a 12-byte cut can land inside a multi-byte character.
-        let Some(end) = rest.as_bytes()[..rest.len().min(12)].iter().position(|b| *b == b';') else {
+        let Some(end) = rest.as_bytes()[..rest.len().min(12)]
+            .iter()
+            .position(|b| *b == b';')
+        else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -53,7 +72,11 @@ fn decode_entities(s: &str) -> String {
             "nbsp" => Some(' '),
             _ => ent
                 .strip_prefix('#')
-                .and_then(|n| n.strip_prefix(['x', 'X']).map(|h| u32::from_str_radix(h, 16).ok()).unwrap_or_else(|| n.parse().ok()))
+                .and_then(|n| {
+                    n.strip_prefix(['x', 'X'])
+                        .map(|h| u32::from_str_radix(h, 16).ok())
+                        .unwrap_or_else(|| n.parse().ok())
+                })
                 .and_then(char::from_u32),
         };
         match rep {
@@ -101,7 +124,6 @@ fn tokenize(html: &str) -> Vec<Tok> {
         push_text(&mut toks, text_start, i);
         let Some(end) = find_tag_end(rest) else {
             text_start = b.len();
-            i = b.len();
             break;
         };
         let inner = &rest[1..end];
@@ -115,11 +137,16 @@ fn tokenize(html: &str) -> Vec<Tok> {
             continue;
         }
         let inner = inner.trim_end_matches('/');
-        let name_end = inner.find(|c: char| c.is_whitespace()).unwrap_or(inner.len());
+        let name_end = inner
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(inner.len());
         let name = inner[..name_end].to_ascii_lowercase();
         let attrs = parse_attrs(&inner[name_end..]);
         let raw = matches!(name.as_str(), "script" | "style");
-        toks.push(Tok::Open { name: name.clone(), attrs });
+        toks.push(Tok::Open {
+            name: name.clone(),
+            attrs,
+        });
         if raw {
             let close = format!("</{name}");
             let lower = html[i..].to_ascii_lowercase();
@@ -195,7 +222,11 @@ fn parse_attrs(s: &str) -> Vec<(String, String)> {
 }
 
 fn attr<'a>(attrs: &'a [(String, String)], k: &str) -> Option<&'a str> {
-    attrs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()).filter(|v| !v.trim().is_empty())
+    attrs
+        .iter()
+        .find(|(n, _)| n == k)
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.trim().is_empty())
 }
 
 fn squash(s: &str) -> String {
@@ -204,8 +235,14 @@ fn squash(s: &str) -> String {
 
 enum Coll {
     Heading(u8),
-    Link { href: String, label: Option<String> },
-    Button { label: Option<String>, input_type: String },
+    Link {
+        href: String,
+        label: Option<String>,
+    },
+    Button {
+        label: Option<String>,
+        input_type: String,
+    },
     Title,
 }
 
@@ -233,7 +270,9 @@ impl Builder<'_> {
     }
 
     fn finish_coll(&mut self) {
-        let Some((c, raw)) = self.coll.take() else { return };
+        let Some((c, raw)) = self.coll.take() else {
+            return;
+        };
         let text = squash(&raw);
         match c {
             // The document title is the first one. A later `<title>` sits inside an inline SVG and labels a picture.
@@ -249,14 +288,31 @@ impl Builder<'_> {
                 }
             }
             Coll::Link { href, label } => {
-                let text = if text.is_empty() { label.unwrap_or_default() } else { text };
+                let text = if text.is_empty() {
+                    label.unwrap_or_default()
+                } else {
+                    text
+                };
                 let reference = self.next_ref();
-                self.items.push(Item::Link { reference, text, href });
+                self.items.push(Item::Link {
+                    reference,
+                    text,
+                    href,
+                });
             }
             Coll::Button { label, input_type } => {
-                let name = if text.is_empty() { label.unwrap_or_default() } else { text };
+                let name = if text.is_empty() {
+                    label.unwrap_or_default()
+                } else {
+                    text
+                };
                 let reference = self.next_ref();
-                self.items.push(Item::Control { reference, role: "button".into(), name, input_type: Some(input_type) });
+                self.items.push(Item::Control {
+                    reference,
+                    role: "button".into(),
+                    name,
+                    input_type: Some(input_type),
+                });
             }
         }
     }
@@ -264,14 +320,50 @@ impl Builder<'_> {
     fn control(&mut self, role: &str, name: String, input_type: Option<String>) {
         self.flush_text();
         let reference = self.next_ref();
-        self.items.push(Item::Control { reference, role: role.into(), name, input_type });
+        self.items.push(Item::Control {
+            reference,
+            role: role.into(),
+            name,
+            input_type,
+        });
     }
 }
 
-const BLOCKS: &[&str] = &["p", "div", "li", "ul", "ol", "br", "tr", "table", "section", "article", "header", "footer", "nav", "main", "form", "hr", "aside", "pre", "blockquote", "dl", "dt", "dd"];
+const BLOCKS: &[&str] = &[
+    "p",
+    "div",
+    "li",
+    "ul",
+    "ol",
+    "br",
+    "tr",
+    "table",
+    "section",
+    "article",
+    "header",
+    "footer",
+    "nav",
+    "main",
+    "form",
+    "hr",
+    "aside",
+    "pre",
+    "blockquote",
+    "dl",
+    "dt",
+    "dd",
+];
 
 pub fn parse_html(html: &str, base: &Url) -> (String, Vec<Item>) {
-    let mut b = Builder { base, items: vec![], title: String::new(), titled: false, buf: String::new(), coll: None, counter: 0 };
+    let mut b = Builder {
+        base,
+        items: vec![],
+        title: String::new(),
+        titled: false,
+        buf: String::new(),
+        coll: None,
+        counter: 0,
+    };
     let mut skip_until: Option<String> = None;
     for tok in tokenize(html) {
         if let Some(s) = &skip_until {
@@ -297,23 +389,47 @@ pub fn parse_html(html: &str, base: &Url) -> (String, Vec<Item>) {
                 }
                 "a" if b.coll.is_none() => {
                     b.flush_text();
-                    let href = attr(&attrs, "href").and_then(|h| b.base.join(h).ok()).map(|u| u.to_string());
+                    let href = attr(&attrs, "href")
+                        .and_then(|h| b.base.join(h).ok())
+                        .map(|u| u.to_string());
                     match href {
-                        Some(href) => b.coll = Some((Coll::Link { href, label: attr(&attrs, "aria-label").or(attr(&attrs, "title")).map(String::from) }, String::new())),
+                        Some(href) => {
+                            b.coll = Some((
+                                Coll::Link {
+                                    href,
+                                    label: attr(&attrs, "aria-label")
+                                        .or(attr(&attrs, "title"))
+                                        .map(String::from),
+                                },
+                                String::new(),
+                            ))
+                        }
                         None => {}
                     }
                 }
                 "button" if b.coll.is_none() => {
                     b.flush_text();
-                    let label = attr(&attrs, "aria-label").or(attr(&attrs, "title")).or(attr(&attrs, "name")).map(String::from);
-                    let input_type = attr(&attrs, "type").unwrap_or("submit").to_ascii_lowercase();
+                    let label = attr(&attrs, "aria-label")
+                        .or(attr(&attrs, "title"))
+                        .or(attr(&attrs, "name"))
+                        .map(String::from);
+                    let input_type = attr(&attrs, "type")
+                        .unwrap_or("submit")
+                        .to_ascii_lowercase();
                     b.coll = Some((Coll::Button { label, input_type }, String::new()));
                 }
                 "input" => {
                     let ty = attr(&attrs, "type").unwrap_or("text").to_ascii_lowercase();
                     if ty != "hidden" {
                         let is_btn = matches!(ty.as_str(), "submit" | "button" | "reset" | "image");
-                        let name = if is_btn { attr(&attrs, "value").or(attr(&attrs, "aria-label")) } else { attr(&attrs, "aria-label").or(attr(&attrs, "placeholder")).or(attr(&attrs, "name")).or(attr(&attrs, "id")) };
+                        let name = if is_btn {
+                            attr(&attrs, "value").or(attr(&attrs, "aria-label"))
+                        } else {
+                            attr(&attrs, "aria-label")
+                                .or(attr(&attrs, "placeholder"))
+                                .or(attr(&attrs, "name"))
+                                .or(attr(&attrs, "id"))
+                        };
                         let role = match ty.as_str() {
                             "checkbox" => "checkbox",
                             "radio" => "radio",
@@ -324,12 +440,19 @@ pub fn parse_html(html: &str, base: &Url) -> (String, Vec<Item>) {
                     }
                 }
                 "textarea" => {
-                    let name = attr(&attrs, "aria-label").or(attr(&attrs, "placeholder")).or(attr(&attrs, "name")).unwrap_or("").to_string();
+                    let name = attr(&attrs, "aria-label")
+                        .or(attr(&attrs, "placeholder"))
+                        .or(attr(&attrs, "name"))
+                        .unwrap_or("")
+                        .to_string();
                     b.control("textbox", name, None);
                     skip_until = Some("textarea".into());
                 }
                 "select" => {
-                    let name = attr(&attrs, "aria-label").or(attr(&attrs, "name")).unwrap_or("").to_string();
+                    let name = attr(&attrs, "aria-label")
+                        .or(attr(&attrs, "name"))
+                        .unwrap_or("")
+                        .to_string();
                     b.control("combobox", name, None);
                     skip_until = Some("select".into());
                 }
@@ -337,7 +460,16 @@ pub fn parse_html(html: &str, base: &Url) -> (String, Vec<Item>) {
                 _ => {}
             },
             Tok::Close(name) => {
-                let closes = matches!((&b.coll, name.as_str()), (Some((Coll::Title, _)), "title") | (Some((Coll::Heading(_), _)), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") | (Some((Coll::Link { .. }, _)), "a") | (Some((Coll::Button { .. }, _)), "button"));
+                let closes = matches!(
+                    (&b.coll, name.as_str()),
+                    (Some((Coll::Title, _)), "title")
+                        | (
+                            Some((Coll::Heading(_), _)),
+                            "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                        )
+                        | (Some((Coll::Link { .. }, _)), "a")
+                        | (Some((Coll::Button { .. }, _)), "button")
+                );
                 if closes {
                     b.finish_coll();
                 } else if b.coll.is_none() && BLOCKS.contains(&name.as_str()) {
@@ -356,10 +488,21 @@ pub fn render(url: &str, title: &str, items: &[Item]) -> String {
     let mut out = format!("page {}\ntitle {title}\n", crate::safety::redact_url(url));
     for it in items {
         match it {
-            Item::Heading { level, text } => out.push_str(&format!("{} {text}\n", "#".repeat(*level as usize))),
+            Item::Heading { level, text } => {
+                out.push_str(&format!("{} {text}\n", "#".repeat(*level as usize)))
+            }
             Item::Text(t) => out.push_str(&format!("{t}\n")),
-            Item::Link { reference, text, href } => out.push_str(&format!("- link \"{text}\" [ref={reference}] -> {href}\n")),
-            Item::Control { reference, role, name, input_type } => {
+            Item::Link {
+                reference,
+                text,
+                href,
+            } => out.push_str(&format!("- link \"{text}\" [ref={reference}] -> {href}\n")),
+            Item::Control {
+                reference,
+                role,
+                name,
+                input_type,
+            } => {
                 out.push_str(&format!("- {role} \"{name}\" [ref={reference}]"));
                 if let Some(t) = input_type {
                     out.push_str(&format!(" [type={t}]"));
@@ -387,7 +530,9 @@ pub enum FetchError {
     NoPage,
     #[error("no element {0} on this page")]
     NoRef(String),
-    #[error("this session is on the fetch tier (plain HTTP, no JavaScript): it follows links but cannot press or fill a {0}. Open a session on a browser engine (engine chromium) for that")]
+    #[error(
+        "this session is on the fetch tier (plain HTTP, no JavaScript): it follows links but cannot press or fill a {0}. Open a session on a browser engine (engine chromium) for that"
+    )]
     ReadOnly(String),
     #[error("nothing to go back to")]
     NoHistory,
@@ -423,14 +568,22 @@ pub struct FetchLimits {
 
 impl Default for FetchLimits {
     fn default() -> Self {
-        FetchLimits { timeout: Duration::from_secs(DEFAULT_FETCH_TIMEOUT_SECS), max_body: DEFAULT_FETCH_MAX_BODY_BYTES }
+        FetchLimits {
+            timeout: Duration::from_secs(DEFAULT_FETCH_TIMEOUT_SECS),
+            max_body: DEFAULT_FETCH_MAX_BODY_BYTES,
+        }
     }
 }
 
 impl FetchLimits {
     /// `PERISCOPE_FETCH_TIMEOUT_SECS`, `PERISCOPE_FETCH_MAX_BODY_BYTES`.
     pub fn from_env() -> Self {
-        let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| *n > 0);
+        let num = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|n| *n > 0)
+        };
         let d = Self::default();
         FetchLimits {
             timeout: num("PERISCOPE_FETCH_TIMEOUT_SECS").map_or(d.timeout, Duration::from_secs),
@@ -441,19 +594,25 @@ impl FetchLimits {
 
 /// Resolves once, refuses if any address is non-public, and hands that same list to the connection,
 /// so a second lookup cannot swap the address (DNS rebinding). Runs for every redirect hop too.
-struct GuardedResolver(NetGuard);
+struct GuardedResolver {
+    guard: NetGuard,
+    resolver: TokioResolver,
+}
 
 impl reqwest::dns::Resolve for GuardedResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let guard = self.0.clone();
+        let guard = self.guard.clone();
+        let resolver = self.resolver.clone();
         Box::pin(async move {
             let host = name.as_str().to_string();
-            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            if !guard.exempt_name(&host) {
-                if addrs.iter().any(|a| !is_public_ip(a.ip())) {
-                    return Err("the name resolves to a non-public address".into());
-                }
-            }
+            let ips = guard
+                .resolve_checked(&host, &resolver)
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+            let addrs: Vec<std::net::SocketAddr> = ips
+                .into_iter()
+                .map(|ip| std::net::SocketAddr::new(ip, 0))
+                .collect();
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
     }
@@ -480,7 +639,7 @@ impl FetchPage {
     }
 
     pub fn with_config(guard: NetGuard, limits: FetchLimits) -> Self {
-        let g = guard.clone();
+        let guard_for_client = guard.clone();
         let redirects = reqwest::redirect::Policy::custom(move |a| {
             if a.previous().len() >= MAX_REDIRECTS {
                 return a.error("too many redirects");
@@ -488,21 +647,31 @@ impl FetchPage {
             if !matches!(a.url().scheme(), "http" | "https") {
                 return a.error("redirect to a non-http(s) scheme");
             }
-            match g.check_request(a.url().as_str()) {
+            match guard_for_client.check_request(a.url().as_str()) {
                 Ok(()) => a.follow(),
                 Err(e) => a.error(e),
             }
         });
+        let resolver = system_resolver().expect("system resolver");
         let client = reqwest::Client::builder()
             .user_agent("periscope-fetch/0.1")
             // A proxy would resolve the target name itself and skip the resolver check below.
             .no_proxy()
-            .dns_resolver(Arc::new(GuardedResolver(guard.clone())))
+            .dns_resolver(Arc::new(GuardedResolver {
+                guard: guard.clone(),
+                resolver,
+            }))
             .redirect(redirects)
             .timeout(limits.timeout)
             .build()
             .expect("reqwest client");
-        FetchPage { client, guard, limits, current: None, history: vec![] }
+        FetchPage {
+            client,
+            guard,
+            limits,
+            current: None,
+            history: vec![],
+        }
     }
 
     pub fn url(&self) -> Option<&str> {
@@ -514,27 +683,53 @@ impl FetchPage {
         if !matches!(u.scheme(), "http" | "https") {
             return Err(FetchError::Scheme);
         }
-        self.guard.check_request(u.as_str()).map_err(FetchError::Refused)?;
-        let mut resp = self.client.get(u).send().await.map_err(|e| FetchError::Http(error_chain(&e.without_url())))?;
+        self.guard
+            .check_request(u.as_str())
+            .map_err(FetchError::Refused)?;
+        let mut resp = self
+            .client
+            .get(u)
+            .send()
+            .await
+            .map_err(|e| FetchError::Http(error_chain(&e.without_url())))?;
         if resp.status().is_redirection() && resp.headers().contains_key("location") {
-            return Err(FetchError::Refused("redirect to an unsupported target".into()));
+            return Err(FetchError::Refused(
+                "redirect to an unsupported target".into(),
+            ));
         }
         let max = self.limits.max_body;
         if resp.content_length().is_some_and(|n| n > max as u64) {
             return Err(FetchError::TooLarge(max));
         }
         let final_url = resp.url().clone();
-        let is_html = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).map(|c| c.contains("html")).unwrap_or(true);
+        let is_html = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(|c| c.contains("html"))
+            .unwrap_or(true);
         let mut bytes = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|e| FetchError::Http(error_chain(&e.without_url())))? {
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| FetchError::Http(error_chain(&e.without_url())))?
+        {
             if bytes.len() + chunk.len() > max {
                 return Err(FetchError::TooLarge(max));
             }
             bytes.extend_from_slice(&chunk);
         }
         let body = String::from_utf8_lossy(&bytes).into_owned();
-        let (title, items) = if is_html { parse_html(&body, &final_url) } else { (String::new(), vec![Item::Text(body)]) };
-        self.current = Some(Loaded { url: final_url.to_string(), title, items });
+        let (title, items) = if is_html {
+            parse_html(&body, &final_url)
+        } else {
+            (String::new(), vec![Item::Text(body)])
+        };
+        self.current = Some(Loaded {
+            url: final_url.to_string(),
+            title,
+            items,
+        });
         Ok(())
     }
 
@@ -550,8 +745,12 @@ impl FetchPage {
     pub async fn click(&mut self, reference: &str) -> Result<(), FetchError> {
         let cur = self.current.as_ref().ok_or(FetchError::NoPage)?;
         match cur.items.iter().find_map(|i| match i {
-            Item::Link { reference: r, href, .. } if r == reference => Some(Ok(href.clone())),
-            Item::Control { reference: r, role, .. } if r == reference => Some(Err(role.clone())),
+            Item::Link {
+                reference: r, href, ..
+            } if r == reference => Some(Ok(href.clone())),
+            Item::Control {
+                reference: r, role, ..
+            } if r == reference => Some(Err(role.clone())),
             _ => None,
         }) {
             Some(Ok(href)) => self.goto(&href).await,
@@ -576,18 +775,55 @@ impl FetchPage {
     /// is never seen (issue 26).
     pub fn snapshot(&self) -> periscope_driver::Snapshot {
         use periscope_driver::Node;
-        let Some(c) = self.current.as_ref() else { return Default::default() };
+        let Some(c) = self.current.as_ref() else {
+            return Default::default();
+        };
         let nodes = c
             .items
             .iter()
             .map(|i| match i {
-                Item::Heading { level, text } => Node { role: "heading".into(), name: text.clone(), level: Some(u32::from(*level)), ..Default::default() },
-                Item::Text(t) => Node { role: "text".into(), name: t.clone(), ..Default::default() },
-                Item::Link { reference, text, href } => Node { reference: Some(reference.clone()), role: "link".into(), name: text.clone(), tag: "a".into(), href: Some(href.clone()), ..Default::default() },
-                Item::Control { reference, role, name, input_type } => Node { reference: Some(reference.clone()), role: role.clone(), name: name.clone(), input_type: input_type.clone(), ..Default::default() },
+                Item::Heading { level, text } => Node {
+                    role: "heading".into(),
+                    name: text.clone(),
+                    level: Some(u32::from(*level)),
+                    ..Default::default()
+                },
+                Item::Text(t) => Node {
+                    role: "text".into(),
+                    name: t.clone(),
+                    ..Default::default()
+                },
+                Item::Link {
+                    reference,
+                    text,
+                    href,
+                } => Node {
+                    reference: Some(reference.clone()),
+                    role: "link".into(),
+                    name: text.clone(),
+                    tag: "a".into(),
+                    href: Some(href.clone()),
+                    ..Default::default()
+                },
+                Item::Control {
+                    reference,
+                    role,
+                    name,
+                    input_type,
+                } => Node {
+                    reference: Some(reference.clone()),
+                    role: role.clone(),
+                    name: name.clone(),
+                    input_type: input_type.clone(),
+                    ..Default::default()
+                },
             })
             .collect();
-        periscope_driver::Snapshot { url: c.url.clone(), title: c.title.clone(), nodes }
+        periscope_driver::Snapshot {
+            url: c.url.clone(),
+            title: c.title.clone(),
+            nodes,
+        }
     }
 }
 
@@ -615,22 +851,51 @@ pub(crate) mod tests {
     fn extracts_text_links_controls() {
         let (title, items) = parsed();
         assert_eq!(title, "Hi & bye");
-        assert!(items.contains(&Item::Heading { level: 1, text: "Welcome".into() }));
+        assert!(items.contains(&Item::Heading {
+            level: 1,
+            text: "Welcome".into()
+        }));
         assert!(items.contains(&Item::Text("Some bold text <here> A".into())));
-        assert!(items.contains(&Item::Link { reference: "e1".into(), text: "Next page".into(), href: "https://ex.test/next?a=1&b=2".into() }));
+        assert!(items.contains(&Item::Link {
+            reference: "e1".into(),
+            text: "Next page".into(),
+            href: "https://ex.test/next?a=1&b=2".into()
+        }));
         assert!(items.iter().any(|i| matches!(i, Item::Control { name, input_type: Some(t), .. } if name == "Your email" && t == "email")));
-        assert!(items.iter().any(|i| matches!(i, Item::Control { name, role, .. } if name == "Go" && role == "button")));
-        assert!(items.iter().any(|i| matches!(i, Item::Control { name, role, .. } if name == "Send" && role == "button")));
-        assert!(items.iter().any(|i| matches!(i, Item::Control { role, .. } if role == "combobox")));
+        assert!(items.iter().any(
+            |i| matches!(i, Item::Control { name, role, .. } if name == "Go" && role == "button")
+        ));
+        assert!(items.iter().any(
+            |i| matches!(i, Item::Control { name, role, .. } if name == "Send" && role == "button")
+        ));
+        assert!(
+            items
+                .iter()
+                .any(|i| matches!(i, Item::Control { role, .. } if role == "combobox"))
+        );
         let all = render("u", &title, &items);
-        assert!(!all.contains("var x") && !all.contains("p{}") && !all.contains("ignored") && !all.contains("hidden") && !all.contains("one"));
+        assert!(
+            !all.contains("var x")
+                && !all.contains("p{}")
+                && !all.contains("ignored")
+                && !all.contains("hidden")
+                && !all.contains("one")
+        );
         assert!(all.contains("no href") && !all.contains("link \"no href"));
     }
 
     #[test]
     fn refs_are_unique_and_stable() {
         let (_, items) = parsed();
-        let refs: Vec<_> = items.iter().filter_map(|i| match i { Item::Link { reference, .. } | Item::Control { reference, .. } => Some(reference.clone()), _ => None }).collect();
+        let refs: Vec<_> = items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Link { reference, .. } | Item::Control { reference, .. } => {
+                    Some(reference.clone())
+                }
+                _ => None,
+            })
+            .collect();
         let mut d = refs.clone();
         d.sort();
         d.dedup();
@@ -647,7 +912,16 @@ pub(crate) mod tests {
     #[test]
     fn malformed_input_does_not_panic() {
         let base = Url::parse("https://a.test/").unwrap();
-        for s in ["<", "<a href=\"x", "<div><<<>>>", "&", "&#xZZ; &amp", "<!-- open", "<script>never closed", "<a href=/x>t"] {
+        for s in [
+            "<",
+            "<a href=\"x",
+            "<div><<<>>>",
+            "&",
+            "&#xZZ; &amp",
+            "<!-- open",
+            "<script>never closed",
+            "<a href=/x>t",
+        ] {
             let _ = parse_html(s, &base);
         }
     }
@@ -665,8 +939,15 @@ pub(crate) mod tests {
                     let n = s.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]).to_string();
                     let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
-                    let body = routes.iter().find(|(p, _)| *p == path).map(|(_, b)| b.clone()).unwrap_or_default();
-                    let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                    let body = routes
+                        .iter()
+                        .find(|(p, _)| *p == path)
+                        .map(|(_, b)| b.clone())
+                        .unwrap_or_default();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
                     let _ = s.write_all(resp.as_bytes()).await;
                 });
             }
@@ -678,34 +959,68 @@ pub(crate) mod tests {
     #[test]
     fn the_document_title_is_the_first_title_not_a_later_svg_label() {
         let base = Url::parse("https://example.test/").unwrap();
-        let (title, items) = parse_html("<html><head><title>Search results</title></head><body><p>Hello</p><svg><title>frameless image layout</title></svg></body></html>", &base);
+        let (title, items) = parse_html(
+            "<html><head><title>Search results</title></head><body><p>Hello</p><svg><title>frameless image layout</title></svg></body></html>",
+            &base,
+        );
         assert_eq!(title, "Search results");
-        assert!(items.iter().any(|i| matches!(i, Item::Text(t) if t == "Hello")));
+        assert!(
+            items
+                .iter()
+                .any(|i| matches!(i, Item::Text(t) if t == "Hello"))
+        );
     }
 
     /// Issue 26: the node tree carries the refs and the text the rendered snapshot shows.
     #[tokio::test]
     async fn the_node_tree_has_the_refs_and_text_the_rendered_snapshot_shows() {
         let base = serve(vec![("/", "<title>One</title><h1>Top</h1><p>Wikipedia is here</p><a href=\"/two\">go</a><input name=q>".into())]).await;
-        let mut p = FetchPage::with_config(NetGuard::default().with_exempt("127.0.0.1"), FetchLimits::default());
+        let mut p = FetchPage::with_config(
+            NetGuard::default().with_exempt("127.0.0.1"),
+            FetchLimits::default(),
+        );
         assert!(p.snapshot().nodes.is_empty());
         p.goto(&format!("{base}/")).await.unwrap();
         let (shown, tree) = (p.snapshot_text().unwrap(), p.snapshot());
         assert_eq!(tree.title, "One");
         for n in tree.nodes.iter().filter_map(|n| n.reference.as_deref()) {
-            assert!(shown.contains(&format!("[ref={n}]")), "{n} is in the tree and not in {shown}");
+            assert!(
+                shown.contains(&format!("[ref={n}]")),
+                "{n} is in the tree and not in {shown}"
+            );
         }
         let link = tree.find("e1").unwrap();
-        assert_eq!((link.role.as_str(), link.name.as_str(), link.href.as_deref().map(|h| h.ends_with("/two"))), ("link", "go", Some(true)));
+        assert_eq!(
+            (
+                link.role.as_str(),
+                link.name.as_str(),
+                link.href.as_deref().map(|h| h.ends_with("/two"))
+            ),
+            ("link", "go", Some(true))
+        );
         assert!(tree.find("e2").is_some());
         assert!(tree.text().contains("Wikipedia is here"));
-        assert!(tree.nodes.iter().any(|n| n.role == "heading" && n.level == Some(1) && n.name == "Top"));
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|n| n.role == "heading" && n.level == Some(1) && n.name == "Top")
+        );
     }
 
     #[tokio::test]
     async fn navigates_clicks_and_goes_back() {
-        let base = serve(vec![("/", "<title>One</title><a href=\"/two\">go</a><input name=q>".into()), ("/two", "<title>Two</title><h2>Second</h2>".into())]).await;
-        let mut p = FetchPage::with_config(NetGuard::default().with_exempt("127.0.0.1"), FetchLimits::default());
+        let base = serve(vec![
+            (
+                "/",
+                "<title>One</title><a href=\"/two\">go</a><input name=q>".into(),
+            ),
+            ("/two", "<title>Two</title><h2>Second</h2>".into()),
+        ])
+        .await;
+        let mut p = FetchPage::with_config(
+            NetGuard::default().with_exempt("127.0.0.1"),
+            FetchLimits::default(),
+        );
         assert!(matches!(p.snapshot_text(), Err(FetchError::NoPage)));
         p.goto(&format!("{base}/")).await.unwrap();
         assert!(p.snapshot_text().unwrap().contains("title One"));
@@ -716,11 +1031,16 @@ pub(crate) mod tests {
         p.back().await.unwrap();
         assert!(p.snapshot_text().unwrap().contains("title One"));
         assert!(matches!(p.back().await, Err(FetchError::NoHistory)));
-        assert!(matches!(p.goto("file:///etc/passwd").await, Err(FetchError::Scheme)));
+        assert!(matches!(
+            p.goto("file:///etc/passwd").await,
+            Err(FetchError::Scheme)
+        ));
     }
 
     /// Serves `reply(path)` as a raw HTTP response; returns the base URL and a request counter.
-    async fn serve_raw(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    async fn serve_raw(
+        reply: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
@@ -735,7 +1055,9 @@ pub(crate) mod tests {
                     let mut buf = vec![0u8; 4096];
                     let n = s.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                    let _ = s.write_all(reply(req.split_whitespace().nth(1).unwrap_or("/")).as_bytes()).await;
+                    let _ = s
+                        .write_all(reply(req.split_whitespace().nth(1).unwrap_or("/")).as_bytes())
+                        .await;
                 });
             }
         });
@@ -743,7 +1065,10 @@ pub(crate) mod tests {
     }
 
     fn ok(body: &str) -> String {
-        format!("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
     }
 
     #[tokio::test]
@@ -757,16 +1082,26 @@ pub(crate) mod tests {
         unsafe { std::env::remove_var("http_proxy") };
         // A name, not an address: only the resolver check judges it, and a proxy would skip that.
         assert!(p.goto("http://proxied-name.invalid/").await.is_err());
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "the request went through the proxy");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the request went through the proxy"
+        );
     }
 
     #[tokio::test]
     async fn private_target_is_refused_without_a_connection() {
         let (base, hits) = serve_raw(|_| ok("secret")).await;
         let mut p = FetchPage::with_config(NetGuard::default(), FetchLimits::default());
-        assert!(matches!(p.goto(&format!("{base}/")).await, Err(FetchError::Refused(_))));
+        assert!(matches!(
+            p.goto(&format!("{base}/")).await,
+            Err(FetchError::Refused(_))
+        ));
         assert!(p.goto("http://localhost:1/").await.is_err());
-        assert!(matches!(p.goto("http://169.254.169.254/").await, Err(FetchError::Refused(_))));
+        assert!(matches!(
+            p.goto("http://169.254.169.254/").await,
+            Err(FetchError::Refused(_))
+        ));
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
@@ -776,7 +1111,10 @@ pub(crate) mod tests {
         let target = format!("{second}/x");
         let (first, first_hits) = serve_raw(move |_| format!("HTTP/1.1 302 Found\r\nlocation: {target}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")).await;
         let port = first.rsplit(':').next().unwrap();
-        let mut p = FetchPage::with_config(NetGuard::default().with_exempt(&format!("127.0.0.1:{port}")), FetchLimits::default());
+        let mut p = FetchPage::with_config(
+            NetGuard::default().with_exempt(&format!("127.0.0.1:{port}")),
+            FetchLimits::default(),
+        );
         let e = p.goto(&format!("{first}/")).await.unwrap_err();
         assert!(matches!(e, FetchError::Http(_)), "{e}");
         assert_eq!(first_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -786,14 +1124,21 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn redirect_to_another_scheme_is_refused() {
         let (first, _) = serve_raw(|_| "HTTP/1.1 302 Found\r\nlocation: file:///etc/passwd\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()).await;
-        let mut p = FetchPage::with_config(NetGuard::default().with_exempt("127.0.0.1"), FetchLimits::default());
+        let mut p = FetchPage::with_config(
+            NetGuard::default().with_exempt("127.0.0.1"),
+            FetchLimits::default(),
+        );
         assert!(p.goto(&format!("{first}/")).await.is_err());
     }
 
     #[tokio::test]
     async fn non_http_schemes_are_refused() {
         let mut p = FetchPage::with_config(NetGuard::default(), FetchLimits::default());
-        for u in ["file:///etc/passwd", "ftp://example.com/", "data:text/html,x"] {
+        for u in [
+            "file:///etc/passwd",
+            "ftp://example.com/",
+            "data:text/html,x",
+        ] {
             assert!(matches!(p.goto(u).await, Err(FetchError::Scheme)), "{u}");
         }
     }
@@ -801,9 +1146,21 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn oversized_body_is_refused_with_a_clear_error() {
         let (base, _) = serve_raw(|_| ok(&"a".repeat(2000))).await;
-        let mut p = FetchPage::with_config(NetGuard::default().with_exempt("127.0.0.1"), FetchLimits { timeout: Duration::from_secs(5), max_body: 1000 });
-        assert!(matches!(p.goto(&format!("{base}/")).await, Err(FetchError::TooLarge(1000))));
-        let mut p = FetchPage::with_config(NetGuard::default().with_exempt("127.0.0.1"), FetchLimits::default());
+        let mut p = FetchPage::with_config(
+            NetGuard::default().with_exempt("127.0.0.1"),
+            FetchLimits {
+                timeout: Duration::from_secs(5),
+                max_body: 1000,
+            },
+        );
+        assert!(matches!(
+            p.goto(&format!("{base}/")).await,
+            Err(FetchError::TooLarge(1000))
+        ));
+        let mut p = FetchPage::with_config(
+            NetGuard::default().with_exempt("127.0.0.1"),
+            FetchLimits::default(),
+        );
         p.goto(&format!("{base}/")).await.unwrap();
     }
 }

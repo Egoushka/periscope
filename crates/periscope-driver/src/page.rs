@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::browser::BrowserInner;
 use crate::conn::{Event, CLOSED_EVENT};
@@ -28,6 +28,8 @@ struct PageInner {
     target: String,
     session: String,
     state: Arc<Mutex<PageState>>,
+    /// Advances whenever an event changes the page state, waking `wait_network_idle` without polling.
+    net: watch::Sender<u64>,
 }
 
 #[derive(Default)]
@@ -43,16 +45,20 @@ pub(crate) struct PageState {
     pub closed: bool,
     /// URLs the request filter refused, until the owner of the page drains them.
     pub blocked: Vec<String>,
+    /// Child target sessions (workers, out-of-process frames) auto-attached from this page.
+    pub child_sessions: HashSet<String>,
 }
 
 /// Folds one protocol event into the page state. Pure so it can be tested with recorded frames.
 pub(crate) fn apply_event(st: &mut PageState, session: &str, target: &str, ev: &Event, now: Instant) {
     let p = &ev.params;
+    let ours = ev.session_id.as_deref() == Some(session)
+        || ev.session_id.as_deref().is_some_and(|s| st.child_sessions.contains(s));
     match ev.method.as_str() {
         CLOSED_EVENT => st.closed = true,
         "Target.detachedFromTarget" if p["sessionId"] == session => st.closed = true,
         "Target.targetDestroyed" if p["targetId"] == target => st.closed = true,
-        _ if ev.session_id.as_deref() != Some(session) => {}
+        _ if !ours => {}
         "Network.requestWillBeSent" => {
             if !matches!(p["type"].as_str(), Some("WebSocket" | "EventSource")) {
                 if let Some(id) = p["requestId"].as_str() {
@@ -97,6 +103,9 @@ pub(crate) fn apply_event(st: &mut PageState, session: &str, target: &str, ev: &
             st.errors.push(JsError { kind: "log.error".into(), text: e["text"].as_str().unwrap_or("").into(), url: e["url"].as_str().map(str::to_string), line: e["lineNumber"].as_u64().map(|l| l as u32 + 1) });
         }
         "Page.frameNavigated" if p["frame"].get("parentId").is_none() => {
+            // A new document aborts the old document's requests; Chromium may not report each one as failed,
+            // so drop them here or one aborted preload would keep every later `networkidle` from settling.
+            st.inflight.clear();
             st.layout = None;
             st.max_req_dur = Duration::ZERO;
         }
@@ -104,9 +113,12 @@ pub(crate) fn apply_event(st: &mut PageState, session: &str, target: &str, ev: &
     }
 }
 
-/// Quiet period required after the last network activity: twice the slowest observed request, at least 100 ms.
+/// Quiet period required after the last network activity: twice the slowest observed request, bounded.
+/// The old lower bound was 100 ms with no upper bound, so one slow asset made every later `networkidle`
+/// wait seconds long. The upper bound keeps the settle gap a fixed small cost while still catching the
+/// requests a page starts right after a response.
 pub(crate) fn quiet_period(st: &PageState) -> Duration {
-    (st.max_req_dur * 2).max(Duration::from_millis(100))
+    (st.max_req_dur * 2).clamp(Duration::from_millis(50), Duration::from_millis(100))
 }
 
 pub(crate) fn is_network_idle(st: &PageState, now: Instant) -> bool {
@@ -124,6 +136,43 @@ pub(crate) fn parse_screencast_frame(params: &Value) -> Option<(Frame, u64)> {
 }
 
 /// Stream of JPEG frames. Dropping it, or `stop()`, ends the screencast.
+/// One protocol event of a page's session.
+#[derive(Debug, Clone)]
+pub struct PageEvent {
+    pub method: String,
+    pub params: Value,
+}
+
+/// The main document's network response from a navigation.
+#[derive(Debug, Clone)]
+pub struct NavigationResponse {
+    pub url: String,
+    pub status: u16,
+    /// Lower-case header names.
+    pub headers: Vec<(String, String)>,
+}
+
+/// The events of one page. `next` ends with `None` when the page or the connection closes.
+pub struct PageEvents {
+    rx: broadcast::Receiver<Event>,
+    session: String,
+}
+
+impl PageEvents {
+    pub async fn next(&mut self) -> Option<PageEvent> {
+        loop {
+            match self.rx.recv().await {
+                Ok(ev) if ev.method == CLOSED_EVENT => return None,
+                Ok(ev) if ev.method == "Target.detachedFromTarget" && ev.params["sessionId"] == self.session.as_str() => return None,
+                Ok(ev) if ev.session_id.as_deref() == Some(self.session.as_str()) => return Some(PageEvent { method: ev.method, params: ev.params }),
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
 pub struct Screencast {
     rx: mpsc::Receiver<Frame>,
     page: Page,
@@ -145,14 +194,38 @@ impl Page {
         let r = browser.conn.call("Target.attachToTarget", json!({"targetId": target, "flatten": true}), None).await?;
         let session = r["sessionId"].as_str().ok_or_else(|| Error::protocol("attachToTarget returned no sessionId"))?.to_string();
         let state = Arc::new(Mutex::new(PageState::default()));
+        let (net, _net_rx) = watch::channel(0u64);
         {
             let (state, session, target) = (state.clone(), session.clone(), target.clone());
+            let net = net.clone();
+            let conn = browser.conn.clone();
             tokio::spawn(async move {
                 loop {
                     match rx.recv().await {
                         Ok(ev) => {
                             let end = ev.method == CLOSED_EVENT;
-                            apply_event(&mut state.lock().unwrap(), &session, &target, &ev, Instant::now());
+                            if ev.method == "Target.attachedToTarget" && ev.session_id.as_deref() == Some(session.as_str()) {
+                                if let Some(child) = ev.params["sessionId"].as_str() {
+                                    state.lock().unwrap().child_sessions.insert(child.to_string());
+                                    let waiting = ev.params["waitingForDebugger"].as_bool().unwrap_or(false);
+                                    let (c, child) = (conn.clone(), child.to_string());
+                                    tokio::spawn(async move {
+                                        let _ = c.call("Network.enable", json!({}), Some(&child)).await;
+                                        if waiting {
+                                            let _ = c.call("Runtime.runIfWaitingForDebugger", json!({}), Some(&child)).await;
+                                        }
+                                    });
+                                }
+                            } else if ev.method == "Target.detachedFromTarget" {
+                                if let Some(child) = ev.params["sessionId"].as_str() {
+                                    state.lock().unwrap().child_sessions.remove(child);
+                                }
+                            }
+                            {
+                                let mut st = state.lock().unwrap();
+                                apply_event(&mut st, &session, &target, &ev, Instant::now());
+                            }
+                            net.send_modify(|n| *n = n.wrapping_add(1));
                             if end {
                                 break;
                             }
@@ -163,11 +236,16 @@ impl Page {
                 }
             });
         }
-        let page = Page { inner: Arc::new(PageInner { browser: browser.clone(), ctx, target: target.clone(), session, state }) };
+        let page = Page { inner: Arc::new(PageInner { browser: browser.clone(), ctx, target: target.clone(), session, state, net }) };
         for m in ["Page.enable", "Runtime.enable", "Network.enable", "Log.enable"] {
             let _ = page.cdp(m, json!({})).await;
         }
         let _ = page.cdp("Page.setLifecycleEventsEnabled", json!({"enabled": true})).await;
+        if browser.engine.protocol() == Protocol::Cdp {
+            // Worker script requests start on the page session but finish on the worker's session.
+            // Attach to child targets before they run so their Network events are seen here.
+            let _ = page.cdp("Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true})).await;
+        }
         browser.pages.lock().unwrap().insert(target, page.clone());
         Ok(page)
     }
@@ -195,6 +273,11 @@ impl Page {
 
     /// Navigates and waits for the load event (or `document.readyState == complete`).
     pub async fn goto(&self, url: &str) -> Result<()> {
+        self.goto_with_response(url).await.map(|_| ())
+    }
+
+    /// Like `goto`, and returns the main document response when the engine reported one.
+    pub async fn goto_with_response(&self, url: &str) -> Result<Option<NavigationResponse>> {
         let rx = self.inner.browser.conn.subscribe();
         self.inner.state.lock().unwrap().layout = None;
         let r = self.cdp("Page.navigate", json!({"url": url})).await?;
@@ -202,14 +285,15 @@ impl Page {
             return Err(Error::protocol(format!("navigation failed: {err}")));
         }
         if r.get("loaderId").is_none() {
-            return Ok(()); // same-document navigation: no load event follows
+            return Ok(None); // same-document navigation: no load event follows
         }
         self.wait_load(rx).await
     }
 
-    async fn wait_load(&self, mut rx: broadcast::Receiver<Event>) -> Result<()> {
+    async fn wait_load(&self, mut rx: broadcast::Receiver<Event>) -> Result<Option<NavigationResponse>> {
         let deadline = tokio::time::Instant::now() + self.timeout();
         let mut poll_from = tokio::time::Instant::now() + Duration::from_millis(500);
+        let mut response: Option<NavigationResponse> = None;
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
@@ -221,17 +305,27 @@ impl Page {
                     if ev.method == CLOSED_EVENT {
                         return Err(Error::Closed);
                     }
-                    if ev.session_id.as_deref() == Some(self.inner.session.as_str())
-                        && (ev.method == "Page.loadEventFired" || (ev.method == "Page.lifecycleEvent" && ev.params["name"] == "load"))
-                    {
-                        return Ok(());
+                    if ev.session_id.as_deref() == Some(self.inner.session.as_str()) {
+                        if ev.method == "Network.responseReceived" && ev.params["type"] == "Document" {
+                            let r = &ev.params["response"];
+                            let status = r["status"].as_u64().unwrap_or(0) as u16;
+                            let mut headers: Vec<(String, String)> = r["headers"]
+                                .as_object()
+                                .map(|h| h.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.as_str().unwrap_or("").to_string())).collect())
+                                .unwrap_or_default();
+                            headers.sort();
+                            response = Some(NavigationResponse { url: r["url"].as_str().unwrap_or("").to_string(), status, headers });
+                        }
+                        if ev.method == "Page.loadEventFired" || (ev.method == "Page.lifecycleEvent" && ev.params["name"] == "load") {
+                            return Ok(response);
+                        }
                     }
                 }
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
                 Ok(Err(_)) => return Err(Error::Closed),
                 Err(_) => {
                     if tokio::time::Instant::now() >= poll_from && matches!(self.evaluate("document.readyState").await, Ok(Value::String(s)) if s == "complete") {
-                        return Ok(());
+                        return Ok(response);
                     }
                     poll_from = tokio::time::Instant::now() + Duration::from_millis(200);
                 }
@@ -273,6 +367,29 @@ impl Page {
         }
         self.cdp("Page.addScriptToEvaluateOnNewDocument", json!({"source": source})).await?;
         self.evaluate_trusted(source, self.timeout()).await.map(|_| ())
+    }
+
+    /// Registers `source` for every document this page loads afterwards, before the page's own scripts, and leaves
+    /// the current document alone. CDP only.
+    pub async fn add_init_script_for_new_documents(&self, source: &str) -> Result<()> {
+        if self.inner.browser.engine.protocol() == Protocol::Bidi {
+            return Err(Error::Unsupported("init scripts are not wired for WebDriver BiDi".into()));
+        }
+        self.cdp("Page.addScriptToEvaluateOnNewDocument", json!({"source": source})).await.map(|_| ())
+    }
+
+    /// One raw protocol call on this page's session, for a caller that owns the page (a test of its own app). Not
+    /// reached from any agent path: those go through the typed calls above. CDP only.
+    pub async fn protocol_call(&self, method: &str, params: Value) -> Result<Value> {
+        if self.inner.browser.engine.protocol() == Protocol::Bidi {
+            return Err(Error::Unsupported("raw protocol calls are CDP only".into()));
+        }
+        self.cdp(method, params).await
+    }
+
+    /// The protocol events of this page's session from now on, with the page's own close as the end of the stream.
+    pub fn events(&self) -> PageEvents {
+        PageEvents { rx: self.inner.browser.conn.subscribe(), session: self.inner.session.clone() }
     }
 
     async fn evaluate_raw(&self, expression: &str) -> Result<Value> {
@@ -520,23 +637,39 @@ impl Page {
         Ok(Screencast { rx: frames, page: self.clone() })
     }
 
-    /// Waits until no request is in flight and none started for a quiet period.
+    /// Waits until no request is in flight and none started for a quiet period. Wakes when an event advances
+    /// the page state or the current quiet period ends; no polling loop.
     pub async fn wait_network_idle(&self, timeout: Duration) -> Result<()> {
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut changed = self.inner.net.subscribe();
         loop {
-            {
+            let now = Instant::now();
+            let (closed, idle, wake_at) = {
                 let st = self.inner.state.lock().unwrap();
-                if st.closed {
-                    return Err(Error::Closed);
-                }
-                if is_network_idle(&st, Instant::now()) {
-                    return Ok(());
-                }
+                let idle = is_network_idle(&st, now);
+                let wake_at = if st.inflight.is_empty() {
+                    st.last_activity.map(|t| t + quiet_period(&st))
+                } else {
+                    None
+                };
+                (st.closed, idle, wake_at)
+            };
+            if closed {
+                return Err(Error::Closed);
             }
-            if tokio::time::Instant::now() >= deadline {
+            if idle {
+                return Ok(());
+            }
+            let now_tok = tokio::time::Instant::now();
+            if now_tok >= deadline {
                 return Err(Error::Timeout("network did not become idle".into()));
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            let until = wake_at
+                .map(tokio::time::Instant::from_std)
+                .map(|t| t.max(now_tok))
+                .unwrap_or(deadline)
+                .min(deadline);
+            let _ = tokio::time::timeout_at(until, changed.changed()).await;
         }
     }
 
@@ -568,7 +701,7 @@ impl Page {
         let rx = self.inner.browser.conn.subscribe();
         self.inner.state.lock().unwrap().layout = None;
         self.cdp("Page.navigateToHistoryEntry", json!({"entryId": id})).await?;
-        self.wait_load(rx).await
+        self.wait_load(rx).await.map(|_| ())
     }
 
     /// Uncaught exceptions and console/log errors since the page opened.

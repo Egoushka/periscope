@@ -23,7 +23,13 @@ pub enum Tier {
     Full,
 }
 
-pub const ALL: [Engine; 5] = [Engine::Fetch, Engine::Moli, Engine::Lightpanda, Engine::Chromium, Engine::Firefox];
+pub const ALL: [Engine; 5] = [
+    Engine::Fetch,
+    Engine::Moli,
+    Engine::Lightpanda,
+    Engine::Chromium,
+    Engine::Firefox,
+];
 
 impl Engine {
     pub fn name(self) -> &'static str {
@@ -132,16 +138,31 @@ impl Registry {
     }
 
     pub fn from_vars(vars: &HashMap<String, String>) -> Self {
-        let get = |k: String| vars.get(&k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let get = |k: String| {
+            vars.get(&k)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
         let engines = ALL
             .into_iter()
             .map(|e| {
                 if e == Engine::Fetch {
-                    return EngineConfig { engine: e, base_url: None, stats_url: None, token: None };
+                    return EngineConfig {
+                        engine: e,
+                        base_url: None,
+                        stats_url: None,
+                        token: None,
+                    };
                 }
                 let base_url = get(format!("PERISCOPE_ENGINE_{}", e.env_suffix()));
-                let stats_url = get(format!("PERISCOPE_ENGINE_STATS_{}", e.env_suffix())).or_else(|| base_url.as_deref().and_then(default_stats));
-                EngineConfig { engine: e, base_url, stats_url, token: get("PERISCOPE_ENGINE_TOKEN".into()).map(Secret) }
+                let stats_url = get(format!("PERISCOPE_ENGINE_STATS_{}", e.env_suffix()))
+                    .or_else(|| base_url.as_deref().and_then(default_stats));
+                EngineConfig {
+                    engine: e,
+                    base_url,
+                    stats_url,
+                    token: get("PERISCOPE_ENGINE_TOKEN".into()).map(Secret),
+                }
             })
             .collect();
         Registry { engines }
@@ -153,7 +174,11 @@ impl Registry {
             .iter()
             .flat_map(|c| [c.base_url.as_deref(), c.stats_url.as_deref()])
             .flatten()
-            .filter_map(|u| Url::parse(u).ok().and_then(|u| u.host_str().map(String::from)))
+            .filter_map(|u| {
+                Url::parse(u)
+                    .ok()
+                    .and_then(|u| u.host_str().map(String::from))
+            })
             .collect()
     }
 
@@ -167,12 +192,28 @@ impl Registry {
     }
 
     /// `unreachable` holds, per configured engine that a probe could not reach, the reason.
-    pub fn infos(&self, costs: &CostBook, unreachable: &HashMap<Engine, String>) -> Vec<EngineInfo> {
+    pub fn infos(
+        &self,
+        costs: &CostBook,
+        unreachable: &HashMap<Engine, String>,
+    ) -> Vec<EngineInfo> {
         ALL.into_iter()
             .map(|e| {
                 let configured = self.configured(e);
-                let reason = if configured { unreachable.get(&e).cloned() } else { None };
-                EngineInfo { name: e.name(), tier: e.tier(), protocol: e.protocol(), configured, available: configured && reason.is_none(), reason, footprint_mb: costs.get(e).map(|b| b / (1024 * 1024)) }
+                let reason = if configured {
+                    unreachable.get(&e).cloned()
+                } else {
+                    None
+                };
+                EngineInfo {
+                    name: e.name(),
+                    tier: e.tier(),
+                    protocol: e.protocol(),
+                    configured,
+                    available: configured && reason.is_none(),
+                    reason,
+                    footprint_mb: costs.get(e).map(|b| b / (1024 * 1024)),
+                }
             })
             .collect()
     }
@@ -180,15 +221,28 @@ impl Registry {
     /// Engines to try for `auto`, first available wins. Agents start light and read-only fallbacks to fetch; people need a full view.
     pub fn auto_order(&self, driver: Driver) -> Vec<Engine> {
         let order: &[Engine] = match driver {
-            Driver::Agent => &[Engine::Moli, Engine::Lightpanda, Engine::Chromium, Engine::Firefox, Engine::Fetch],
+            Driver::Agent => &[
+                Engine::Moli,
+                Engine::Lightpanda,
+                Engine::Chromium,
+                Engine::Firefox,
+                Engine::Fetch,
+            ],
             Driver::Human => &[Engine::Chromium, Engine::Moli, Engine::Firefox],
         };
-        order.iter().copied().filter(|e| self.configured(*e)).collect()
+        order
+            .iter()
+            .copied()
+            .filter(|e| self.configured(*e))
+            .collect()
     }
 
     /// Available full-tier engines in escalation preference.
     pub fn full_engines(&self) -> Vec<Engine> {
-        [Engine::Chromium, Engine::Firefox].into_iter().filter(|e| self.configured(*e)).collect()
+        [Engine::Chromium, Engine::Firefox]
+            .into_iter()
+            .filter(|e| self.configured(*e))
+            .collect()
     }
 }
 
@@ -212,12 +266,21 @@ impl CostBook {
 
     pub fn load(data_dir: &std::path::Path) -> Self {
         let path = data_dir.join("engine-costs.json");
-        let costs = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        CostBook { costs, path: Some(path) }
+        let costs = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        CostBook {
+            costs,
+            path: Some(path),
+        }
     }
 
     pub fn get(&self, e: Engine) -> Option<u64> {
-        self.costs.get(e.name()).filter(|m| m.n > 0).map(|m| m.mean.round() as u64)
+        self.costs
+            .get(e.name())
+            .filter(|m| m.n > 0)
+            .map(|m| m.mean.round() as u64)
     }
 
     /// RSS growth across creating a context; a shrink or no change is noise and is not recorded.
@@ -251,32 +314,56 @@ mod tests {
     use super::*;
 
     fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     #[test]
     fn availability_from_env() {
-        let r = Registry::from_vars(&vars(&[("PERISCOPE_ENGINE_CHROMIUM", "http://chromium:9222"), ("PERISCOPE_ENGINE_MOLI", "")]));
+        let r = Registry::from_vars(&vars(&[
+            ("PERISCOPE_ENGINE_CHROMIUM", "http://chromium:9222"),
+            ("PERISCOPE_ENGINE_MOLI", ""),
+        ]));
         assert!(r.configured(Engine::Fetch));
         assert!(r.configured(Engine::Chromium));
         assert!(!r.configured(Engine::Moli));
         assert!(!r.configured(Engine::Firefox));
-        assert_eq!(r.config(Engine::Chromium).unwrap().stats_url.as_deref(), Some("http://chromium:9223"));
+        assert_eq!(
+            r.config(Engine::Chromium).unwrap().stats_url.as_deref(),
+            Some("http://chromium:9223")
+        );
     }
 
     #[test]
     fn token_comes_from_env_and_stays_out_of_debug() {
-        let r = Registry::from_vars(&vars(&[("PERISCOPE_ENGINE_CHROMIUM", "http://c:9222"), ("PERISCOPE_ENGINE_TOKEN", " s3cret ")]));
+        let r = Registry::from_vars(&vars(&[
+            ("PERISCOPE_ENGINE_CHROMIUM", "http://c:9222"),
+            ("PERISCOPE_ENGINE_TOKEN", " s3cret "),
+        ]));
         let c = r.config(Engine::Chromium).unwrap();
         assert_eq!(c.token.as_ref().map(Secret::expose), Some("s3cret"));
         assert!(!format!("{c:?}").contains("s3cret"));
-        assert!(Registry::from_vars(&vars(&[])).config(Engine::Chromium).unwrap().token.is_none());
+        assert!(
+            Registry::from_vars(&vars(&[]))
+                .config(Engine::Chromium)
+                .unwrap()
+                .token
+                .is_none()
+        );
     }
 
     #[test]
     fn explicit_stats_url_wins() {
-        let r = Registry::from_vars(&vars(&[("PERISCOPE_ENGINE_FIREFOX", "http://f:9222"), ("PERISCOPE_ENGINE_STATS_FIREFOX", "http://stats:1")]));
-        assert_eq!(r.config(Engine::Firefox).unwrap().stats_url.as_deref(), Some("http://stats:1"));
+        let r = Registry::from_vars(&vars(&[
+            ("PERISCOPE_ENGINE_FIREFOX", "http://f:9222"),
+            ("PERISCOPE_ENGINE_STATS_FIREFOX", "http://stats:1"),
+        ]));
+        assert_eq!(
+            r.config(Engine::Firefox).unwrap().stats_url.as_deref(),
+            Some("http://stats:1")
+        );
     }
 
     #[test]
@@ -287,8 +374,20 @@ mod tests {
             ("PERISCOPE_ENGINE_MOLI", "http://m:9222"),
             ("PERISCOPE_ENGINE_LIGHTPANDA", "http://l:9222"),
         ]));
-        assert_eq!(all.auto_order(Driver::Agent), vec![Engine::Moli, Engine::Lightpanda, Engine::Chromium, Engine::Firefox, Engine::Fetch]);
-        assert_eq!(all.auto_order(Driver::Human), vec![Engine::Chromium, Engine::Moli, Engine::Firefox]);
+        assert_eq!(
+            all.auto_order(Driver::Agent),
+            vec![
+                Engine::Moli,
+                Engine::Lightpanda,
+                Engine::Chromium,
+                Engine::Firefox,
+                Engine::Fetch
+            ]
+        );
+        assert_eq!(
+            all.auto_order(Driver::Human),
+            vec![Engine::Chromium, Engine::Moli, Engine::Firefox]
+        );
         let none = Registry::from_vars(&vars(&[]));
         assert_eq!(none.auto_order(Driver::Agent), vec![Engine::Fetch]);
         assert!(none.auto_order(Driver::Human).is_empty());
@@ -301,21 +400,56 @@ mod tests {
         let mut costs = CostBook::in_memory();
         costs.record(Engine::Lightpanda, 50 * 1024 * 1024);
         let v = serde_json::to_value(r.infos(&costs, &HashMap::new())).unwrap();
-        let lp = v.as_array().unwrap().iter().find(|e| e["name"] == "lightpanda").unwrap();
+        let lp = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "lightpanda")
+            .unwrap();
         assert_eq!(lp["tier"], "light");
         assert_eq!(lp["footprintMb"], 50);
         assert_eq!(lp["available"], true);
         assert!(lp.get("reason").is_none());
         // Configured but not answering (issue 24): never "available".
-        let down = HashMap::from([(Engine::Lightpanda, "lightpanda is unreachable: connect: /json/version answered 403".to_string()), (Engine::Moli, "x".to_string())]);
+        let down = HashMap::from([
+            (
+                Engine::Lightpanda,
+                "lightpanda is unreachable: connect: /json/version answered 403".to_string(),
+            ),
+            (Engine::Moli, "x".to_string()),
+        ]);
         let v = serde_json::to_value(r.infos(&costs, &down)).unwrap();
-        let lp = v.as_array().unwrap().iter().find(|e| e["name"] == "lightpanda").unwrap();
-        assert_eq!((lp["configured"].clone(), lp["available"].clone()), (true.into(), false.into()));
-        assert_eq!(lp["reason"], "lightpanda is unreachable: connect: /json/version answered 403");
-        let moli = v.as_array().unwrap().iter().find(|e| e["name"] == "moli").unwrap();
-        assert_eq!((moli["configured"].clone(), moli["available"].clone()), (false.into(), false.into()));
+        let lp = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "lightpanda")
+            .unwrap();
+        assert_eq!(
+            (lp["configured"].clone(), lp["available"].clone()),
+            (true.into(), false.into())
+        );
+        assert_eq!(
+            lp["reason"],
+            "lightpanda is unreachable: connect: /json/version answered 403"
+        );
+        let moli = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "moli")
+            .unwrap();
+        assert_eq!(
+            (moli["configured"].clone(), moli["available"].clone()),
+            (false.into(), false.into())
+        );
         assert!(moli.get("reason").is_none());
-        let f = v.as_array().unwrap().iter().find(|e| e["name"] == "fetch").unwrap();
+        let f = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "fetch")
+            .unwrap();
         assert_eq!(f["protocol"], "none");
         assert!(f["footprintMb"].is_null());
     }

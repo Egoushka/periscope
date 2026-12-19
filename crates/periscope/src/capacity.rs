@@ -20,7 +20,11 @@ pub enum Decision {
 
 /// Memory that can still be used: the smaller of what the engine's limit leaves and what the host has.
 /// Unknown inputs are ignored; all unknown gives `None`.
-pub fn free_memory(limit: Option<u64>, engine_rss: Option<u64>, host_available: Option<u64>) -> Option<u64> {
+pub fn free_memory(
+    limit: Option<u64>,
+    engine_rss: Option<u64>,
+    host_available: Option<u64>,
+) -> Option<u64> {
     let by_limit = match (limit, engine_rss) {
         (Some(l), Some(r)) => Some(l.saturating_sub(r)),
         _ => None,
@@ -32,7 +36,11 @@ pub fn free_memory(limit: Option<u64>, engine_rss: Option<u64>, host_available: 
 }
 
 /// Cost of one more context: the measured mean, else the engine's current RSS spread over contexts plus the new one.
-pub fn estimate_cost(measured: Option<u64>, engine_rss: Option<u64>, contexts: usize) -> Option<u64> {
+pub fn estimate_cost(
+    measured: Option<u64>,
+    engine_rss: Option<u64>,
+    contexts: usize,
+) -> Option<u64> {
     measured.or_else(|| engine_rss.map(|r| r / (contexts as u64 + 1)))
 }
 
@@ -43,7 +51,10 @@ pub fn decide(free: Option<u64>, cost: Option<u64>, candidates: &[Candidate]) ->
     if free >= cost {
         return Decision::Admit;
     }
-    let mut eligible: Vec<&Candidate> = candidates.iter().filter(|c| c.same_engine && !c.has_viewer).collect();
+    let mut eligible: Vec<&Candidate> = candidates
+        .iter()
+        .filter(|c| c.same_engine && !c.has_viewer)
+        .collect();
     eligible.sort_by(|a, b| b.idle_secs.cmp(&a.idle_secs));
     let mut available = free;
     let mut close = Vec::new();
@@ -72,7 +83,13 @@ mod tests {
     const M: u64 = 1024 * 1024;
 
     fn c(id: &str, idle: u64, viewer: bool, same: bool) -> Candidate {
-        Candidate { id: id.into(), idle_secs: idle, has_viewer: viewer, same_engine: same, cost: None }
+        Candidate {
+            id: id.into(),
+            idle_secs: idle,
+            has_viewer: viewer,
+            same_engine: same,
+            cost: None,
+        }
     }
 
     #[test]
@@ -84,8 +101,16 @@ mod tests {
 
     #[test]
     fn closes_longest_idle_without_viewer() {
-        let cands = [c("a", 10, false, true), c("b", 99, false, true), c("v", 500, true, true), c("o", 700, false, false)];
-        assert_eq!(decide(Some(50 * M), Some(200 * M), &cands), Decision::Close(vec!["b".into()]));
+        let cands = [
+            c("a", 10, false, true),
+            c("b", 99, false, true),
+            c("v", 500, true, true),
+            c("o", 700, false, false),
+        ];
+        assert_eq!(
+            decide(Some(50 * M), Some(200 * M), &cands),
+            Decision::Close(vec!["b".into()])
+        );
     }
 
     #[test]
@@ -94,13 +119,18 @@ mod tests {
         a.cost = Some(80 * M);
         let mut b = c("b", 20, false, true);
         b.cost = Some(80 * M);
-        assert_eq!(decide(Some(100 * M), Some(200 * M), &[a, b]), Decision::Close(vec!["b".into(), "a".into()]));
+        assert_eq!(
+            decide(Some(100 * M), Some(200 * M), &[a, b]),
+            Decision::Close(vec!["b".into(), "a".into()])
+        );
     }
 
     #[test]
     fn refuses_with_reason_when_nothing_can_close() {
         let cands = [c("v", 500, true, true)];
-        let Decision::Refuse(why) = decide(Some(50 * M), Some(200 * M), &cands) else { panic!() };
+        let Decision::Refuse(why) = decide(Some(50 * M), Some(200 * M), &cands) else {
+            panic!()
+        };
         assert!(why.contains("200 MB") && why.contains("50 MB"));
     }
 

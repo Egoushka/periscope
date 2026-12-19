@@ -94,6 +94,10 @@ impl Context {
         Ok(self.ctx.cookies().await?)
     }
 
+    pub async fn set_cookies(&self, cookies: &[Cookie]) -> Result<()> {
+        Ok(self.ctx.set_cookies(cookies).await?)
+    }
+
     pub async fn close(&self) -> Result<()> {
         Ok(self.ctx.close().await?)
     }

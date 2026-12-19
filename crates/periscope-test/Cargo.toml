@@ -6,12 +6,18 @@ license.workspace = true
 description = "Browser test library: locators, auto-waiting actions and retrying assertions on periscope's own driver"
 
 [dependencies]
+periscope = { path = "../periscope" }
 periscope-driver = { path = "../periscope-driver" }
 periscope-engines = { path = "../periscope-engines" }
-tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+url = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-util", "io-std", "process", "fs", "net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
+
+[[bin]]
+name = "periscope-test"
+path = "src/bin/periscope-test.rs"

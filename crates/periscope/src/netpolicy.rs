@@ -1,4 +1,5 @@
 //! Per-session site restriction: which hosts the browser may reach, decided for every request.
+use hickory_resolver::TokioResolver;
 use std::net::{IpAddr, Ipv4Addr};
 use url::{Host, Url};
 
@@ -16,11 +17,16 @@ fn clean(list: &[String], what: &str) -> Result<Vec<String>, String> {
         .map(|raw| {
             let p = raw.trim().to_ascii_lowercase();
             let host = p.strip_prefix("*.").unwrap_or(&p);
-            let ok = !host.is_empty() && !host.contains(['*', '/', ':', ' ', '?', '#', '@']) && !host.starts_with('.') && !host.ends_with('.');
+            let ok = !host.is_empty()
+                && !host.contains(['*', '/', ':', ' ', '?', '#', '@'])
+                && !host.starts_with('.')
+                && !host.ends_with('.');
             if ok {
                 Ok(p)
             } else {
-                Err(format!("{what} entry {raw:?} must be a host like bank.example or *.example"))
+                Err(format!(
+                    "{what} entry {raw:?} must be a host like bank.example or *.example"
+                ))
             }
         })
         .collect()
@@ -28,14 +34,22 @@ fn clean(list: &[String], what: &str) -> Result<Vec<String>, String> {
 
 fn matches(pattern: &str, host: &str) -> bool {
     match pattern.strip_prefix("*.") {
-        Some(suffix) => host.len() > suffix.len() + 1 && host.ends_with(suffix) && host.as_bytes()[host.len() - suffix.len() - 1] == b'.',
+        Some(suffix) => {
+            host.len() > suffix.len() + 1
+                && host.ends_with(suffix)
+                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+        }
         None => pattern == host,
     }
 }
 
 impl NetPolicy {
     pub fn new(allow: &[String], deny: &[String]) -> Result<Self, String> {
-        Ok(NetPolicy { allow: clean(allow, "allow")?, deny: clean(deny, "deny")?, guard: NetGuard::default() })
+        Ok(NetPolicy {
+            allow: clean(allow, "allow")?,
+            deny: clean(deny, "deny")?,
+            guard: NetGuard::default(),
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -46,7 +60,16 @@ impl NetPolicy {
     /// URLs without a host (about:blank, data:) reach no site, so they pass.
     pub fn check(&self, url: &str) -> Result<(), String> {
         self.guard.check_request(url)?;
-        let Some(host) = Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase())) else {
+        self.check_lists(url)
+    }
+
+    /// Only the session's allow/deny host lists. The network guard is checked separately at the connection
+    /// boundary, so a caller using the request kernel cannot satisfy the list while skipping DNS/address checks.
+    pub fn check_lists(&self, url: &str) -> Result<(), String> {
+        let Some(host) = Url::parse(url).ok().and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        }) else {
             return Ok(());
         };
         if let Some(p) = self.deny.iter().find(|p| matches(p, &host)) {
@@ -67,9 +90,22 @@ const REFUSED_NAME: &str = "an internal name is not reachable";
 const REFUSED_UNREADABLE: &str = "the address cannot be read";
 const REFUSED_PLAIN_HTTP: &str = "a page without HTTPS is not opened; use the https address";
 
+/// The system DNS configuration behind `hickory-resolver`; cached inside each request client/fetch page.
+pub fn system_resolver() -> Result<TokioResolver, String> {
+    hickory_resolver::Resolver::builder_tokio()
+        .map_err(|e| format!("the system resolver could not be configured: {e}"))?
+        .build()
+        .map_err(|e| format!("the system resolver could not be configured: {e}"))
+}
+
 /// Names that mean this machine on any resolver: the browser resolves them to loopback itself.
 fn is_loopback_name(d: &str) -> bool {
-    d == "localhost" || d.ends_with(".localhost") || matches!(d, "localhost.localdomain" | "ip6-localhost" | "ip6-loopback")
+    d == "localhost"
+        || d.ends_with(".localhost")
+        || matches!(
+            d,
+            "localhost.localdomain" | "ip6-localhost" | "ip6-loopback"
+        )
 }
 
 /// False for every address that is not a routable public unicast one, including IPv4 forms inside IPv6.
@@ -82,7 +118,8 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
             }
             let s = v6.segments();
             // ::a.b.c.d (compatible) and 64:ff9b::a.b.c.d (NAT64) carry an IPv4 address in the last 32 bits.
-            let embedded = Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+            let embedded =
+                Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
             if s[..6] == [0; 6] || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
                 return public_v4(embedded) && !v6.is_unspecified() && !v6.is_loopback();
             }
@@ -128,7 +165,8 @@ pub struct NetGuard {
 impl NetGuard {
     /// Env `PERISCOPE_ALLOW_PRIVATE_HOSTS`: comma list of host[:port]. `PERISCOPE_ALLOW_HTTP=1` lifts HTTPS-only.
     pub fn from_env() -> Self {
-        let mut g = Self::default().with_exempt(&std::env::var("PERISCOPE_ALLOW_PRIVATE_HOSTS").unwrap_or_default());
+        let mut g = Self::default()
+            .with_exempt(&std::env::var("PERISCOPE_ALLOW_PRIVATE_HOSTS").unwrap_or_default());
         g.allow_http = std::env::var("PERISCOPE_ALLOW_HTTP").is_ok_and(|v| v == "1");
         g
     }
@@ -139,17 +177,25 @@ impl NetGuard {
             return false;
         }
         match u.host() {
-            Some(h) => !self.exempt_for(h.to_string().trim_matches(['[', ']']), u.port_or_known_default()),
+            Some(h) => !self.exempt_for(
+                h.to_string().trim_matches(['[', ']']),
+                u.port_or_known_default(),
+            ),
             None => false,
         }
     }
 
     pub fn with_exempt(mut self, list: &str) -> Self {
-        for e in list.split(',').map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()) {
+        for e in list
+            .split(',')
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+        {
             // Parsing through Url handles bracketed IPv6 and ports the same way request URLs are parsed.
             if let Ok(u) = Url::parse(&format!("http://{e}")) {
                 if let Some(h) = u.host_str() {
-                    self.exempt.push((h.trim_matches(['[', ']']).to_string(), u.port()));
+                    self.exempt
+                        .push((h.trim_matches(['[', ']']).to_string(), u.port()));
                 }
             }
         }
@@ -157,13 +203,16 @@ impl NetGuard {
     }
 
     pub fn with_services(mut self, hosts: impl IntoIterator<Item = String>) -> Self {
-        self.services.extend(hosts.into_iter().map(|h| h.to_ascii_lowercase()));
+        self.services
+            .extend(hosts.into_iter().map(|h| h.to_ascii_lowercase()));
         self
     }
 
     fn exempt_for(&self, host: &str, port: Option<u16>) -> bool {
         let host = host.trim_matches(['[', ']']);
-        self.exempt.iter().any(|(h, p)| h == host && (p.is_none() || *p == port))
+        self.exempt
+            .iter()
+            .any(|(h, p)| h == host && (p.is_none() || *p == port))
     }
 
     /// True when a resolved name may be used even if it resolves to a private address.
@@ -177,17 +226,29 @@ impl NetGuard {
     /// upgrades included, where the engine reports them) and redirect hops. The text never names the address,
     /// so a refusal cannot be used to map the internal network.
     pub fn check_request(&self, url: &str) -> Result<(), String> {
-        let Ok(u) = Url::parse(url) else { return Err(REFUSED_UNREADABLE.into()) };
+        let Ok(u) = Url::parse(url) else {
+            return Err(REFUSED_UNREADABLE.into());
+        };
         let port = u.port_or_known_default();
         if self.plain_text_refused(&u) {
             return Err(REFUSED_PLAIN_HTTP.into());
         }
         match u.host() {
-            Some(Host::Ipv4(ip)) if !is_public_ip(IpAddr::V4(ip)) && !self.exempt_for(&ip.to_string(), port) => Err(REFUSED_ADDRESS.into()),
-            Some(Host::Ipv6(ip)) if !is_public_ip(IpAddr::V6(ip)) && !self.exempt_for(&ip.to_string(), port) => Err(REFUSED_ADDRESS.into()),
+            Some(Host::Ipv4(ip))
+                if !is_public_ip(IpAddr::V4(ip)) && !self.exempt_for(&ip.to_string(), port) =>
+            {
+                Err(REFUSED_ADDRESS.into())
+            }
+            Some(Host::Ipv6(ip))
+                if !is_public_ip(IpAddr::V6(ip)) && !self.exempt_for(&ip.to_string(), port) =>
+            {
+                Err(REFUSED_ADDRESS.into())
+            }
             Some(Host::Domain(d)) => {
                 let d = d.trim_end_matches('.').to_ascii_lowercase();
-                let internal = is_loopback_name(&d) || ENGINE_SERVICE_NAMES.iter().any(|n| *n == d) || self.services.contains(&d);
+                let internal = is_loopback_name(&d)
+                    || ENGINE_SERVICE_NAMES.iter().any(|n| *n == d)
+                    || self.services.contains(&d);
                 if internal && !self.exempt_for(&d, port) {
                     Err(REFUSED_NAME.into())
                 } else {
@@ -203,6 +264,28 @@ impl NetGuard {
         self.check_request(url).is_err()
     }
 
+    /// Resolve `host` once through hickory and enforce the same rule for every answer: unless the name is
+    /// explicitly exempt, every address must be public. Callers connect to these returned addresses instead
+    /// of resolving again, so a second answer cannot swap in a private address (DNS rebinding).
+    pub async fn resolve_checked(
+        &self,
+        host: &str,
+        resolver: &TokioResolver,
+    ) -> Result<Vec<IpAddr>, String> {
+        let lookup = resolver
+            .lookup_ip(host.trim_end_matches('.'))
+            .await
+            .map_err(|_| "the name cannot be resolved".to_string())?;
+        let ips: Vec<IpAddr> = lookup.iter().collect();
+        if ips.is_empty() {
+            return Err("the name cannot be resolved".into());
+        }
+        if !self.exempt_name(host) && ips.iter().any(|ip| !is_public_ip(*ip)) {
+            return Err("the name resolves to a non-public address".into());
+        }
+        Ok(ips)
+    }
+
     /// Scheme, literal and service-name rules, then DNS: every resolved address must be public.
     /// The real engines resolve again themselves, so this is a navigate-time check only.
     pub async fn check_navigate(&self, url: &str) -> Result<(), String> {
@@ -211,16 +294,16 @@ impl NetGuard {
         }
         let u = Url::parse(url).map_err(|e| format!("bad url: {e}"))?;
         if !matches!(u.scheme(), "http" | "https") {
-            return Err(format!("{}: scheme is not allowed; only http and https", u.scheme()));
+            return Err(format!(
+                "{}: scheme is not allowed; only http and https",
+                u.scheme()
+            ));
         }
         self.check_request(url)?;
         if let Some(Host::Domain(d)) = u.host() {
             if !self.exempt_for(d, u.port_or_known_default()) {
-                let port = u.port_or_known_default().unwrap_or(80);
-                let addrs = tokio::net::lookup_host((d.trim_end_matches('.'), port)).await.map_err(|_| "the name cannot be resolved".to_string())?;
-                if addrs.map(|a| a.ip()).any(|ip| !is_public_ip(ip)) {
-                    return Err("the name resolves to a non-public address".into());
-                }
+                let resolver = system_resolver()?;
+                self.resolve_checked(d, &resolver).await?;
             }
         }
         Ok(())
@@ -232,7 +315,11 @@ mod tests {
     use super::*;
 
     fn pol(a: &[&str], d: &[&str]) -> NetPolicy {
-        NetPolicy::new(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &d.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+        NetPolicy::new(
+            &a.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            &d.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -270,11 +357,31 @@ mod tests {
     #[test]
     fn public_ip_table() {
         for (ip, want) in [
-            ("127.0.0.1", false), ("10.0.0.1", false), ("172.16.0.1", false), ("192.168.1.1", false), ("169.254.169.254", false),
-            ("100.64.0.4", false), ("0.0.0.0", false), ("255.255.255.255", false), ("224.0.0.1", false), ("192.0.2.1", false),
-            ("::1", false), ("::", false), ("fc00::1", false), ("fd12::1", false), ("fe80::1", false), ("ff02::1", false), ("2001:db8::1", false),
-            ("::ffff:127.0.0.1", false), ("::ffff:169.254.169.254", false), ("::127.0.0.1", false), ("64:ff9b::7f00:1", false),
-            ("1.1.1.1", true), ("8.8.8.8", true), ("2606:4700:4700::1111", true), ("::ffff:1.1.1.1", true),
+            ("127.0.0.1", false),
+            ("10.0.0.1", false),
+            ("172.16.0.1", false),
+            ("192.168.1.1", false),
+            ("169.254.169.254", false),
+            ("100.64.0.4", false),
+            ("0.0.0.0", false),
+            ("255.255.255.255", false),
+            ("224.0.0.1", false),
+            ("192.0.2.1", false),
+            ("::1", false),
+            ("::", false),
+            ("fc00::1", false),
+            ("fd12::1", false),
+            ("fe80::1", false),
+            ("ff02::1", false),
+            ("2001:db8::1", false),
+            ("::ffff:127.0.0.1", false),
+            ("::ffff:169.254.169.254", false),
+            ("::127.0.0.1", false),
+            ("64:ff9b::7f00:1", false),
+            ("1.1.1.1", true),
+            ("8.8.8.8", true),
+            ("2606:4700:4700::1111", true),
+            ("::ffff:1.1.1.1", true),
         ] {
             assert_eq!(is_public_ip(ip.parse().unwrap()), want, "{ip}");
         }
@@ -283,7 +390,14 @@ mod tests {
     #[test]
     fn request_check_refuses_literals_and_services_unless_exempt() {
         let g = NetGuard::default();
-        for u in ["http://127.0.0.1:9/", "http://169.254.169.254/", "http://[::1]/", "http://2130706433/", "http://chromium:9222/json", "http://Firefox./"] {
+        for u in [
+            "http://127.0.0.1:9/",
+            "http://169.254.169.254/",
+            "http://[::1]/",
+            "http://2130706433/",
+            "http://chromium:9222/json",
+            "http://Firefox./",
+        ] {
             assert!(g.check_request(u).is_err(), "{u}");
         }
         assert!(g.check_request("https://example.com/").is_ok());
@@ -291,23 +405,59 @@ mod tests {
         assert!(g.check_request("http://127.0.0.1:8080/").is_ok());
         assert!(g.check_request("http://127.0.0.1:8081/").is_err());
         assert!(g.check_request("http://[::1]:5/").is_ok());
-        assert!(NetGuard::default().with_services(["engine-a".to_string()]).check_request("http://engine-a/").is_err());
+        assert!(
+            NetGuard::default()
+                .with_services(["engine-a".to_string()])
+                .check_request("http://engine-a/")
+                .is_err()
+        );
     }
 
     #[test]
     fn loopback_names_and_every_literal_notation_are_refused_for_each_request() {
         let g = NetGuard::default().with_services(["periscope-engine".to_string()]);
         for u in [
-            "http://localhost/", "ws://localhost:9224/session", "http://LocalHost./", "http://localhost.:9224/", "http://a.localhost/", "wss://x.y.localhost:9224/",
-            "http://localhost.localdomain/", "http://ip6-localhost/", "http://ip6-loopback/", "http://\u{ff4c}ocalhost/", "http://%6c%6f%63%61%6c%68%6f%73%74/",
-            "ws://127.0.0.1:9224/session", "ws://127.1/", "ws://2130706433/", "ws://0x7f000001/", "ws://0x7f.0.0.1/", "ws://017700000001/", "ws://0177.0.0.1/",
-            "ws://[::1]:9224/", "ws://[0:0:0:0:0:0:0:1]/", "ws://[::ffff:127.0.0.1]/", "ws://[::ffff:7f00:1]/", "ws://[::127.0.0.1]/", "ws://0.0.0.0:9224/", "ws://[::]/",
-            "ws://chromium:9224/", "ws://FIREFOX/", "ws://moli:9224/", "ws://lightpanda./", "ws://periscope-engine:9224/",
+            "http://localhost/",
+            "ws://localhost:9224/session",
+            "http://LocalHost./",
+            "http://localhost.:9224/",
+            "http://a.localhost/",
+            "wss://x.y.localhost:9224/",
+            "http://localhost.localdomain/",
+            "http://ip6-localhost/",
+            "http://ip6-loopback/",
+            "http://\u{ff4c}ocalhost/",
+            "http://%6c%6f%63%61%6c%68%6f%73%74/",
+            "ws://127.0.0.1:9224/session",
+            "ws://127.1/",
+            "ws://2130706433/",
+            "ws://0x7f000001/",
+            "ws://0x7f.0.0.1/",
+            "ws://017700000001/",
+            "ws://0177.0.0.1/",
+            "ws://[::1]:9224/",
+            "ws://[0:0:0:0:0:0:0:1]/",
+            "ws://[::ffff:127.0.0.1]/",
+            "ws://[::ffff:7f00:1]/",
+            "ws://[::127.0.0.1]/",
+            "ws://0.0.0.0:9224/",
+            "ws://[::]/",
+            "ws://chromium:9224/",
+            "ws://FIREFOX/",
+            "ws://moli:9224/",
+            "ws://lightpanda./",
+            "ws://periscope-engine:9224/",
             "not a url",
         ] {
             assert!(g.check_request(u).is_err(), "{u}");
         }
-        for u in ["https://example.com/", "wss://example.com/socket", "https://notlocalhost.example/", "https://localhost.example/", "https://1.1.1.1/"] {
+        for u in [
+            "https://example.com/",
+            "wss://example.com/socket",
+            "https://notlocalhost.example/",
+            "https://localhost.example/",
+            "https://1.1.1.1/",
+        ] {
             assert!(g.check_request(u).is_ok(), "{u}");
         }
     }
@@ -315,16 +465,29 @@ mod tests {
     #[test]
     fn plain_http_is_refused_unless_exempt_or_switched_off() {
         let g = NetGuard::default();
-        for u in ["http://example.com/", "ws://example.com/s", "http://1.1.1.1/", "http://EXAMPLE.com:8080/x"] {
+        for u in [
+            "http://example.com/",
+            "ws://example.com/s",
+            "http://1.1.1.1/",
+            "http://EXAMPLE.com:8080/x",
+        ] {
             assert_eq!(g.check_request(u).unwrap_err(), REFUSED_PLAIN_HTTP, "{u}");
         }
-        for u in ["https://example.com/", "wss://example.com/s", "data:text/plain,x", "blob:https://example.com/id"] {
+        for u in [
+            "https://example.com/",
+            "wss://example.com/s",
+            "data:text/plain,x",
+            "blob:https://example.com/id",
+        ] {
             assert!(g.check_request(u).is_ok(), "{u}");
         }
         let exempt = NetGuard::default().with_exempt("127.0.0.1:8123,[::1]");
         assert!(exempt.check_request("http://127.0.0.1:8123/").is_ok());
         assert!(exempt.check_request("http://[::1]/").is_ok());
-        assert!(exempt.check_request("http://127.0.0.1:9/").is_err(), "another port is not exempt");
+        assert!(
+            exempt.check_request("http://127.0.0.1:9/").is_err(),
+            "another port is not exempt"
+        );
         let mut off = NetGuard::default();
         off.allow_http = true;
         assert!(off.check_request("http://example.com/").is_ok());
@@ -341,9 +504,23 @@ mod tests {
     #[test]
     fn a_refusal_names_no_address_and_no_host() {
         let g = NetGuard::default();
-        for u in ["http://10.1.2.3:8080/x", "http://[fd12::7]/", "http://2130706433/", "http://chromium:9222/", "http://secret-box.localhost/"] {
+        for u in [
+            "http://10.1.2.3:8080/x",
+            "http://[fd12::7]/",
+            "http://2130706433/",
+            "http://chromium:9222/",
+            "http://secret-box.localhost/",
+        ] {
             let why = g.check_request(u).unwrap_err();
-            for leak in ["10.1.2.3", "fd12", "127.0.0.1", "2130706433", "chromium", "secret-box", "8080"] {
+            for leak in [
+                "10.1.2.3",
+                "fd12",
+                "127.0.0.1",
+                "2130706433",
+                "chromium",
+                "secret-box",
+                "8080",
+            ] {
                 assert!(!why.contains(leak), "{u}: {why}");
             }
             assert!(g.is_internal(u));
@@ -354,7 +531,16 @@ mod tests {
     #[tokio::test]
     async fn navigate_check_refuses_schemes_and_private_names() {
         let g = NetGuard::default();
-        for u in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,x", "view-source:http://a.test/", "chrome://version", "about:srcdoc", "http://localhost/", "http://127.0.0.1/"] {
+        for u in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "view-source:http://a.test/",
+            "chrome://version",
+            "about:srcdoc",
+            "http://localhost/",
+            "http://127.0.0.1/",
+        ] {
             assert!(g.check_navigate(u).await.is_err(), "{u}");
         }
         assert!(g.check_navigate("about:blank").await.is_ok());

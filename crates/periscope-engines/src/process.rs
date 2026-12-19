@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -115,8 +115,22 @@ impl Drop for Running {
     fn drop(&mut self) {
         if self.child.is_some() {
             self.kill_group();
-            if let Some(c) = self.child.as_mut() {
+            if let Some(mut c) = self.child.take() {
                 let _ = c.start_kill();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    match c.try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) if Instant::now() >= deadline => break,
+                        Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+                    }
+                }
+            }
+            // The profile directory is removed when this value's fields drop; wait for the whole group so no
+            // dying browser can recreate a file in the directory while it is being removed.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.pid != 0 && group_members(self.pid) > 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
             }
         }
     }
