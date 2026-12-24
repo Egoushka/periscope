@@ -90,3 +90,18 @@ export async function freePort(): Promise<number> {
   await new Promise((done) => server.close(done));
   return port;
 }
+
+/** The first of `count` free ports in a row. */
+export async function freePorts(count: number): Promise<number> {
+  for (let tries = 0; tries < 50; tries++) {
+    const first = await freePort();
+    if (first + count > 65_536) continue;
+    const servers = Array.from({ length: count }, () => createServer());
+    const taken = await Promise.allSettled(
+      servers.map((s, i) => new Promise<void>((done, fail) => s.once('error', fail).listen(first + i, '127.0.0.1', done))),
+    );
+    await Promise.all(servers.filter((s) => s.listening).map((s) => new Promise((done) => s.close(done))));
+    if (taken.every((t) => t.status === 'fulfilled')) return first;
+  }
+  throw new Error(`no ${count} free ports in a row`);
+}
