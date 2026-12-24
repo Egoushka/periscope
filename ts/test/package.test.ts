@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -40,13 +40,18 @@ export async function use(page: Page): Promise<string | null> {
 test('typed', async ({ page }: { page: Page }) => { await use(page); });
 `;
 
+test('the notices in the package are those of the repository', () => {
+  const read = (...path: string[]) => readFileSync(join(packageDir, ...path), 'utf8');
+  for (const file of ['LICENSE', 'THIRD-PARTY-NOTICES']) assert.equal(read(file), read('..', file), file);
+});
+
 test('npm pack, install, run', async () => {
   const root = mkdtempSync(join(tmpdir(), 'periscope-pack-'));
   try {
     const npm = (cwd: string, ...args: string[]) => execFileSync('npm', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
     const [{ filename, files }] = JSON.parse(npm(packageDir, 'pack', '--json', '--silent', '--pack-destination', root));
     const shipped = files.map((f: { path: string }) => f.path);
-    for (const file of ['LICENSE', 'README.md', 'package.json', 'dist/index.js', 'dist/index.d.ts', 'dist/worker.js']) assert.ok(shipped.includes(file), file);
+    for (const file of ['LICENSE', 'THIRD-PARTY-NOTICES', 'README.md', 'package.json', 'dist/index.js', 'dist/index.d.ts', 'dist/worker.js']) assert.ok(shipped.includes(file), file);
     assert.deepEqual(shipped.filter((f: string) => /^(src|test|node_modules)\//.test(f)), []);
 
     const project = join(root, 'project');
