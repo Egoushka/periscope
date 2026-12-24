@@ -390,6 +390,15 @@ impl Rig {
         Arc::new(().serve(StreamableHttpClientTransport::from_config(cfg)).await.expect("connect the agent MCP client to /mcp"))
     }
 
+    /// Opens the live view of a session as its owner.
+    pub async fn live(&self, session: &str) -> LiveView {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let url = format!("{}/api/sessions/{session}/live", self.control.replacen("http", "ws", 1));
+        let mut req = url.into_client_request().expect("live socket request");
+        req.headers_mut().insert("authorization", format!("Bearer {OWNER_TOKEN}").parse().expect("authorization header"));
+        LiveView(tokio_tungstenite::connect_async(req).await.expect("open the live socket").0)
+    }
+
     /// The person's input path: sends events over the live socket as the owner, then returns the text events
     /// (state changes, `rejected`) seen while it settled.
     pub async fn live_input(&self, session: &str, events: &[Value]) -> Vec<Value> {
@@ -427,6 +436,37 @@ impl Rig {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+    }
+}
+
+pub struct LiveView(tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>);
+
+impl LiveView {
+    /// The next picture (JPEG), or None when none comes in time.
+    pub async fn picture(&mut self, within: Duration) -> Option<Vec<u8>> {
+        use tokio_tungstenite::tungstenite::Message;
+        let next = async {
+            loop {
+                match futures_util::StreamExt::next(&mut self.0).await {
+                    Some(Ok(Message::Binary(jpeg))) => return Some(jpeg.to_vec()),
+                    Some(Ok(_)) => {}
+                    _ => return None,
+                }
+            }
+        };
+        tokio::time::timeout(within, next).await.ok().flatten()
+    }
+
+    /// The last picture once no other follows for a second.
+    pub async fn settled(&mut self) -> Option<Vec<u8>> {
+        let mut last = self.picture(Duration::from_secs(10)).await?;
+        for _ in 0..50 {
+            match self.picture(Duration::from_secs(1)).await {
+                Some(p) => last = p,
+                None => break,
+            }
+        }
+        Some(last)
     }
 }
 

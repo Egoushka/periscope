@@ -3,6 +3,7 @@
 
 mod bidi;
 mod browser;
+mod cast;
 mod conn;
 mod downloads;
 mod engine;
@@ -29,7 +30,8 @@ pub use browser::{connect, connect_with, Browser, Context, ONE_SESSION};
 pub use downloads::{DownloadEnd, Quarantine, QuarantinedFile, MAX_FILES, MAX_FILE_BYTES};
 pub use engine::{Engine, Protocol};
 pub use error::{Error, Result};
-pub use page::{FrameLookup, FrameRef, NavigationResponse, Page, PageEvent, PageEvents, Progress, Screencast, WALKER_JS};
+pub use cast::Screencast;
+pub use page::{FrameLookup, FrameRef, NavigationResponse, Page, PageEvent, PageEvents, Progress, WALKER_JS};
 pub use popups::Popup;
 pub use snapshot::{snapshot_diff, Node, Snapshot};
 pub use types::{ConnectOptions, Cookie, Frame, JsError, LayoutMode, MouseButton, OriginStorage, StorageState};

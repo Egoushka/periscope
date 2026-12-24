@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
 use periscope::adapter::Connector;
 use periscope::auth::Auth;
 use periscope::driver_seam::{ContextHost, DriverResult, InputEvent, PageDriver};
@@ -117,7 +119,7 @@ fn pixels(png: &[u8]) -> Vec<u8> {
 }
 
 /// The first frame comes at once, later ones when the page changed or a second passed, as a screencast does.
-struct Shown(Arc<Page>, Mutex<bool>);
+struct Shown(Arc<Page>);
 
 #[async_trait]
 impl PageDriver for Shown {
@@ -156,12 +158,13 @@ impl PageDriver for Shown {
         self.0.act(e);
         Ok(())
     }
-    async fn next_frame(&self) -> DriverResult<Option<Vec<u8>>> {
-        let first = !std::mem::replace(&mut *self.1.lock().unwrap(), true);
-        if !first {
-            let _ = tokio::time::timeout(Duration::from_secs(1), self.0.changed.notified()).await;
-        }
-        Ok(Some(self.0.draw()))
+    fn frames(&self) -> DriverResult<BoxStream<'static, Vec<u8>>> {
+        let later = futures_util::stream::unfold(self.0.clone(), |page| async {
+            let _ = tokio::time::timeout(Duration::from_secs(1), page.changed.notified()).await;
+            Some((page.draw(), page))
+        });
+        let page = self.0.clone();
+        Ok(futures_util::stream::once(async move { page.draw() }).chain(later).boxed())
     }
 }
 
@@ -175,7 +178,7 @@ impl ContextHost for Host {
             changed: Notify::new(),
         });
         self.0.lock().unwrap().push(page.clone());
-        Ok(Box::new(Shown(page, Mutex::new(false))))
+        Ok(Box::new(Shown(page)))
     }
     async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)> {
         Ok((Some(200 << 20), Some(8 << 30)))

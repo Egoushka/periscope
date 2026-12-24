@@ -1553,6 +1553,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn events_that_are_not_read_at_the_end_count_as_lost() {
+        let dir = Dir::new("behind");
+        let r = dir.start();
+        let (slow, done) = (Arc::new(Progress::new(1, 5)), Arc::new(Progress::new(5, 5)));
+        r.follow(slow.clone());
+        r.follow(done.clone());
+        r.follow(Arc::new(Progress::new(1, 9)));
+        r.stop(&json!({"status": "passed"})).await.unwrap();
+        assert_eq!(dir.trace().1.last().unwrap()["lost"], 4, "a page that is gone is not waited for");
+    }
+
+    #[tokio::test]
     async fn no_field_line_or_file_grows_without_end() {
         let dir = Dir::new("size");
         let r = dir.start();

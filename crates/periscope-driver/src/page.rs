@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, watch};
 
 use crate::browser::BrowserInner;
 use crate::conn::{Event, CLOSED_EVENT};
@@ -35,6 +35,8 @@ struct PageInner {
     state: Arc<Mutex<PageState>>,
     /// Advances whenever an event changes the page state, waking `wait_network_idle` without polling.
     net: watch::Sender<u64>,
+    /// The running screencast, if any; see `cast.rs`.
+    cast: Mutex<Option<Arc<crate::cast::Slot>>>,
 }
 
 #[derive(Default)]
@@ -170,7 +172,6 @@ pub(crate) fn parse_screencast_frame(params: &Value) -> Option<(Frame, u64)> {
     Some((Frame { jpeg, width: dim("deviceWidth"), height: dim("deviceHeight") }, ack))
 }
 
-/// Stream of JPEG frames. Dropping it, or `stop()`, ends the screencast.
 /// One protocol event of a page's session.
 #[derive(Debug, Clone)]
 pub struct PageEvent {
@@ -202,6 +203,10 @@ pub struct Progress {
 }
 
 impl Progress {
+    pub fn new(read: u64, sent: u64) -> Progress {
+        Progress { read: read.into(), sent: sent.into() }
+    }
+
     /// Events read, and events sent when the last one was read.
     pub fn now(&self) -> (u64, u64) {
         (self.read.load(Ordering::SeqCst), self.sent.load(Ordering::SeqCst))
@@ -237,21 +242,6 @@ impl PageEvents {
                 Err(_) => return None,
             }
         }
-    }
-}
-
-pub struct Screencast {
-    rx: mpsc::Receiver<Frame>,
-    page: Page,
-}
-
-impl Screencast {
-    /// `None` when the page or connection closed.
-    pub async fn next(&mut self) -> Option<Frame> {
-        self.rx.recv().await
-    }
-    pub async fn stop(self) {
-        let _ = self.page.cdp("Page.stopScreencast", json!({})).await;
     }
 }
 
@@ -359,11 +349,27 @@ impl Page {
                 }
             });
         }
-        Page { inner: Arc::new(PageInner { browser: browser.clone(), ctx, target: target.clone(), session, state, net }) }
+        Page { inner: Arc::new(PageInner { browser: browser.clone(), ctx, target: target.clone(), session, state, net, cast: Mutex::default() }) }
     }
 
     pub(crate) fn ctx(&self) -> Option<&String> {
         self.inner.ctx.as_ref()
+    }
+
+    pub(crate) fn cast_slot(&self) -> &Mutex<Option<Arc<crate::cast::Slot>>> {
+        &self.inner.cast
+    }
+
+    pub(crate) fn engine(&self) -> Engine {
+        self.inner.browser.engine
+    }
+
+    pub(crate) fn is_session(&self, id: Option<&str>) -> bool {
+        id == Some(self.inner.session.as_str())
+    }
+
+    pub(crate) fn events_of_browser(&self) -> broadcast::Receiver<Event> {
+        self.inner.browser.conn.subscribe()
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -878,41 +884,6 @@ impl Page {
         let r = self.cdp("Page.captureScreenshot", json!({"format": "png", "clip": clip, "captureBeyondViewport": true})).await?;
         let data = r["data"].as_str().ok_or_else(|| Error::protocol("captureScreenshot returned no data"))?;
         base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| Error::protocol(format!("bad screenshot data: {e}")))
-    }
-
-    /// CDP: `Page.startScreencast` with ack. BiDi (Firefox): polls `browsingContext.captureScreenshot` (JPEG).
-    /// `Unsupported` on Lightpanda and on moli without `--layout`.
-    pub async fn screencast(&self) -> Result<Screencast> {
-        if self.inner.browser.engine == Engine::Lightpanda {
-            return Err(Error::Unsupported("Lightpanda has no screencast".into()));
-        }
-        let mut rx = self.inner.browser.conn.subscribe();
-        let (tx, frames) = mpsc::channel::<Frame>(2);
-        self.cdp("Page.startScreencast", json!({"format": "jpeg", "quality": 70, "everyNthFrame": 1})).await?;
-        let page = self.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = tx.closed() => {
-                        let _ = page.cdp("Page.stopScreencast", json!({})).await;
-                        break;
-                    }
-                    ev = rx.recv() => match ev {
-                        Ok(ev) if ev.method == "Page.screencastFrame" && ev.session_id.as_deref() == Some(page.inner.session.as_str()) => {
-                            if let Some((frame, ack)) = parse_screencast_frame(&ev.params) {
-                                // Ack at once so the browser keeps producing; a slow reader loses frames instead of stalling it.
-                                let _ = page.cdp("Page.screencastFrameAck", json!({"sessionId": ack})).await;
-                                let _ = tx.try_send(frame);
-                            }
-                        }
-                        Ok(ev) if ev.method == CLOSED_EVENT => break,
-                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(_) => break,
-                    }
-                }
-            }
-        });
-        Ok(Screencast { rx: frames, page: self.clone() })
     }
 
     /// Waits until no request is in flight and none started for a quiet period. Wakes when an event advances

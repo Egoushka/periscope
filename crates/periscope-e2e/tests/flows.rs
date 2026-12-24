@@ -157,3 +157,34 @@ async fn an_open_session_is_listed_and_a_closed_one_is_gone() {
     let gone = rig.http.get(format!("{}/api/sessions/{id}", rig.control)).bearer_auth("e2e-owner-token").send().await.expect("GET closed session");
     assert_eq!(gone.status().as_u16(), 404, "a closed session can still be fetched");
 }
+
+/// A still page sends one picture and then nothing, so whoever looks later depends on that one being kept, and on a new
+/// one once nobody had been looking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_viewer_of_a_still_page_gets_its_current_picture() {
+    let rig = Rig::start(ENGINE).await;
+    let id = rig.open("read").await;
+    rig.navigate(&id, "/page.html").await;
+
+    let mut one = rig.live(&id).await;
+    let page = one.settled().await.expect("the first viewer gets no picture");
+    let mut two = rig.live(&id).await;
+    let seen = two.settled().await.expect("a second viewer gets no picture while the first looks on");
+    assert!(seen == page, "two viewers of one still page see different pictures");
+    drop((one, two));
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let again = rig.live(&id).await.settled().await.expect("no picture when the live view opens again");
+    assert!(again == page, "the still page looks different when the live view opens again");
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    rig.navigate(&id, "/form.html").await;
+    let next = rig.live(&id).await.picture(Duration::from_secs(10)).await.expect("no picture of the page opened while nobody looked");
+    assert!(next != page, "the live view shows the page from before");
+
+    for n in 0..15 {
+        let mut v = rig.live(&id).await;
+        assert!(v.picture(Duration::from_secs(5)).await.is_some(), "opening {n} of the live view stayed blank");
+    }
+    rig.close(&id).await;
+}

@@ -99,14 +99,19 @@ async fn screencast_polls_and_skips_unchanged_frames() {
     let fake = start(bidi_handler(|_| Ok(Value::Null))).await;
     let b = connect(&fake.http, Engine::Firefox).await.unwrap();
     let p = b.default_context().new_page().await.unwrap();
-    let mut cast = p.screencast().await.unwrap();
+    let mut cast = p.screencast().unwrap();
     let f = tokio::time::timeout(Duration::from_secs(5), cast.next()).await.unwrap().unwrap();
     assert_eq!(f.jpeg, vec![0, 1, 2]);
     // The fake always returns the same image: no second frame arrives.
     assert!(tokio::time::timeout(Duration::from_millis(300), cast.next()).await.is_err());
     assert!(fake.calls_of("browsingContext.captureScreenshot").len() >= 2);
     assert_eq!(fake.calls_of("browsingContext.captureScreenshot")[0].params["format"]["type"], "image/jpeg");
-    cast.stop().await;
+    // Nobody watches any more, so the polling ends.
+    drop(cast);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let taken = fake.calls_of("browsingContext.captureScreenshot").len();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(fake.calls_of("browsingContext.captureScreenshot").len(), taken);
 }
 
 #[tokio::test]

@@ -26,7 +26,7 @@ pub async fn connect_with(endpoint: &str, engine: Engine, opts: ConnectOptions) 
   - snapshot: `snapshot() -> Snapshot`
   - ref actions: `click(ref)`, `type_text(ref, text)` (replaces content), `select(ref, value)` (option value or label), `submit(ref)` (`requestSubmit`)
   - raw input, viewport pixels: `mouse_move`, `mouse_down(x,y,MouseButton)`, `mouse_up`, `mouse_click(x,y)`, `scroll(x,y,dx,dy)`, `key(name)`, `key_down`, `key_up`, `insert_text(text)`. Safe to call from a WebSocket handler (each call is one protocol round trip; the page handle is Clone and Send).
-  - output: `screenshot_png`, `screencast() -> Screencast` (`next().await -> Option<Frame{jpeg,width,height}>`, `stop()`)
+  - output: `screenshot_png`, `screencast() -> Screencast` (`next().await -> Option<Frame{jpeg,width,height}>`: the current frame first, then newer ones). Every viewer calls it for itself; they share one screencast, which starts with the first and stops after the last is dropped
   - waits: `wait_network_idle(timeout)`, `wait_for_text(text, timeout)`, `wait_for_ref(ref, timeout)`
   - diagnostics: `js_errors() -> Vec<JsError>`, `has_layout()`
 - `Error` (non_exhaustive): `Unsupported`, `ElementNotFound`, `Protocol{code,message}`, `Timeout`, `Closed`, `Script`, `Connect`.

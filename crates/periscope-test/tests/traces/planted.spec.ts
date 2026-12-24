@@ -104,8 +104,10 @@ test('has a cookie for a moment', async ({ page }) => {
   const site = await serve((_, res) => {
     res.writeHead(200, html);
     res.end(`<script>
-      document.cookie = 'brief=BriefPlanted9; path=/'; console.log('brief BriefPlanted9');
-      setTimeout(() => { document.cookie = 'brief=; path=/; max-age=0'; }, 20);
+      setTimeout(() => {
+        document.cookie = 'brief=BriefPlanted9'; console.log('brief BriefPlanted9');
+        document.cookie = 'brief=; max-age=0';
+      }, 300);
     </script>`);
   });
   try {
