@@ -6,28 +6,124 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::testutil::{cdp_handler, start, Reply};
-use crate::{connect, snapshot_diff, Cookie, Engine, Error, FrameLookup, OriginStorage, Snapshot, StorageState};
+use crate::{connect, snapshot_diff, Cookie, Engine, Error, FrameLookup, OriginStorage, Screencast, Snapshot, StorageState};
 
 #[tokio::test]
 async fn screencast_frames_are_acked_and_dropped_when_slow() {
     let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
     let b = connect(&fake.http, Engine::Chromium).await.unwrap();
     let p = b.default_context().new_page().await.unwrap();
-    let mut cast = p.screencast().await.unwrap();
-    assert_eq!(fake.calls_of("Page.startScreencast").len(), 1);
+    let mut cast = p.screencast().unwrap();
+    called(&fake, "Page.startScreencast", 1).await;
     for n in 1..=6u64 {
-        fake.event("S1", "Page.screencastFrame", json!({"data": "AAEC", "sessionId": n, "metadata": {"deviceWidth": 800.0, "deviceHeight": 600.0}}));
+        let data = if n < 6 { "AAEC" } else { "AgIC" };
+        fake.event("S1", "Page.screencastFrame", json!({"data": data, "sessionId": n, "metadata": {"deviceWidth": 800.0, "deviceHeight": 600.0}}));
     }
     // Events for another session are ignored.
     fake.event("OTHER", "Page.screencastFrame", json!({"data": "AAEC", "sessionId": 99}));
-    let f = tokio::time::timeout(Duration::from_secs(5), cast.next()).await.unwrap().unwrap();
-    assert_eq!((f.jpeg.clone(), f.width, f.height), (vec![0, 1, 2], Some(800), Some(600)));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    called(&fake, "Page.screencastFrameAck", 6).await;
     let acks: Vec<u64> = fake.calls_of("Page.screencastFrameAck").iter().map(|c| c.params["sessionId"].as_u64().unwrap()).collect();
     assert_eq!(acks, vec![1, 2, 3, 4, 5, 6], "every frame is acked even when the reader lags");
-    cast.stop().await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!fake.calls_of("Page.stopScreencast").is_empty());
+    let f = frame(&mut cast).await;
+    assert_eq!((f.jpeg, f.width, f.height), (vec![2, 2, 2], Some(800), Some(600)), "a slow viewer gets the newest frame");
+    assert!(fake.calls_of("Page.stopScreencast").is_empty());
+    drop(cast);
+    called(&fake, "Page.stopScreencast", 1).await;
+}
+
+async fn frame(cast: &mut Screencast) -> crate::Frame {
+    tokio::time::timeout(Duration::from_secs(5), cast.next()).await.expect("no frame in time").expect("the screencast ended")
+}
+
+/// Waits until the browser got `method` `n` times.
+async fn called(fake: &crate::testutil::Fake, method: &str, n: usize) {
+    let done = async {
+        while fake.calls_of(method).len() < n {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), done).await.unwrap_or_else(|_| panic!("{method} came fewer than {n} times"));
+    assert_eq!(fake.calls_of(method).len(), n, "{method}");
+}
+
+/// A browser with a still page: it sends one frame when a screencast starts from standstill, and none when it is told
+/// to start while one runs. The frame is `picture`.
+async fn still_page(picture: Arc<Mutex<&'static str>>) -> crate::testutil::Fake {
+    let inner = cdp_handler(|_| Ok(Value::Null));
+    let on = Mutex::new(false);
+    start(move |c| {
+        let was = match c.method.as_str() {
+            "Page.startScreencast" => std::mem::replace(&mut *on.lock().unwrap(), true),
+            "Page.stopScreencast" => {
+                *on.lock().unwrap() = false;
+                true
+            }
+            _ => true,
+        };
+        let (reply, mut events) = inner(c);
+        if !was {
+            events.push(json!({"method": "Page.screencastFrame", "sessionId": "S1", "params": {"data": *picture.lock().unwrap(), "sessionId": 1}}));
+        }
+        (reply, events)
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_wait_given_up_during_the_start_loses_no_frame() {
+    let fake = still_page(Arc::new(Mutex::new("AAEC"))).await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let p = b.default_context().new_page().await.unwrap();
+    let mut cast = p.screencast().unwrap();
+    // Dropped at its first pause, as the live socket does on any other event.
+    tokio::select! { biased; _ = cast.next() => panic!("no frame can be here yet"), _ = std::future::ready(()) => {} }
+    called(&fake, "Page.screencastFrameAck", 1).await;
+    assert_eq!(frame(&mut cast).await.jpeg, [0, 1, 2]);
+    assert_eq!(fake.calls_of("Page.startScreencast").len(), 1);
+}
+
+#[tokio::test]
+async fn every_viewer_of_a_still_page_gets_the_current_frame() {
+    let fake = still_page(Arc::new(Mutex::new("AAEC"))).await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let p = b.default_context().new_page().await.unwrap();
+    let (mut one, mut two) = (p.screencast().unwrap(), p.screencast().unwrap());
+    assert_eq!((frame(&mut one).await.jpeg, frame(&mut two).await.jpeg), (vec![0, 1, 2], vec![0, 1, 2]));
+    // The page changed twice while the second did not look; whoever joins now sees the newest only.
+    for (n, data) in [(2, "AAAA"), (3, "AgIC")] {
+        fake.event("S1", "Page.screencastFrame", json!({"data": data, "sessionId": n}));
+    }
+    called(&fake, "Page.screencastFrameAck", 3).await;
+    let mut late = p.screencast().unwrap();
+    assert_eq!((frame(&mut two).await.jpeg, frame(&mut late).await.jpeg), (vec![2, 2, 2], vec![2, 2, 2]));
+    assert_eq!(fake.calls_of("Page.startScreencast").len(), 1, "viewers share one screencast");
+    drop(one);
+    drop(two);
+    fake.event("S1", "Page.screencastFrame", json!({"data": "AAEC", "sessionId": 4}));
+    assert_eq!(frame(&mut late).await.jpeg, [0, 1, 2], "it runs on for the last viewer");
+    assert!(fake.calls_of("Page.stopScreencast").is_empty());
+}
+
+/// Viewers come and go faster than the browser answers: each new one gets the page as it is now, and starts and stops
+/// reach the browser in turn, so none is left running unwatched or stopped under a viewer.
+#[tokio::test]
+async fn reopening_gives_the_page_as_it_is_now() {
+    let picture = Arc::new(Mutex::new("AAEC"));
+    let fake = still_page(picture.clone()).await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let p = b.default_context().new_page().await.unwrap();
+    assert_eq!(frame(&mut p.screencast().unwrap()).await.jpeg, [0, 1, 2]);
+    called(&fake, "Page.stopScreencast", 1).await;
+    *picture.lock().unwrap() = "AgIC";
+    assert_eq!(frame(&mut p.screencast().unwrap()).await.jpeg, [2, 2, 2], "a picture from before");
+    for wait in 0..30u64 {
+        tokio::time::sleep(Duration::from_micros(wait * 50)).await;
+        assert_eq!(frame(&mut p.screencast().unwrap()).await.jpeg, [2, 2, 2]);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let calls = fake.methods();
+    let turns: Vec<&str> = calls.iter().filter(|m| m.ends_with("Screencast")).map(|m| m.as_str()).collect();
+    assert!(turns.chunks(2).all(|t| t == ["Page.startScreencast", "Page.stopScreencast"]), "{turns:?}");
 }
 
 #[tokio::test]

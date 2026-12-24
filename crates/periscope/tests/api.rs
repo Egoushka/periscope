@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use futures_util::stream::BoxStream;
 use futures_util::{SinkExt, StreamExt};
 use periscope::adapter::Connector;
 use periscope::auth::Auth;
@@ -74,8 +75,14 @@ impl PageDriver for FakePage {
         self.0.log.lock().unwrap().push(format!("input {}", e.kind));
         Ok(())
     }
-    async fn next_frame(&self) -> DriverResult<Option<Vec<u8>>> {
-        std::future::pending().await
+    /// A still page whose one picture takes a while.
+    fn frames(&self) -> DriverResult<BoxStream<'static, Vec<u8>>> {
+        self.0.log.lock().unwrap().push("viewer".into());
+        let first = futures_util::stream::once(async {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            b"still".to_vec()
+        });
+        Ok(first.chain(futures_util::stream::pending()).boxed())
     }
 }
 
@@ -628,6 +635,48 @@ async fn next_text(ws: &mut Ws) -> serde_json::Value {
     tokio::time::timeout(std::time::Duration::from_secs(5), f)
         .await
         .expect("no text frame")
+}
+
+/// A picture on its way reaches every viewer, however many other events the socket handles meanwhile.
+#[tokio::test]
+async fn events_on_the_live_socket_lose_no_picture() {
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let r = chromium();
+    let (_, v) = json(&r.state, "POST", "/api/sessions", Some(OWNER), Some(open_body("read"))).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(r.state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let viewer = || async {
+        let mut req = format!("ws://{addr}/api/sessions/{id}/live").into_client_request().unwrap();
+        req.headers_mut().insert("authorization", format!("Bearer {OWNER}").parse().unwrap());
+        let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let (mut tx, mut rx) = ws.split();
+        // Each of these is refused, which is one more event for the socket's loop.
+        let noise = async {
+            loop {
+                let _ = tx.send(Message::Text(r#"{"type":"click","x":1,"y":2}"#.into())).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let picture = async {
+            while let Some(Ok(m)) = rx.next().await {
+                if let Message::Binary(b) = m {
+                    return Some(b.to_vec());
+                }
+            }
+            None
+        };
+        let within = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! { _ = noise => None, p = picture => p }
+        });
+        within.await.expect("the viewer got no picture")
+    };
+    let (one, two) = tokio::join!(viewer(), viewer());
+    assert_eq!((one.as_deref(), two.as_deref()), (Some(&b"still"[..]), Some(&b"still"[..])));
 }
 
 #[tokio::test]
