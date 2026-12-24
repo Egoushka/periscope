@@ -33,11 +33,83 @@
     }
   }
 
+  // Playwright's `:visible`, which no browser knows. A selector that has it is matched here, from the last part back.
+  const VISIBLE = /:visible(?![\w-])/;
+
+  // Cuts at every separator `sep(text, i)` measures (its length, 0 for none) outside strings, brackets and escapes.
+  // Returns [part, separator, part, ...].
+  function cut(text, sep) {
+    const out = [];
+    let from = 0, depth = 0, quote = '';
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (c === '\\') { i++; continue; }
+      if (quote) { if (c === quote) quote = ''; continue; }
+      if (c === '"' || c === "'") { quote = c; continue; }
+      const n = depth ? 0 : sep(text, i);
+      if (n) { out.push(text.slice(from, i), text.slice(i, i + n)); from = i + n; i = from - 1; continue; }
+      if (c === '(' || c === '[') depth++;
+      else if (c === ')' || c === ']') depth--;
+    }
+    out.push(text.slice(from));
+    return out;
+  }
+  const measure = (re) => (text, i) => { re.lastIndex = i; const m = re.exec(text); return m ? m[0].length : 0; };
+
+  // `div:visible > a, b` as [[{ css, visible, nested }, '>', {...}], [{...}]].
+  function parseVisible(selector) {
+    const wrong = (why) => new Fail('invalid', 'invalid selector "' + selector + '": ' + why);
+    const compound = (text) => {
+      if (!text) throw wrong('a part is empty');
+      const c = { css: '', visible: false, scope: false, nested: [] };
+      cut(text, measure(/:visible(?![\w-])|:scope(?![\w-])/y)).forEach((part, i) => {
+        if (i % 2) { if (part === ':scope') c.scope = true; else c.visible = true; return; }
+        const pieces = cut(part, (t, j) => {
+          const m = /^:(not|is|where|has)\(/i.exec(t.slice(j, j + 7));
+          if (!m) return 0;
+          const end = cut(t.slice(j + m[0].length), (s, k) => (s[k] === ')' ? s.length - k : 0))[0].length;
+          return m[0].length + end + 1;
+        });
+        pieces.forEach((piece, k) => {
+          if (k % 2 === 0 || !VISIBLE.test(piece)) { c.css += piece; return; }
+          const open = piece.indexOf('(');
+          const name = piece.slice(1, open).toLowerCase();
+          if (name === 'has') throw wrong(':visible inside :has() is not supported; use locator.filter({ has })');
+          c.nested.push({ not: name === 'not', list: parseVisible(piece.slice(open + 1, -1)) });
+        });
+      });
+      c.css = c.css || '*';
+      try { document.createDocumentFragment().querySelector(c.css); } catch (e) { throw wrong(e.message); }
+      return c;
+    };
+    return cut(selector, measure(/,/y)).filter((_, i) => i % 2 === 0).map((one) =>
+      cut(one.trim(), measure(/\s*[>+~]\s*|\s+/y)).map((part, i) => (i % 2 ? part.trim() || ' ' : compound(part))));
+  }
+
+  function fits(el, chain, scope, at = chain.length - 1) {
+    const c = chain[at];
+    if (c.scope && el !== scope) return false;
+    if (!el.matches(c.css) || (c.visible && !isVisible(el))) return false;
+    if (!c.nested.every((n) => n.list.some((l) => fits(el, l, scope)) !== n.not)) return false;
+    if (at === 0) return true;
+    const how = chain[at - 1];
+    const next = (e) => (how === '>' || how === ' ' ? e.parentElement : e.previousElementSibling);
+    for (let e = next(el); e; e = next(e)) {
+      if (fits(e, chain, scope, at - 2)) return true;
+      if (how === '>' || how === '+') return false;
+    }
+    return false;
+  }
+
   function queryDeep(root, selector) {
     const out = [];
+    const parsed = VISIBLE.test(selector) ? parseVisible(selector) : null;
     const walk = (r) => {
       let found;
-      try { found = r.querySelectorAll(selector); } catch (e) { throw new Fail('invalid', 'invalid selector "' + selector + '": ' + e.message); }
+      if (parsed) found = Array.from(r.querySelectorAll('*')).filter((el) => parsed.some((chain) => fits(el, chain, root === document ? document.documentElement : root)));
+      else {
+        try { found = r.querySelectorAll(selector); } catch (e) { throw new Fail('invalid', 'invalid selector "' + selector + '": ' + e.message); }
+      }
       for (const e of found) out.push(e);
       if (r.shadowRoot) walk(r.shadowRoot);
       for (const h of r.querySelectorAll('*')) if (h.shadowRoot) walk(h.shadowRoot);

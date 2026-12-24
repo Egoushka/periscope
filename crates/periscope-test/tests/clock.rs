@@ -64,8 +64,9 @@ async fn an_error_in_a_callback_is_the_error_of_the_move() {
     let f = Fixture::open(PAGE).await;
     let clock = f.page.clock();
     clock.install(None).await.unwrap();
-    eval(&f, "() => { setTimeout(() => { throw new Error('broken callback') }, 50); setTimeout(() => log.push('after'), 60); }").await;
-    let failed = clock.run_for(Duration::from_secs(1)).await.unwrap_err();
+    // The clock runs with real time between the calls, so the timers are far off: nothing but the move reaches them.
+    eval(&f, "() => { setTimeout(() => { throw new Error('broken callback') }, 60000); setTimeout(() => log.push('after'), 60001); }").await;
+    let failed = clock.run_for(Duration::from_secs(120)).await.unwrap_err();
     assert!(failed.message.contains("broken callback"), "{failed}");
     assert_eq!(eval(&f, "() => log.includes('after')").await, json!(true));
     // A callback that takes the page away ends the move, not the test.

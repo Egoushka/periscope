@@ -112,7 +112,7 @@ test('a noopener tab reaches the context, and a page that closes itself says so'
 test('waiting reports a timeout and an unknown event', async ({ page }) => {
   await page.goto(site.url);
   expect(await failure(page.waitForEvent('popup', { timeout: 50 }))).toContain('Timeout 50ms exceeded while waiting for event "popup"');
-  expect(await failure(page.waitForEvent('dialog'))).toContain('event "dialog" is not supported');
+  expect(await failure(page.waitForEvent('video'))).toContain('event "video" is not supported');
   const loaded = page.waitForEvent('load');
   await page.reload();
   await loaded;

@@ -4,7 +4,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { Clock, type ClockStep } from './clock.ts';
-import { Download, FileChooser, inputFiles, waitForEvent, type InputFile } from './events.ts';
+import { Dialog, Download, FileChooser, inputFiles, waitForEvent, type InputFile } from './events.ts';
 import { WebSocketRoute, socketMatcher } from './sockets.ts';
 import { PeriscopeError, SkipSignal, requireRpc, state } from './state.ts';
 
@@ -567,6 +567,9 @@ function headerPairs(headers: any): Array<[string, string]> {
   return Object.entries(headers ?? {}).map(([k, v]) => [k, String(v)]);
 }
 
+// As in Playwright, registering does nothing and says so in the console.
+const BLOCK_SERVICE_WORKERS = "if (navigator.serviceWorker) navigator.serviceWorker.register = async () => { console.warn('Service Worker registration blocked by Periscope Test'); };";
+
 export class Context {
   page?: Page;
   contextId: string;
@@ -596,6 +599,7 @@ export class Context {
     this._defaults = defaults ?? {};
     this._initScripts = [];
     this._routes = [];
+    if (this._defaults.serviceWorkers === 'block') this._initScripts.push({ script: BLOCK_SERVICE_WORKERS, arg: undefined });
   }
   _rpc() {
     return this._rpcClient ?? this.page?._rpc();
@@ -646,6 +650,7 @@ export class Context {
     for (const s of this._initScripts) await page.addInitScript(s.script, s.arg);
     for (const rt of this._routes) await page.route(rt.pattern, rt.handler);
     if (this._socketRoutes.length) await page._routeSockets();
+    if (this._handlers.get('dialog')?.length) page._ensureListen('dialog');
   }
   /** A page of this context opened another. It is held, and some held pages answer nothing, so its set-up is collected
    * and sent along with the call that lets it go on. */
@@ -677,8 +682,9 @@ export class Context {
     if (msg.opener) pagesById.get(msg.opener)?._emit('popup', page);
   }
   on(event: string, handler: Function) {
-    if (!['page', 'close'].includes(event)) throw new PeriscopeError('unsupported', `context.on: event "${event}" is not supported; "page" and "close" are`);
+    if (!['page', 'close', 'dialog'].includes(event)) throw new PeriscopeError('unsupported', `context.on: event "${event}" is not supported; "page", "close" and "dialog" are`);
     this._handlers.set(event, [...(this._handlers.get(event) ?? []), handler]);
+    if (event === 'dialog') for (const page of this._pages) page._ensureListen('dialog');
   }
   once(event: string, handler: Function) {
     const wrapped = (arg: any) => {
@@ -763,6 +769,9 @@ export class Browser {
   contexts() { return [...this._contexts]; }
   async newContext(given: any = {}): Promise<Context> {
     const options = { ...(state.contextDefaults ?? {}), ...(given ?? {}) };
+    if (![undefined, 'allow', 'block'].includes(options.serviceWorkers)) {
+      throw new PeriscopeError('invalid', `browser.newContext: serviceWorkers: expected one of (allow|block), received ${show(options.serviceWorkers)}`);
+    }
     const rpc = this._rpc();
     const r = await rpc.call('context.new', {});
     const ctx = new Context(rpc, r.context, options);
@@ -971,7 +980,7 @@ export class Worker {
 // What every page reports from the start.
 const BASE_EVENTS = ['console', 'pageerror', 'request', 'navigation', 'worker'];
 // Reported once something listens for it.
-const LAZY_EVENTS = ['response', 'requestfinished', 'requestfailed', 'websocket', 'load', 'domcontentloaded', 'download', 'filechooser'];
+const LAZY_EVENTS = ['response', 'requestfinished', 'requestfailed', 'websocket', 'load', 'domcontentloaded', 'download', 'filechooser', 'dialog'];
 const PAGE_EVENTS = ['console', 'pageerror', 'request', 'framenavigated', 'popup', 'close', ...LAZY_EVENTS];
 
 export class Page {
@@ -1156,6 +1165,8 @@ export class Page {
       this._emit(kind, new Download(this, msg));
     } else if (kind === 'filechooser') {
       this._emit(kind, new FileChooser(this, msg));
+    } else if (kind === 'dialog') {
+      this._onDialog(new Dialog(this, msg));
     } else if (kind === 'load' || kind === 'domcontentloaded') {
       this._emit(kind, this);
     } else if (kind === 'console') {
@@ -1204,6 +1215,16 @@ export class Page {
         this._websockets.delete(id);
       } else if (msg.action === 'socketerror') ws._emit('socketerror', String(msg.error ?? ''));
     }
+  }
+
+  _onDialog(dialog: Dialog) {
+    const heard = this._handlers.get('dialog')?.length || this._context._handlers.get('dialog')?.length;
+    if (heard) {
+      this._context._emit('dialog', dialog);
+      this._emit('dialog', dialog);
+      return;
+    }
+    void (dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss()).catch(() => {});
   }
 
   async _onRoute(ev: any) {
@@ -1390,6 +1411,12 @@ export class Page {
       if (Date.now() >= deadline) throw new Error(`page.waitForURL: Timeout ${timeoutMs}ms exceeded.\nURL: ${current}`);
       await new Promise((r) => setTimeout(r, 50));
     }
+  }
+
+  async setContent(html: string, opts?: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit'; timeout?: number }) {
+    const params: any = { page: this.pageId, html, state: opts?.waitUntil ?? 'load' };
+    if (opts?.timeout !== undefined) params.timeoutMs = opts.timeout;
+    await this._rpc().call('page.setContent', params);
   }
 
   async waitForLoadState(stateName = 'load', opts?: any) {
@@ -1604,7 +1631,9 @@ export class Locator {
 
   private async _act(method: string, params: any = {}, opts?: any) {
     if (opts?.timeout !== undefined) params = { ...params, timeoutMs: opts.timeout === 0 ? NO_LIMIT_MS : opts.timeout };
-    return this.page._rpc().call(`locator.${method}`, { locator: this._loc, ...params });
+    // Inside a test the limit follows the test's own, which `test.setTimeout` may have moved.
+    const timeoutMs = params?.timeoutMs ?? (state.currentTest ? state.actionTimeoutMs : undefined);
+    return this.page._rpc().call(`locator.${method}`, { locator: this._loc, ...params, timeoutMs });
   }
 
   locator(selector: string, opts?: any): Locator {
@@ -1871,8 +1900,45 @@ function assertValue(actual: any, negated: boolean, pass: boolean, message: stri
   if (negated ? pass : !pass) throw new AssertionError(negated ? `not: ${message}` : message);
 }
 
-function genericMatchers(actual: any, negated: boolean) {
+/** What `actual` threw: by being called, or, after `rejects` and `resolves`, by being an error itself. */
+function thrownBy(actual: any, settled: boolean): { value: any } | null {
+  if (settled && actual instanceof Error) return { value: actual };
+  if (typeof actual === 'function') {
+    try {
+      actual();
+    } catch (value) {
+      return { value };
+    }
+  } else if (!settled) {
+    throw new AssertionError(`expect(received).toThrow: received value must be a function\nReceived: ${show(actual)}`);
+  }
+  return null;
+}
+
+function throwsAs(value: any, expected: any): boolean {
+  const message = typeof value?.message === 'string' ? value.message : String(value);
+  if (expected === undefined) return true;
+  if (typeof expected === 'function') return value instanceof expected;
+  if (typeof expected === 'string') return message.includes(expected);
+  if (isAsymmetric(expected)) return expected.matches(value);
+  if (expected instanceof RegExp) return new RegExp(expected.source, expected.flags.replace(/[gy]/g, '')).test(message);
+  if (expected !== null && typeof expected === 'object') {
+    const custom = value instanceof Error && expected instanceof Error && expected.constructor.name !== 'Error';
+    return message === expected.message && isDeepStrictEqual(value?.cause, expected.cause) && (!custom || value instanceof expected.constructor);
+  }
+  throw new AssertionError(`toThrow: expected value must be a string or regular expression or class or error\nExpected: ${show(expected)}`);
+}
+
+function genericMatchers(actual: any, negated: boolean, settled = false) {
+  const toThrow = (expected?: any) => {
+    const thrown = thrownBy(actual, settled);
+    const pass = thrown !== null && throwsAs(thrown.value, expected);
+    const wanted = expected === undefined ? 'a thrown error' : typeof expected === 'function' ? expected.name : expected instanceof RegExp ? String(expected) : show(expected);
+    assertValue(actual, negated, pass, `Expected to throw: ${wanted}\nReceived: ${thrown ? String(thrown.value?.message ?? thrown.value) : 'function did not throw'}`);
+  };
   return {
+    toThrow,
+    toThrowError: toThrow,
     toBe(expected: any) {
       assertValue(actual, negated, Object.is(actual, expected), `Expected: ${show(expected)}\nReceived: ${show(actual)}`);
     },
@@ -2018,8 +2084,37 @@ function pageExpect(page: Page, negated: boolean) {
   };
 }
 
-function makeExpect(actual: any, negated: boolean): any {
-  const generic = genericMatchers(actual, negated);
+/** `expect(promise).resolves` and `.rejects`: every matcher, and `.not`, on what the promise ends with. */
+function settledExpect(actual: any, negated: boolean, how: 'resolves' | 'rejects'): any {
+  const settle = (prop: string) => (...args: any[]) => {
+    const promise = typeof actual === 'function' ? actual() : actual;
+    if (typeof promise?.then !== 'function') {
+      throw new AssertionError(`expect(received).${how}: received value must be a promise or a function returning a promise\nReceived: ${show(actual)}`);
+    }
+    const check = (value: any) => {
+      const matcher = makeExpect(value, negated, true)[prop];
+      if (typeof matcher !== 'function') throw new AssertionError(`expect(...).${how}: there is no matcher "${prop}"`);
+      return matcher(...args);
+    };
+    if (how === 'resolves') {
+      return promise.then(check, (e: any) => {
+        throw new AssertionError(`Received promise rejected instead of resolved\nRejected to value: ${show(e)}`);
+      });
+    }
+    return promise.then((v: any) => {
+      throw new AssertionError(`Received promise resolved instead of rejected\nResolved to value: ${show(v)}`);
+    }, check);
+  };
+  return new Proxy({}, {
+    get(_t, prop) {
+      if (typeof prop !== 'string' || prop === 'then') return undefined;
+      return prop === 'not' ? settledExpect(actual, !negated, how) : settle(prop);
+    },
+  });
+}
+
+function makeExpect(actual: any, negated: boolean, settled = false): any {
+  const generic = genericMatchers(actual, negated, settled);
   let specific: any = {};
   if (actual instanceof Locator) specific = locatorExpect(actual, negated);
   else if (actual instanceof Page) specific = pageExpect(actual, negated);
@@ -2058,40 +2153,11 @@ function makeExpect(actual: any, negated: boolean): any {
   }
   const out: any = { ...generic, ...specific };
   Object.defineProperty(out, 'not', {
-    get() { return makeExpect(actual, !negated); },
+    get() { return makeExpect(actual, !negated, settled); },
   });
-  Object.defineProperty(out, 'resolves', {
-    get() {
-      return new Proxy({}, {
-        get(_t, prop) {
-          return async (...args: any[]) => {
-            const resolved = await actual;
-            const m = makeExpect(resolved, negated);
-            return m[prop](...args);
-          };
-        },
-      });
-    },
-  });
-  Object.defineProperty(out, 'rejects', {
-    get() {
-      return new Proxy({}, {
-        get(_t, prop) {
-          return async (...args: any[]) => {
-            let err: any;
-            try {
-              await actual;
-            } catch (e) {
-              err = e;
-            }
-            if (!err) throw new AssertionError('Expected promise to reject');
-            const m = makeExpect(err, negated);
-            return m[prop](...args);
-          };
-        },
-      });
-    },
-  });
+  for (const how of ['resolves', 'rejects'] as const) {
+    Object.defineProperty(out, how, { get: () => settledExpect(actual, negated, how) });
+  }
   return out;
 }
 
@@ -2202,6 +2268,16 @@ export interface Suite {
   beforeEach: Function[];
   afterEach: Function[];
   tests: TestDef[];
+  only: boolean;
+  /** From `test.setTimeout` or `test.describe.configure` at file or describe level; the innermost one counts. */
+  timeout?: number;
+  /** `test.fail()` calls made at file or describe level. */
+  fails: ExpectedFailure[];
+}
+
+export interface ExpectedFailure {
+  condition?: Function;
+  description?: string;
 }
 
 export interface TestDef {
@@ -2212,10 +2288,12 @@ export interface TestDef {
   titlePath: string[];
   fn: Function;
   suite: Suite;
+  only: boolean;
+  fails: ExpectedFailure[];
 }
 
 function rootSuite(): Suite {
-  return { title: '', parent: null, config: {}, beforeAll: [], afterAll: [], beforeEach: [], afterEach: [], tests: [] };
+  return { title: '', parent: null, config: {}, beforeAll: [], afterAll: [], beforeEach: [], afterEach: [], tests: [], only: false, fails: [] };
 }
 
 export const registry: {
@@ -2257,6 +2335,29 @@ export function resetRegistry() {
   registry.fileCounts.clear();
 }
 
+/** The `.only` marks above and on a test, outermost first. */
+export function onlyMarks(test: TestDef): { id: string; title: string }[] {
+  const marks: { id: string; title: string }[] = [];
+  const titles = [test.file.replace(/^\.\//, '')];
+  for (const s of suiteChain(test.suite)) {
+    if (s.title) titles.push(s.title);
+    if (!s.only) continue;
+    if (!suiteIds.has(s)) suiteIds.set(s, `suite ${suiteIds.size}`);
+    marks.push({ id: suiteIds.get(s)!, title: titles.join(' ') });
+  }
+  if (test.only) marks.push({ id: test.id, title: [...titles, test.title].join(' ') });
+  return marks;
+}
+const suiteIds = new Map<Suite, string>();
+
+export function expectedFailures(test: TestDef): ExpectedFailure[] {
+  return [...suiteChain(test.suite).flatMap((s) => s.fails), ...test.fails];
+}
+
+export function suiteTimeout(test: TestDef): number | undefined {
+  return suiteChain(test.suite).reduce((found: number | undefined, s) => s.timeout ?? found, undefined);
+}
+
 function suiteChain(suite: Suite): Suite[] {
   const out: Suite[] = [];
   for (let s: Suite | null = suite; s; s = s.parent) out.unshift(s);
@@ -2281,7 +2382,7 @@ function testFn(title: string, fn: Function) {
   const titles: string[] = [];
   for (let s: Suite | null = suite; s; s = s.parent) if (s.title) titles.unshift(s.title);
   titles.push(title);
-  const def: TestDef = { id: `${file}::${index}`, file, index, title, titlePath: titles, fn, suite };
+  const def: TestDef = { id: `${file}::${index}`, file, index, title, titlePath: titles, fn, suite, only: false, fails: [] };
   suite.tests.push(def);
   registry.tests.push(def);
   return def;
@@ -2291,30 +2392,26 @@ export const test: any = function (title: string, fn: Function) {
   return testFn(title, fn);
 };
 
-test.describe = function (title: string, fn: Function) {
+function describe(title: string, fn: Function, only = false) {
   const parent = registry.currentSuite;
-  const suite: Suite = { title, parent, config: {}, beforeAll: [], afterAll: [], beforeEach: [], afterEach: [], tests: [] };
+  const suite: Suite = { ...rootSuite(), title, parent, only };
   registry.currentSuite = suite;
   try {
     fn();
   } finally {
     registry.currentSuite = parent;
   }
-};
+}
+test.describe = (title: string, fn: Function) => describe(title, fn);
 test.describe.skip = function (title: string, fn: Function) {
-  const parent = registry.currentSuite;
-  const suite: Suite = { title, parent, config: {}, beforeAll: [], afterAll: [], beforeEach: [], afterEach: [], tests: [] };
-  registry.currentSuite = suite;
   const before = registry.tests.length;
-  try {
-    fn();
-  } finally {
-    registry.currentSuite = parent;
-  }
+  describe(title, fn);
   for (const t of registry.tests.slice(before)) t.titlePath.unshift('__skip__');
 };
-test.describe.only = test.describe;
-test.describe.configure = () => {};
+test.describe.only = (title: string, fn: Function) => describe(title, fn, true);
+test.describe.configure = (options: any = {}) => {
+  if (options.timeout !== undefined) registry.currentSuite.timeout = options.timeout;
+};
 test.use = function (opts: TestConfig) {
   Object.assign(registry.currentSuite.config, opts);
 };
@@ -2348,8 +2445,30 @@ test.slow = function (condition = true) {
     cur.onSlow?.();
   }
 };
-test.fail = function () {};
-test.only = test;
+test.fail = function (...args: any[]) {
+  if (typeof args[0] === 'string' && typeof args[1] === 'function') {
+    testFn(args[0], args[1]).fails.push({});
+    return;
+  }
+  const cur = currentTestOrNull();
+  if (cur) {
+    cur.info.fail(...args);
+    return;
+  }
+  if (args.length >= 1 && !args[0]) return;
+  registry.currentSuite.fails.push({
+    condition: typeof args[0] === 'function' ? args[0] : undefined,
+    description: args.length === 1 && typeof args[0] === 'string' ? args[0] : args[1],
+  });
+};
+test.fail.only = function (title: string, fn: Function) {
+  const def = testFn(title, fn);
+  def.only = true;
+  def.fails.push({});
+};
+test.only = function (title: string, fn: Function) {
+  testFn(title, fn).only = true;
+};
 test.fixme = test.skip;
 test.step = async function (_title: string, fn: Function) { return fn(); };
 test.info = function () {
@@ -2363,9 +2482,9 @@ test.info = function () {
   };
 };
 test.setTimeout = function (ms: number) {
-  if (state.currentTest) {
-    state.defaultTimeoutMs = ms;
-  }
+  const cur = currentTestOrNull();
+  if (cur) cur.info.setTimeout(ms);
+  else registry.currentSuite.timeout = ms;
 };
 test.expect = expect;
 
