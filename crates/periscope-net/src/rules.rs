@@ -104,7 +104,7 @@ pub fn parse_ip_literal(host: &str) -> Option<IpAddr> {
 
 /// Hosts the owner exempted, as `host`, `host:port`, `[v6]`, `[v6]:port` or a bare IPv6 address (which has no
 /// port: its colons are part of the address). An entry matches exactly: a listed port exempts that port only,
-/// and an entry that cannot be read exempts nothing.
+/// and an entry that cannot be read exempts nothing. Brackets hold only an IPv6 address, and a port is digits only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Exemptions(Vec<Exempt>);
 
@@ -136,21 +136,37 @@ impl Exemptions {
 
 fn parse_exempt(e: &str) -> Option<Exempt> {
     let e = e.to_ascii_lowercase();
+    // A mapped address is refused: neither the control plane nor a reader of the list expects `[::ffff:7f00:1]` to
+    // open 127.0.0.1.
+    let v6 = |h: &str| h.parse::<Ipv6Addr>().is_ok_and(|a| a.to_ipv4_mapped().is_none());
     if let Some(rest) = e.strip_prefix('[') {
         let (h, tail) = rest.split_once(']')?;
         let port = match tail {
             "" => None,
-            t => Some(t.strip_prefix(':')?.parse().ok()?),
+            t => Some(parse_port(t.strip_prefix(':')?)?),
         };
-        return Some(Exempt { host: h.to_string(), port });
+        return v6(h).then(|| Exempt { host: h.to_string(), port });
     }
-    if e.parse::<Ipv6Addr>().is_ok() {
+    if v6(&e) {
         return Some(Exempt { host: e, port: None });
     }
-    match e.split_once(':') {
-        Some((h, p)) => Some(Exempt { host: h.to_string(), port: Some(p.parse().ok()?) }),
-        None => Some(Exempt { host: e, port: None }),
-    }
+    let (h, port) = match e.split_once(':') {
+        Some((h, p)) => (h, Some(parse_port(p)?)),
+        None => (e.as_str(), None),
+    };
+    exempt_name_or_v4(h).then(|| Exempt { host: h.to_string(), port })
+}
+
+/// Digits only: `u16::from_str` also takes `+80`.
+fn parse_port(p: &str) -> Option<u16> {
+    p.bytes().all(|b| b.is_ascii_digit()).then(|| p.parse().ok())?
+}
+
+/// A dotted IPv4 address, or a name as a request URL spells it: ASCII labels, no trailing dot, and no number as the
+/// last label (`127.1` is an address to a URL parser but would be compared here as a name).
+fn exempt_name_or_v4(h: &str) -> bool {
+    let label = |l: &str| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    h.parse::<Ipv4Addr>().is_ok() || (h.split('.').all(label) && !h.rsplit('.').next().is_some_and(is_number))
 }
 
 #[cfg(test)]
@@ -238,6 +254,25 @@ mod tests {
         assert!(!x("[::1]:99999", "::1", 1) && !x("[::1]x", "::1", 1)); // exit proxy
         assert!(!x("*.test", "a.test", 1));
         assert!(!x("", "", 1));
+    }
+
+    #[test]
+    fn an_entry_in_a_form_nobody_accepted_before_exempts_nothing() {
+        for (list, host, port) in [
+            ("[127.0.0.1]", "127.0.0.1", 443),
+            ("[10.0.0.1]:443", "10.0.0.1", 443),
+            ("[localhost]", "localhost", 443),
+            ("[chromium]", "chromium", 443),
+            ("localhost:+80", "localhost", 80),
+            ("127.0.0.1:+80", "127.0.0.1", 80),
+            ("[::1]:+80", "::1", 80),
+            ("[::ffff:7f00:1]", "::ffff:7f00:1", 443),
+            ("[::ffff:7f00:1]", "::ffff:127.0.0.1", 443),
+            ("::ffff:127.0.0.1", "::ffff:127.0.0.1", 443),
+            ("a.test.", "a.test.", 80),
+        ] {
+            assert!(!Exemptions::parse(list).allows(host, Some(port)), "{list} exempts {host}:{port}");
+        }
     }
 
     #[test]

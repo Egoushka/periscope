@@ -153,7 +153,8 @@ impl NetGuard {
             return false;
         }
         match u.host() {
-            Some(h) => !self.exempt_for(
+            // Not `exempt_for`: a name written with a trailing dot stays refused over plain HTTP, as in the exit proxy.
+            Some(h) => !self.exempt.allows(
                 h.to_string().trim_matches(['[', ']']),
                 u.port_or_known_default(),
             ),
@@ -425,6 +426,28 @@ mod tests {
         assert!(g.check_request("http://127.0.0.1/").is_ok());
         assert!(g.check_request("https://127.0.0.1/").is_err());
         assert!(!g.exempt_for("::1", Some(80)), "an IPv6 entry needs brackets");
+    }
+
+    #[test]
+    fn entries_the_old_guard_did_not_read_open_no_url() {
+        for (entry, url) in [
+            ("[127.0.0.1]", "https://127.0.0.1/"),
+            ("[localhost]", "https://localhost/"),
+            ("[chromium]", "https://chromium/"),
+            ("localhost:+80", "http://localhost/"),
+            ("chromium:+80", "http://chromium/"),
+            ("[::ffff:7f00:1]", "http://[::ffff:7f00:1]/"),
+            ("[::ffff:7f00:1]", "https://[::ffff:7f00:1]/"),
+            ("a.test", "http://a.test./"),
+            ("a.test.", "http://a.test./"),
+        ] {
+            let g = NetGuard::default().with_exempt(entry);
+            assert!(g.check_request(url).is_err(), "{entry} opens {url}");
+        }
+        let g = NetGuard::default().with_exempt("a.test, chromium");
+        for url in ["http://a.test/", "https://a.test./", "https://chromium./"] {
+            assert!(g.check_request(url).is_ok(), "{url}");
+        }
     }
 
     #[test]
