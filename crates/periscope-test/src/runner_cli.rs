@@ -325,6 +325,14 @@ impl Worker {
         }
     }
 
+    /// Waits for what a dead worker started to end by itself. Its `serve` still writes the trace.
+    async fn settle(&self) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while procgroup::group_alive(self.group.pid()) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     async fn shutdown(mut self) {
         let _ = self.send(json!({"cmd": "exit"})).await;
         let exited = self.group.wait_child(Duration::from_secs(4)).await;
@@ -450,6 +458,9 @@ async fn http_reachable(url: &str) -> bool {
     matches!(tokio::time::timeout(Duration::from_millis(800), tokio::io::AsyncReadExt::read(&mut stream, &mut buf)).await, Ok(Ok(n)) if n > 0 && buf.starts_with(b"HTTP/"))
 }
 
+/// How often a starting webServer is asked whether it answers yet.
+const WEB_SERVER_POLL: Duration = Duration::from_millis(25);
+
 async fn start_web_server(cfg: &Value, base: &Path) -> Result<Option<WebServer>, String> {
     let Some(ws) = cfg.get("webServer").filter(|v| !v.is_null()) else { return Ok(None) };
     let servers: Vec<&Value> = if let Some(arr) = ws.as_array() { arr.iter().collect() } else { vec![ws] };
@@ -494,7 +505,7 @@ async fn start_web_server(cfg: &Value, base: &Path) -> Result<Option<WebServer>,
                 let _ = ws.stop().await;
                 return Err(format!("webServer `{command}` did not answer at {url} within {timeout_ms}ms"));
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(WEB_SERVER_POLL).await;
         }
         started = Some(ws);
     }
@@ -548,12 +559,20 @@ fn left_trace(started: Option<String>) -> (String, Option<String>) {
     }
 }
 
+/// The number of batches the queue holds when a file's tests stay together.
+fn file_batches(queue: &VecDeque<Task>) -> usize {
+    let same = |a: &Task, b: &Task| a.project_name == b.project_name && a.test.get("file") == b.test.get("file");
+    queue.iter().zip(queue.iter().skip(1)).filter(|(a, b)| !same(a, b)).count() + usize::from(!queue.is_empty())
+}
+
 async fn run_suite(opts: Options) -> Result<i32, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
     let config_path = find_config(&cwd, opts.config.as_ref())?;
     let base = config_path.parent().unwrap_or(&cwd).to_path_buf();
     let pkg = package_dir(&base)?;
-    let cfg = load_config(&pkg, &config_path, &base)?;
+    let mut cfg = load_config(&pkg, &config_path, &base)?;
+    // JSON drops a function, so the package says whether there is a globalSetup. One that does not say may have one.
+    let has_global_setup = cfg.as_object_mut().and_then(|c| c.remove("__periscopeGlobalSetup")) != Some(Value::Bool(false));
     check_modes(&cfg)?;
     let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
 
@@ -600,16 +619,20 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
         .or_else(|| std::env::var("PERISCOPE_WORKERS").ok().and_then(|s| s.parse().ok()))
         .unwrap_or_else(|| {
             let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-            resources::default_worker_count(cores, resources::available_memory_bytes())
+            resources::default_worker_count(cores, resources::available_memory_bytes(), resources::load_average())
         });
     let worker_count = requested_workers.max(1);
 
-    let global_setup = match GlobalSetup::start(&pkg, &base, &config_path, worker_count, &exe).await {
-        Ok(gs) => gs,
-        Err(e) => {
-            if let Some(mut ws) = webserver.take() { ws.stop().await; }
-            return Err(e);
+    let global_setup = if has_global_setup {
+        match GlobalSetup::start(&pkg, &base, &config_path, worker_count, &exe).await {
+            Ok(gs) => gs,
+            Err(e) => {
+                if let Some(mut ws) = webserver.take() { ws.stop().await; }
+                return Err(e);
+            }
         }
+    } else {
+        None
     };
 
     // One worker lists the tests; it becomes worker 1 of the pool.
@@ -717,31 +740,39 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
         return Ok(0);
     }
 
-    let mut workers: Vec<Worker> = vec![first];
-    let mut spawn_errors = Vec::new();
-    for id in 2..=worker_count {
-        match Worker::spawn(id, &pkg, &base, &cfg, &specs, &exe).await {
-            Ok(w) => workers.push(w),
-            Err(e) => spawn_errors.push(e),
-        }
-    }
-    if !spawn_errors.is_empty() && workers.is_empty() {
-        if let Some(gs) = global_setup { gs.stop().await; }
-        if let Some(mut ws) = webserver.take() { ws.stop().await; }
-        return Err(spawn_errors.join("\n"));
-    }
-
     let fully_parallel = cfg.get("fullyParallel").and_then(Value::as_bool).unwrap_or(false);
+    // A worker beyond the number of batches would start only to find the queue empty.
+    let batches = if fully_parallel { total } else { file_batches(&queue) };
+    let worker_count = worker_count.min(batches);
+    let start = Arc::new((pkg, base, cfg, specs, exe));
     let queue = Arc::new(AsyncMutex::new(queue));
     let started = Instant::now();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
 
+    // Worker 1 is ready and takes tests at once; the others start side by side and join as they become ready.
     let mut handles = Vec::new();
-    for mut worker in workers {
+    let mut first = Some(first);
+    for id in 1..=worker_count {
+        let ready = first.take();
+        let start = start.clone();
         let queue = queue.clone();
         let tx = tx.clone();
         let max_retries = retries;
         handles.push(tokio::spawn(async move {
+            let mut worker = match ready {
+                Some(w) => w,
+                None => {
+                    let (pkg, base, cfg, specs, exe) = &*start;
+                    match Worker::spawn(id, pkg, base, cfg, specs, exe).await {
+                        Ok(w) => w,
+                        // The workers that did start run the whole queue.
+                        Err(e) => {
+                            eprintln!("periscope-test: warning: {e}");
+                            return;
+                        }
+                    }
+                }
+            };
             'worker: loop {
                 // With fullyParallel off, a file's tests stay together on one worker so serial suites and
                 // per-file beforeAll/afterAll keep their order and run once.
@@ -797,6 +828,9 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
                                 let _ = tx.send(out);
                             }
                             None => {
+                                if tracing.is_some() {
+                                    worker.settle().await;
+                                }
                                 let (note, file) = left_trace(tracing);
                                 let mut out = json!({"type": "result", "worker": worker.id, "key": task.key, "task": task.test, "project": task.project_name, "status": "failed", "error": format!("worker exited before the test finished\n{note}"), "durationMs": 0, "attempt": task.attempt});
                                 if let Some(file) = file {

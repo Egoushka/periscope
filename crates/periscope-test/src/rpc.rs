@@ -286,8 +286,9 @@ impl Server {
         self.events.lock().unwrap().take()
     }
 
-    /// Stops the browser and everything made from it.
+    /// Leaves what there is of a trace, and stops the browser and everything made from it.
     pub async fn shutdown(&self) {
+        self.recorder.abandon().await;
         let b = self.reg.lock().unwrap().browser.take();
         if let Some(b) = b {
             let _ = b.close().await;
@@ -296,11 +297,19 @@ impl Server {
 
     fn forward(out: UnboundedSender<Value>, id: String, page: Page, kinds: Arc<Mutex<HashSet<String>>>, recorder: Arc<Recorder>) {
         let mut events = page.events();
+        recorder.follow(events.progress());
         tokio::spawn(async move {
             let main_frame = page.main_frame_id().await.unwrap_or_default();
             let mut workers_by_session: HashMap<String, String> = HashMap::new();
             let mut requests: HashMap<String, (Value, Value)> = HashMap::new();
-            while let Some(e) = events.next().await {
+            while let Some(e) = events.next_or_lost().await {
+                let e = match e {
+                    Ok(e) => e,
+                    Err(n) => {
+                        recorder.lost(n);
+                        continue;
+                    }
+                };
                 record_event(&recorder, &id, &e);
                 let (kind, mut body) = match e.method.as_str() {
                     "Runtime.bindingCalled" | "Runtime.executionContextDestroyed" | "Runtime.executionContextsCleared" => match SocketReport::of(&e) {
@@ -492,7 +501,11 @@ impl Server {
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
         self.recorder.observe(&method, &params);
         let started = self.begin(&method, &params).await;
+        if method == "context.close" {
+            self.recorder.look_everywhere().await;
+        }
         let answer = self.dispatch(&method, &params).await;
+        self.recorder.answered(&method, &answer);
         if let Some(started) = started {
             self.recorder.finish(started, &answer).await;
         }
@@ -527,6 +540,7 @@ impl Server {
         let kinds = Arc::new(Mutex::new(HashSet::new()));
         let mut reg = reg.lock().unwrap();
         let id = reg.put("p", page.clone(), |r| &mut r.pages);
+        recorder.opened(&id, &page);
         reg.page_context.insert(id.clone(), context.to_string());
         reg.listening.insert(id.clone(), kinds.clone());
         Server::forward(out.clone(), id.clone(), page, kinds, recorder.clone());
@@ -1003,6 +1017,7 @@ impl Server {
         let out = self.kernel.execute_with_cookies(req, &scope).await.map_err(request_error)?;
         let duration_ms = started.elapsed().as_millis() as u64;
 
+        self.recorder.api_cookies(&out.cookies);
         for c in &out.cookies {
             upsert_cookie(&mut state.jar, c);
         }

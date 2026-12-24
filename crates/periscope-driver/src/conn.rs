@@ -107,6 +107,11 @@ impl Conn {
         self.closed.load(Ordering::SeqCst)
     }
 
+    /// How many calls were sent on this connection so far.
+    pub(crate) fn calls_sent(&self) -> u64 {
+        self.next_id.load(Ordering::SeqCst) - 1
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.events.subscribe()
     }

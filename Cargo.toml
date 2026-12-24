@@ -14,6 +14,23 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# A trace is cleaned against the clock, and in tests too: unoptimised, these are some fifty times slower.
+[profile.dev.package.aho-corasick]
+opt-level = 3
+debug = false
+
+[profile.dev.package.memchr]
+opt-level = 3
+debug = false
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+debug = false
+
+[profile.dev.package.sha2]
+opt-level = 3
+debug = false
+
 # Local release builds (e2e, benchmarks) stay quick to link.
 [profile.release]
 lto = "thin"

@@ -56,7 +56,7 @@ async function configMode(configPath: string) {
     for (const [k, v] of Object.entries(process.env)) {
       if (v !== undefined && beforeEnv[k] !== v) envDiff[k] = v;
     }
-    const payload = cfg && typeof cfg === 'object' && !Array.isArray(cfg) ? { ...cfg, __periscopeEnv: envDiff } : cfg;
+    const payload = cfg && typeof cfg === 'object' && !Array.isArray(cfg) ? { ...cfg, __periscopeEnv: envDiff, __periscopeGlobalSetup: !!cfg.globalSetup } : cfg;
     process.stdout.write(`${JSON.stringify(payload, configReplacer)}\n`);
     process.exit(0);
   } catch (e: any) {
@@ -507,7 +507,10 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
       if (traceFile) {
         const kept = await bounded(rpcClient.call('trace.stop', { status, error, timedOut }).catch((e: any) => ({ error: errorText(e) })), 15000);
         if (kept && !kept.error) traceFile = kept.file ?? undefined;
-        else process.stderr.write(`the trace was not finished: ${kept?.error ?? 'no answer in 15000 ms'}\n`);
+        else {
+          traceFile = undefined;
+          process.stderr.write(`there is no trace: ${kept?.error ?? 'no answer in 15000 ms'}\n`);
+        }
       }
       if (status !== 'skipped' && (status === 'failed' ? shots.failed : shots.passed)) {
         const open = [...(browserObj?._testContexts ?? [])].flatMap((c) => c.pages()).filter((p: any) => !p._closed);
@@ -515,8 +518,8 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
           const path = join(artifactDir, `test-${status === 'failed' ? 'failed' : 'finished'}-${screenshots.length + 1}.png`);
           const png = await bounded(p.screenshot().catch(() => undefined), 5000);
           if (!png) continue;
-          await mkdir(artifactDir, { recursive: true });
-          await writeFile(path, png);
+          await mkdir(artifactDir, { recursive: true, mode: 0o700 });
+          await writeFile(path, png, { mode: 0o600 });
           screenshots.push(path);
           testInfo.attachments.push({ name: 'screenshot', contentType: 'image/png', path });
         }

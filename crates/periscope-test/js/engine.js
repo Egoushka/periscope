@@ -439,6 +439,34 @@
   }
 
   // Why a click at this point would not reach the element, or null when it would.
+  // Where `position`, an offset inside the element's border, is in the viewport now.
+  function pointAt(el, position) {
+    const r = el.getBoundingClientRect();
+    return { x: r.left + el.clientLeft + Number(position.x || 0), y: r.top + el.clientTop + Number(position.y || 0) };
+  }
+
+  // Brings that point into view, not the element: the centre of an element taller than the window can be a screen
+  // away from the point to click.
+  function scrollToPoint(el, position) {
+    for (let n = parentOf(el); n; n = parentOf(n)) {
+      // The window scrolls for these: `body` hands its overflow to the window unless `html` has one of its own.
+      if (n === document.documentElement) continue;
+      if (n === document.body && getComputedStyle(document.documentElement).overflowY === 'visible') continue;
+      const cs = getComputedStyle(n);
+      if (!/(auto|scroll|hidden)/.test(cs.overflowY + ' ' + cs.overflowX)) continue;
+      const cr = n.getBoundingClientRect();
+      const p = pointAt(el, position);
+      const dx = p.x < cr.left || p.x >= cr.right ? p.x - (cr.left + cr.right) / 2 : 0;
+      const dy = p.y < cr.top || p.y >= cr.bottom ? p.y - (cr.top + cr.bottom) / 2 : 0;
+      if (dx || dy) n.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+    }
+    const { vw, vh } = viewport();
+    const p = pointAt(el, position);
+    const dx = p.x < 0 || p.x >= vw ? p.x - vw / 2 : 0;
+    const dy = p.y < 0 || p.y >= vh ? p.y - vh / 2 : 0;
+    if (dx || dy) window.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+  }
+
   function hitBlocker(el, p) {
     const hit = deepFromPoint(p.x, p.y);
     if (!hit) return 'nothing is at the click point';
@@ -685,7 +713,8 @@
       const el = els[0];
       if (w.el !== el) { w.el = el; w.rect = null; w.still = 0; w.scrolled = false; }
       if (req.editable) checkFillable(el);
-      if (req.scroll) scrollIfNeeded(el);
+      if (req.scroll && req.position) scrollToPoint(el, req.position);
+      else if (req.scroll) scrollIfNeeded(el);
       if (req.visible && !isVisible(el)) { w.last = 'element is not visible'; w.rect = null; w.still = 0; return undefined; }
       if (req.stable) {
         if (isFrame || w.rect === null) {
@@ -702,8 +731,7 @@
       let point = null;
       if (req.point || req.hit || req.position) {
         if (req.position) {
-          const r = el.getBoundingClientRect();
-          point = { x: r.left + el.clientLeft + Number(req.position.x || 0), y: r.top + el.clientTop + Number(req.position.y || 0) };
+          point = pointAt(el, req.position);
         } else {
           point = clickPoint(el);
         }
