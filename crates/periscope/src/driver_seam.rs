@@ -1,6 +1,7 @@
 //! The browser behind two traits so the control plane is testable without one.
 //! The adapter to `periscope-driver` implements these later.
 use async_trait::async_trait;
+use futures_util::stream::BoxStream;
 use periscope_driver::{Error, Snapshot, StorageState};
 
 use crate::netpolicy::NetPolicy;
@@ -51,8 +52,8 @@ pub trait PageDriver: Send + Sync {
     async fn input(&self, _event: &InputEvent) -> DriverResult<()> {
         Err(Error::Unsupported("this engine takes no raw input".into()))
     }
-    /// Next screencast frame (jpeg); `None` when the stream ended. Waits for the frame.
-    async fn next_frame(&self) -> DriverResult<Option<Vec<u8>>> {
+    /// The page's pictures (jpeg) for one viewer: the current one first, then newer ones. Ends with the connection.
+    fn frames(&self) -> DriverResult<BoxStream<'static, Vec<u8>>> {
         Err(Error::Unsupported("this engine has no screencast".into()))
     }
 }

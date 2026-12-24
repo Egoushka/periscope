@@ -4,8 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
 use periscope_driver::{
-    Browser, Context, Error, MouseButton, Page, Screencast, Snapshot, StorageState,
+    Browser, Context, Error, MouseButton, Page, Snapshot, StorageState,
 };
 use tokio::sync::Mutex;
 
@@ -143,7 +145,6 @@ impl ContextHost for DriverHost {
         Ok(Box::new(DriverPage {
             ctx,
             page,
-            cast: Mutex::new(None),
         }))
     }
 
@@ -175,7 +176,6 @@ impl ContextHost for DriverHost {
 struct DriverPage {
     ctx: Context,
     page: Page,
-    cast: Mutex<Option<Screencast>>,
 }
 
 #[async_trait]
@@ -222,12 +222,6 @@ impl PageDriver for DriverPage {
         self.page.take_blocked()
     }
     async fn close(&self) -> DriverResult<()> {
-        // Never wait for this lock: `next_frame` holds it until a frame comes, and a still page sends none. A viewer
-        // that holds it lets go when it is told that the session closed.
-        let cast = self.cast.try_lock().ok().and_then(|mut c| c.take());
-        if let Some(c) = cast {
-            c.stop().await;
-        }
         let closed = self.page.close().await;
         if self.ctx.isolated() {
             finally(closed, self.ctx.close()).await
@@ -255,12 +249,9 @@ impl PageDriver for DriverPage {
             other => Err(Error::Unsupported(format!("unknown input type {other}"))),
         }
     }
-    async fn next_frame(&self) -> DriverResult<Option<Vec<u8>>> {
-        let mut cast = self.cast.lock().await;
-        if cast.is_none() {
-            *cast = Some(self.page.screencast().await?);
-        }
-        Ok(cast.as_mut().unwrap().next().await.map(|f| f.jpeg))
+    fn frames(&self) -> DriverResult<BoxStream<'static, Vec<u8>>> {
+        let cast = self.page.screencast()?;
+        Ok(futures_util::stream::unfold(cast, |mut c| async move { c.next().await.map(|f| (f.jpeg, c)) }).boxed())
     }
     async fn render_page(&self, url: &str) -> DriverResult<RenderedPage> {
         let nav = self.page.goto_with_response(url).await?;

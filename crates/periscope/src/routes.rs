@@ -762,8 +762,10 @@ async fn live_socket(
     {
         return;
     }
-    let mut frames = true;
-    // Yields on a change only: each event of this loop drops a wait for a frame, and with it a screencast that is starting.
+    let mut frames = page
+        .frames()
+        .unwrap_or_else(|_| futures_util::stream::empty().boxed())
+        .chain(futures_util::stream::pending());
     let addresses = futures_util::stream::unfold((page.clone(), None), |(page, told)| async move {
         loop {
             if told.is_some() {
@@ -794,12 +796,9 @@ async fn live_socket(
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) if !st.auth.is_disabled(&c.person) => {}
                 _ => return,
             },
-            frame = page.next_frame(), if frames => match frame {
-                Ok(Some(jpeg)) => {
-                    if sock.send(Message::Binary(jpeg.into())).await.is_err() { return; }
-                }
-                _ => frames = false,
-            },
+            Some(jpeg) = frames.next() => {
+                if sock.send(Message::Binary(jpeg.into())).await.is_err() { return; }
+            }
             ev = events.recv() => match ev {
                 Ok(v) => {
                     let closed = v["state"] == "closed";
