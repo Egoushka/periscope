@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -190,17 +191,49 @@ pub struct NavigationResponse {
 pub struct PageEvents {
     rx: broadcast::Receiver<Event>,
     session: String,
+    progress: Arc<Progress>,
+}
+
+/// How far a reader of events is, in events of the whole browser.
+#[derive(Debug, Default)]
+pub struct Progress {
+    read: AtomicU64,
+    sent: AtomicU64,
+}
+
+impl Progress {
+    /// Events read, and events sent when the last one was read.
+    pub fn now(&self) -> (u64, u64) {
+        (self.read.load(Ordering::SeqCst), self.sent.load(Ordering::SeqCst))
+    }
 }
 
 impl PageEvents {
+    pub fn progress(&self) -> Arc<Progress> {
+        self.progress.clone()
+    }
+
     pub async fn next(&mut self) -> Option<PageEvent> {
         loop {
-            match self.rx.recv().await {
+            if let Ok(e) = self.next_or_lost().await? {
+                return Some(e);
+            }
+        }
+    }
+
+    /// The next event, or how many events of the browser came too fast for this reader and are lost.
+    pub async fn next_or_lost(&mut self) -> Option<std::result::Result<PageEvent, u64>> {
+        loop {
+            let got = self.rx.recv().await;
+            let passed = if let Err(broadcast::error::RecvError::Lagged(n)) = got { n } else { 1 };
+            let read = self.progress.read.fetch_add(passed, Ordering::SeqCst) + passed;
+            self.progress.sent.store(read + self.rx.len() as u64, Ordering::SeqCst);
+            match got {
                 Ok(ev) if ev.method == CLOSED_EVENT => return None,
                 Ok(ev) if ev.method == "Target.detachedFromTarget" && ev.params["sessionId"] == self.session.as_str() => return None,
-                Ok(ev) if ev.session_id.as_deref() == Some(self.session.as_str()) => return Some(PageEvent { method: ev.method, params: ev.params }),
+                Ok(ev) if ev.session_id.as_deref() == Some(self.session.as_str()) => return Some(Ok(PageEvent { method: ev.method, params: ev.params })),
                 Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Lagged(n)) => return Some(Err(n)),
                 Err(_) => return None,
             }
         }
@@ -541,7 +574,7 @@ impl Page {
 
     /// The protocol events of this page's session from now on, with the page's own close as the end of the stream.
     pub fn events(&self) -> PageEvents {
-        PageEvents { rx: self.inner.browser.conn.subscribe(), session: self.inner.session.clone() }
+        PageEvents { rx: self.inner.browser.conn.subscribe(), session: self.inner.session.clone(), progress: Arc::default() }
     }
 
     async fn evaluate_raw(&self, expression: &str) -> Result<Value> {
@@ -1065,4 +1098,24 @@ fn known_script_error(msg: &str, requested_ref: &str) -> Error {
 
 fn is_ref(r: &str) -> bool {
     r.len() > 1 && r.starts_with('e') && r[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_reader_that_is_too_slow_is_told_how_much_it_lost() {
+        let (tx, rx) = broadcast::channel(2);
+        let mut events = PageEvents { rx, session: "s".into(), progress: Arc::default() };
+        let progress = events.progress();
+        for n in 0..5 {
+            tx.send(Event { method: format!("e{n}"), params: Value::Null, session_id: Some("s".into()) }).unwrap();
+        }
+        assert_eq!(events.next_or_lost().await.unwrap().unwrap_err(), 3);
+        assert_eq!(progress.now(), (3, 5));
+        assert_eq!(events.next().await.unwrap().method, "e3");
+        assert_eq!(events.next().await.unwrap().method, "e4");
+        assert_eq!(progress.now(), (5, 5));
+    }
 }

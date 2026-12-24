@@ -325,6 +325,14 @@ impl Worker {
         }
     }
 
+    /// Waits for what a dead worker started to end by itself. Its `serve` still writes the trace.
+    async fn settle(&self) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while procgroup::group_alive(self.group.pid()) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     async fn shutdown(mut self) {
         let _ = self.send(json!({"cmd": "exit"})).await;
         let exited = self.group.wait_child(Duration::from_secs(4)).await;
@@ -820,6 +828,9 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
                                 let _ = tx.send(out);
                             }
                             None => {
+                                if tracing.is_some() {
+                                    worker.settle().await;
+                                }
                                 let (note, file) = left_trace(tracing);
                                 let mut out = json!({"type": "result", "worker": worker.id, "key": task.key, "task": task.test, "project": task.project_name, "status": "failed", "error": format!("worker exited before the test finished\n{note}"), "durationMs": 0, "attempt": task.attempt});
                                 if let Some(file) = file {

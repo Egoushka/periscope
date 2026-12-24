@@ -125,9 +125,13 @@ fn a_failing_test_leaves_a_whole_trace_without_its_secrets() {
         assert!(said.contains(part), "{part} is not in:\n{said}");
     }
 
+    let mode = |f: &Path| std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(f).unwrap().permissions()) & 0o777;
+    assert_eq!((mode(&file), mode(file.parent().unwrap())), (0o600, 0o700));
+
     let shots = ran.row("fails on a click")["screenshots"].as_array().cloned().unwrap_or_default();
     assert_eq!(shots.len(), 1, "{}", ran.text);
     assert!(std::fs::read(shots[0].as_str().unwrap()).unwrap().starts_with(b"\x89PNG"));
+    assert_eq!(mode(Path::new(shots[0].as_str().unwrap())), 0o600);
 
     for line in all.iter().filter(|e| e["type"] == "console" && e["text"].as_str().unwrap().contains("so far")) {
         assert!(line["text"].as_str().unwrap().ends_with("so far: [redacted]"), "{line}");
@@ -152,6 +156,29 @@ fn a_failing_test_leaves_a_whole_trace_without_its_secrets() {
         assert_eq!(code, Some(1), "a trace {what} was accepted:\n{said}");
     }
     assert_eq!(check(&suite.dir.join("absent.jsonl")).0, Some(2));
+}
+
+#[test]
+fn secrets_that_no_header_or_key_press_showed_are_not_in_the_trace() {
+    let suite = Suite::new("planted", "planted", "use: { trace: 'retain-on-failure' }");
+    let ran = suite.run();
+    for title in ["logs in over the API", "logs in without a page", "reads password fields", "answers dialogs on a page it wrote", "ends after its page changed", "closes a page that changed", "closes a context that changed", "has a cookie for a moment", "has a loud page"] {
+        let file = ran.trace(title);
+        let raw = std::fs::read_to_string(&file).unwrap();
+        let at = raw.find("Planted").map(|i| raw.get(i.saturating_sub(200)..(i + 60).min(raw.len())));
+        assert_eq!(at, None, "{title}: a secret is in the trace");
+        let (code, said) = check(&file);
+        assert_eq!(code, Some(0), "{title}: {}", &said[said.len().saturating_sub(600)..]);
+        assert!(said.contains("[redacted]"), "{title}: {said}");
+    }
+    let burst = ran.trace("says too much at once");
+    let last = events(&burst).pop().unwrap();
+    let kept = events(&burst).iter().filter(|e| e["type"] == "console").count() as u64;
+    assert!(kept + last["dropped"].as_u64().unwrap() + last["lost"].as_u64().unwrap() >= 40_000, "{kept} lines are there: {last}");
+    let (code, said) = check(&burst);
+    assert!(code == Some(1) && (said.contains("came too fast") || said.contains("over the limit")), "{}", &said[said.len().saturating_sub(600)..]);
+    let loud = events(&ran.trace("has a loud page"));
+    assert_eq!(loud.iter().filter(|e| e["type"] == "console" && e["text"].as_str().unwrap().starts_with("[redacted] [redacted]")).count(), 2000);
 }
 
 #[test]
@@ -209,6 +236,10 @@ fn a_killed_worker_leaves_a_readable_trace_or_a_statement_that_there_is_none() {
     let (code, said) = check(&ran.trace("loses its worker"));
     assert_eq!(code, Some(1), "{said}");
     assert!(said.contains("locator.click locator(\"p\")") && said.contains("the run was killed or the file was cut"), "{said}");
+    let raw = std::fs::read_to_string(ran.trace("loses its worker")).unwrap();
+    assert!(raw.contains("it is [redacted]") && !raw.contains("Planted"), "{raw}");
+    let on_disk = std::fs::read_to_string(suite.dir.join("on-disk.txt")).unwrap();
+    assert!(on_disk.contains("trace") && !on_disk.contains("Planted"), "{on_disk}");
 
     let suite = Suite::new("killed-off", "killed", "use: {}");
     let ran = suite.run();

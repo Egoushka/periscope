@@ -300,8 +300,8 @@ any test starts; in `test.use` it fails the test.
 `screenshot` is `off`, `on`, `only-on-failure` or `on-first-failure`: a PNG of each open page at the end of the test,
 as `test-failed-N.png` or `test-finished-N.png`.
 
-Files go to `<outputDir>/<file>-<index>[-<project>][-retry<N>]/`. A trace is `trace.jsonl`, readable by its owner
-only. An attempt first removes what an earlier run left there under these names. A trace that is not kept is deleted
+Files go to `<outputDir>/<file>-<index>[-<project>][-retry<N>]/`. These directories, the
+trace `trace.jsonl` and the screenshots are readable by their owner only. An attempt first removes what an earlier run left there under these names. A trace that is not kept is deleted
 with the directories made for it.
 
 `periscope-test trace check <file>` prints a summary and says whether the trace is whole. Exit code 0: whole. 1: cut,
@@ -309,7 +309,7 @@ changed, of another version, or without the failing action, its two screenshots 
 
 ### Format, version 1
 
-One JSON object a line, written as the test runs. `at` is milliseconds since the start.
+One JSON object a line. Events are held in memory and written once, when the test ends. `at` is milliseconds since the start.
 
 | `type` | Fields |
 |---|---|
@@ -318,26 +318,71 @@ One JSON object a line, written as the test runs. `at` is milliseconds since the
 | `end` | `action`, `durationMs`, `ok`, `error?: {kind, message}`; `unfinished: true` when the test ended first |
 | `request` | `source` (`page` or `api`), `method`, `url`, `resource`, `status`, `durationMs`, `bytes`, `failure?`, `route?` (`fulfilled`, `aborted`, `continued`) |
 | `console`, `pageerror` | `page`, `level`, `text` |
-| `attachment` | `name`, `contentType`, and `text`, `base64` or `omitted` with the reason (over 5 MB, or it holds a secret) |
+| `attachment` | `name`, `contentType`, and `text`, `base64` or `omitted` with the reason (too large, or it may hold a secret) |
 | `screenshot` | `action`, `when` (`before`, `after`), `jpeg`, or `missing` with the reason |
-| `end-of-trace` (last line) | `status`, `error`, `failingAction` or `reason`, counts of `lines`, `actions`, `requests` and `dropped`, `sha256` |
+| `end-of-trace` (last line) | `status`, `error`, `failingAction` or `reason`, counts of `lines`, `actions`, `requests`, `dropped`, `lost` and `leftOut`, `sha256` |
 
 - The failing action is the one whose error failed the test, or the one still running when its time ran out. When a
   plain assertion or a client-side wait such as `waitForResponse` failed, there is none: `reason` says so, and the
   trace has one screenshot, of the end.
 - `route: "continued"` also covers a request that a handler was asked about and did not match.
-- A worker killed in the middle of a test leaves the trace up to its last step, without screenshots and without a
-  last line. The result's error names the file, or says that there is none.
-- The hash finds damage and edits. It is not a signature.
-- After 20,000 events the rest are counted in `dropped`, and `check` refuses the trace.
+- When a worker is killed in the middle of a test, its `periscope-test serve` cleans and writes what it holds, without
+  screenshots and without a last line. When `serve` is killed too, there is no trace. The result's error names the
+  file, or says that there is none.
+- The hash has no key. It detects damage, not a deliberate rewrite: whoever changes the file can compute a new hash.
+- Limits: 20,000 events of the test in 8 MB, 10,000 of its pages in 16 MB, attachments of 5 MB each and 20 MB together;
+  10,000 characters in a text, 2,000 in an address, 1,000 in a name. A cut text says so. Events over the limit are
+  counted in `dropped`.
+- Cleaning has 2 s for the test's own events, 1 s for attachments and 2 s for what the pages said. A text not reached
+  in that time, or with too many secrets to look for, is replaced by `[left out: ...]` and counted in `leftOut`.
+- A page can send events faster than they are read. Those that were lost are counted in `lost`, together with events of
+  other pages of the same browser, so the number is an upper bound. At the end the recorder waits up to 3 s for events
+  already sent; what is not read by then counts as lost.
+- `check` refuses a trace with a count in `dropped`, `lost` or `leftOut`.
 - Before each action the recorder takes a screenshot and keeps it in memory, which slows the test. A page that does
   not draw within 3 s is not asked again.
 
-What is never written: page script and its arguments, request and response headers and bodies, and typed text (only
-its length). Addresses go through `safety::redact_url`, also inside messages. Values seen in `Cookie`, `Set-Cookie` and
-`Authorization`, and text typed into a password or one-time-code field, are replaced by `[redacted]` in every text,
-attachments too. Limits: a cookie value under 6 characters is hidden only together with its name, a secret that the
-page changes (reverses, encodes in base64) is not recognised, and a screenshot shows what the page shows.
+**The screenshots in a trace show the page**, with everything that is readable on it. Cleaning does not touch them.
+Whoever gets the trace, a CI artifact included, sees them. Treat the file as you would treat the page.
+
+A trace has no field for page script and its arguments, request and response headers and bodies, or typed text and
+the HTML of `page.setContent` (only their length). Addresses go through `safety::redact_url`, also inside messages and when their slashes are escaped
+(`:\/\/`, `%3A%2F%2F`). A home directory in a path loses its user name.
+
+These values are replaced by `[redacted]` in every text, those written before the value was known too:
+
+- cookies: sent, received, given to an API request, read with `context.cookies()` and `context.storageState()`, or set
+  by script and still there when the recorder looks (after an action, before a page or context closes, and at the end).
+  Where the browser has `cookieStore` (https and the local host) one that a script removes sooner is replaced too;
+- the value of every header, of a request, an answer, a redirect, a routed answer or a WebSocket handshake, unless the
+  header is on the list of harmless names in `scrub.rs` (`HARMLESS`), such as `content-type`. In `location`, `referer`
+  and other headers with an address, what is named like a credential in the address;
+- text typed into a password or one-time-code field, what such a field holds after an action (prefilled or set by
+  script, in frames and open shadow roots too), and what the test expects its value to be;
+- the answer a test gives to a prompt, which does not say whether it asks for a password;
+- values named like a credential in an address, its fragment included (`#access_token=...`), in local and session storage, and in the JSON or form body of an API
+  request or its answer.
+
+How much of a value is replaced depends on its length, so that a short one does not make the trace unreadable:
+
+- 6 characters or more: everywhere, inside other words too. Of text the test typed, a beginning of 4 characters or more
+  is replaced as well where a word ends with it, because a page can log a field while it grows;
+- 2 to 5 characters: where it is a word of its own. `4711` stays in `47110`;
+- one character, or up to 5 that are no letters or digits: only where a value stands: when it is all of a text or its
+  last word, between quotes or slashes, and after `=` or `: `. This covers the expected and received value and the
+  error of the field. The same character elsewhere, such as `it is e now`, stays.
+
+What it does not recognise:
+
+- a secret that is encoded otherwise than for JSON, HTML or an address, such as base64, or is reversed or split;
+- a token in the body of a page's own response, or in an API answer under a name that does not say so;
+- a password field's value that came and went between two actions, or is in a closed shadow root;
+- what a page holds when it does not answer within 1 s;
+- a cookie or unknown header value under 6 characters, which is hidden only together with its name;
+- a cookie that a script set and removed between two looks where the browser has no `cookieStore` (plain http), or in a
+  popup before its script was watched;
+- a token in the path of an address, when it stands without the address;
+- a value that only a lost event carried. `check` says when events were lost.
 
 ## Runner: `periscope-test run`
 

@@ -23,6 +23,7 @@ mod script;
 mod session;
 mod sockets;
 mod steps;
+mod scrub;
 pub mod trace;
 
 pub use browser::{Browser, Context};
