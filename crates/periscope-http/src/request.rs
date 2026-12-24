@@ -862,7 +862,11 @@ pub struct FetchedPage {
 
 impl Kernel {
     pub fn new(guard: NetGuard) -> Self {
-        let resolver = system_resolver().expect("system resolver");
+        Self::with_resolver(guard, system_resolver().expect("system resolver"))
+    }
+
+    /// Apart from [`Kernel::new`] so a test can answer names itself.
+    fn with_resolver(guard: NetGuard, resolver: TokioResolver) -> Self {
         let guard = GuardCell(Arc::new(RwLock::new(guard)));
         let client = |exempt| {
             reqwest::Client::builder()
@@ -3088,6 +3092,62 @@ mod tests {
             http_only: true,
             secure: false,
             same_site: None,
+        }
+    }
+
+    /// A resolver whose only name server answers 127.0.0.1 for every name.
+    async fn loopback_dns() -> TokioResolver {
+        use hickory_resolver::config::{NameServerConfig, ResolverConfig};
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut server = NameServerConfig::udp("127.0.0.1".parse().unwrap());
+        server.connections[0].port = sock.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+                let question = &buf[12..n];
+                let name = question.iter().position(|&b| b == 0).unwrap() + 1;
+                let is_a = question[name..name + 2] == [0, 1];
+                let mut out = buf[..2].to_vec();
+                out.extend([0x81, 0x80, 0, 1, 0, is_a as u8, 0, 0, 0, 0]);
+                out.extend(&question[..name + 4]);
+                if is_a {
+                    out.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+                }
+                sock.send_to(&out, from).await.unwrap();
+            }
+        });
+        hickory_resolver::Resolver::builder_with_config(
+            ResolverConfig::from_parts(None, vec![], vec![server]),
+            Default::default(),
+        )
+        .build()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_name_that_resolves_to_a_private_address_is_dialled_only_when_exempt_on_that_port() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = dials.clone();
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let url = Url::parse(&format!("https://rebind.example:{port}/")).unwrap();
+        let resolver = loopback_dns().await;
+        for (exempt, dialled) in [
+            (String::new(), 0),
+            (format!("rebind.example:{}", port ^ 1), 0),
+            (format!("rebind.example:{port}"), 1),
+        ] {
+            let guard = NetGuard::default().with_exempt(&exempt);
+            let k = Kernel::with_resolver(guard, resolver.clone());
+            // The listener speaks no TLS, so every case ends in an error; only the dial tells them apart.
+            let e = k.fetch_page(url.clone(), "t", &RequestLimits::default()).await.err().unwrap();
+            assert_eq!(dials.swap(0, std::sync::atomic::Ordering::SeqCst), dialled, "exempt {exempt:?}: {e}");
+            assert_eq!(e.to_string().contains("non-public address"), dialled == 0, "{e}");
         }
     }
 
