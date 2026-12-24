@@ -11,15 +11,35 @@ use periscope_driver::Cookie;
 use reqwest::header::{
     CACHE_CONTROL, CONTENT_TYPE, ETAG, LAST_MODIFIED, LINK, LOCATION, SET_COOKIE, VARY,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::fetch::{Item, parse_html, wrap_untrusted};
-use crate::handoff::origin_path;
-use crate::netpolicy::{NetGuard, NetPolicy, system_resolver};
-use crate::safety::{Policy, redact_url};
+use periscope_net::guard::{NetGuard, NetPolicy, resolve_checked, system_resolver};
+
+use crate::address::{origin_path, redact_url};
+use crate::html::{Item, parse_html, wrap_untrusted};
 use crate::util;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Policy {
+    Read,
+    Act,
+}
+
+/// A page after navigation, script execution and a bounded network-idle wait.
+#[derive(Debug, Clone, Default)]
+pub struct RenderedPage {
+    /// Final URL after redirects, as the browser reports it.
+    pub url: String,
+    pub status: u16,
+    pub content_type: Option<String>,
+    /// Serialized rendered DOM (`documentElement.outerHTML`).
+    pub html: String,
+    /// Response headers as name/value pairs (lower-case names from the driver).
+    pub headers: Vec<(String, String)>,
+}
 
 /// What a request may do at the network boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -370,14 +390,14 @@ pub struct Resource {
     /// Internal: the response is an HTML login/card/one-time-code step that needs a person.
     /// Never serialized; used only to pick the render/hand-off transport in auto mode.
     #[serde(skip)]
-    pub(crate) needs_person: bool,
+    pub needs_person: bool,
     /// Response cache hints stay internal to the scope cache and are never serialized to agents.
     #[serde(skip)]
-    pub(crate) last_modified: Option<String>,
+    pub last_modified: Option<String>,
     #[serde(skip)]
-    pub(crate) cache_control: Option<String>,
+    pub cache_control: Option<String>,
     #[serde(skip)]
-    pub(crate) vary: Option<String>,
+    pub vary: Option<String>,
 }
 
 impl Resource {
@@ -524,6 +544,11 @@ fn origin_key(u: &Url) -> String {
         .port_or_known_default()
         .unwrap_or(if scheme == "https" { 443 } else { 80 });
     format!("{scheme}://{host}:{port}")
+}
+
+fn drop_userinfo(u: &mut Url) {
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
 }
 
 fn valid_token(s: &str) -> bool {
@@ -714,7 +739,7 @@ impl GuardCell {
 }
 
 /// Parse and normalize a caller URL: http(s) only, no user info, fragment removed.
-pub(crate) fn parse_request_url(raw: &str) -> Result<Url, RequestError> {
+pub fn parse_request_url(raw: &str) -> Result<Url, RequestError> {
     let mut url = Url::parse(raw).map_err(|_| RequestError::BadUrl("invalid url".into()))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(RequestError::Scheme);
@@ -729,7 +754,7 @@ pub(crate) fn parse_request_url(raw: &str) -> Result<Url, RequestError> {
 }
 
 /// Network-boundary and session domain-policy check for one hop of a rendered navigation.
-pub(crate) fn check_request_hop(
+pub fn check_request_hop(
     guard: &NetGuard,
     scope: &RequestScope,
     url: &Url,
@@ -782,19 +807,18 @@ fn all_scope_secrets<'a>(scope: &'a RequestScope) -> Vec<&'a str> {
 }
 
 struct KernelResolver {
-    guard: GuardCell,
+    /// Set only for the client that serves hosts exempt on the very port being dialled: the resolver sees no port.
+    exempt: bool,
     resolver: TokioResolver,
 }
 
 impl reqwest::dns::Resolve for KernelResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let guard = self.guard.clone();
+        let exempt = self.exempt;
         let resolver = self.resolver.clone();
         Box::pin(async move {
             let host = name.as_str().to_string();
-            let g = guard.snapshot();
-            let ips = g
-                .resolve_checked(&host, &resolver)
+            let ips = resolve_checked(&host, exempt, &resolver)
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
             let addrs: Vec<SocketAddr> = ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect();
@@ -807,6 +831,8 @@ impl reqwest::dns::Resolve for KernelResolver {
 #[derive(Clone)]
 pub struct Kernel {
     client: reqwest::Client,
+    /// Serves only hosts the guard exempts on the port being dialled; the other client never dials a private address.
+    exempt_client: reqwest::Client,
     guard: GuardCell,
 }
 
@@ -830,22 +856,41 @@ pub struct KernelResponse {
     pub body: Vec<u8>,
 }
 
+/// What [`Kernel::fetch_page`] got after the last hop.
+pub struct FetchedPage {
+    pub url: Url,
+    pub content_type: Option<String>,
+    /// The answer is a redirect the transport does not follow.
+    pub unfollowed_redirect: bool,
+    pub bytes: Vec<u8>,
+}
+
 impl Kernel {
     pub fn new(guard: NetGuard) -> Self {
-        let resolver = system_resolver().expect("system resolver");
+        Self::with_resolver(guard, system_resolver().expect("system resolver"))
+    }
+
+    /// Apart from [`Kernel::new`] so a test can answer names itself.
+    fn with_resolver(guard: NetGuard, resolver: TokioResolver) -> Self {
         let guard = GuardCell(Arc::new(RwLock::new(guard)));
-        let client = reqwest::Client::builder()
-            .user_agent("periscope-kernel/0.1")
-            // A proxy would resolve the target itself and skip the hickory/guard check below.
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(KernelResolver {
-                guard: guard.clone(),
-                resolver,
-            }))
-            .build()
-            .expect("reqwest client");
-        Kernel { client, guard }
+        let client = |exempt| {
+            reqwest::Client::builder()
+                .user_agent("periscope-kernel/0.1")
+                // A proxy would resolve the target itself and skip the hickory/guard check below.
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(Arc::new(KernelResolver {
+                    exempt,
+                    resolver: resolver.clone(),
+                }))
+                .build()
+                .expect("reqwest client")
+        };
+        Kernel {
+            client: client(false),
+            exempt_client: client(true),
+            guard,
+        }
     }
 
     pub fn with_guard(self, guard: NetGuard) -> Self {
@@ -961,10 +1006,13 @@ impl Kernel {
                     });
                 }
             }
-            if let Some(md_url) = alternate {
+            if let Some(mut md_url) = alternate {
                 // Only forward caller headers and credentials when the alternate is the same origin;
                 // a cross-origin markdown copy is fetched unauthenticated under the same policy checks.
                 let same_origin = origin_key(&md_url) == origin_key(&raw.final_url);
+                if !same_origin {
+                    drop_userinfo(&mut md_url);
+                }
                 let alt_cred = credential.filter(|c| c.matches(&md_url));
                 let alt_headers: Vec<(String, String)> = if same_origin {
                     outgoing_headers
@@ -1059,6 +1107,29 @@ impl Kernel {
         })
     }
 
+    /// One GET for the fetch tier: the guard on every hop, no session scope, no extraction. The address and body
+    /// are raw page data, so the caller redacts and wraps them before anything reaches an agent.
+    pub async fn fetch_page(
+        &self,
+        url: Url,
+        user_agent: &str,
+        limits: &RequestLimits,
+    ) -> Result<FetchedPage, RequestError> {
+        let scope = RequestScope::default();
+        let headers = [("user-agent".to_string(), user_agent.to_string())];
+        let fetch = self.fetch_raw(url, "GET", None, &headers, &scope, None, None, limits);
+        let raw = tokio::time::timeout(limits.timeout, fetch)
+            .await
+            .map_err(|_| RequestError::Timeout(limits.timeout))??;
+        Ok(FetchedPage {
+            unfollowed_redirect: (300..400).contains(&raw.status)
+                && raw.headers.contains_key("location"),
+            url: raw.final_url,
+            content_type: raw.content_type,
+            bytes: raw.bytes,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn fetch_raw(
         &self,
@@ -1079,7 +1150,14 @@ impl Kernel {
         let mut set_cookies: Vec<Cookie> = Vec::new();
         let mut redirects = 0usize;
         loop {
-            self.check_hop(&current_url, scope)?;
+            let guard = self.guard.snapshot();
+            check_request_hop(&guard, scope, &current_url)?;
+            let client = match current_url.host_str() {
+                Some(h) if guard.exempt_for(h, current_url.port_or_known_default()) => {
+                    &self.exempt_client
+                }
+                _ => &self.client,
+            };
             if let Some(c) = credential {
                 if !c.matches(&current_url) {
                     return Err(RequestError::CredentialOrigin(
@@ -1087,7 +1165,7 @@ impl Kernel {
                     ));
                 }
             }
-            let mut builder = self.client.request(
+            let mut builder = client.request(
                 reqwest::Method::from_bytes(current_method.as_bytes()).map_err(|_| {
                     RequestError::InvalidMethod("method is not a valid HTTP token".into())
                 })?,
@@ -1156,6 +1234,15 @@ impl Kernel {
                 }
                 let mut next = next;
                 next.set_fragment(None);
+                if origin_key(&next) != origin_key(&current_url) {
+                    // The jar decides again which cookies the next origin gets; nothing else that signs in goes along.
+                    drop_userinfo(&mut next);
+                    current_headers.retain(|(n, _)| {
+                        !["authorization", "proxy-authorization", "cookie"]
+                            .iter()
+                            .any(|h| n.eq_ignore_ascii_case(h))
+                    });
+                }
                 if status.as_u16() == 303
                     || ((status.as_u16() == 301 || status.as_u16() == 302)
                         && current_method == "POST")
@@ -1220,11 +1307,6 @@ impl Kernel {
             });
         }
     }
-
-    fn check_hop(&self, url: &Url, scope: &RequestScope) -> Result<(), RequestError> {
-        let guard = self.guard.snapshot();
-        check_request_hop(&guard, scope, url)
-    }
 }
 
 fn map_reqwest(e: reqwest::Error) -> RequestError {
@@ -1280,8 +1362,27 @@ fn default_cookie_path(path: &str) -> String {
     }
 }
 
+/// Whether a browser takes a prefixed cookie from this address: https, or this machine.
+fn is_trustworthy(url: &Url) -> bool {
+    url.scheme() == "https"
+        || match url.host() {
+            Some(url::Host::Domain(d)) => d == "localhost" || d.ends_with(".localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        }
+}
+
 /// Parse one `Set-Cookie` value in the context of the URL that answered. Values that are not
 /// valid cookies, or whose domain does not match the answer host, are ignored.
+///
+/// A `Domain` widens the cookie to that domain and its subdomains, as in a browser, unless it is a public suffix
+/// (`com`, `co.uk`, `github.io`): then the cookie is refused, or stays with the host when the host is that suffix.
+/// Addresses and single-label hosts have no wider domain. The list is compiled in, so it is as old as the
+/// `psl` version in `Cargo.lock`.
+///
+/// A name that starts with `__Host-` or `__Secure-`, in any case, is a promise about how the cookie was set; a cookie
+/// that breaks it is refused.
 pub fn parse_set_cookie_header(raw: &str, request_url: &Url) -> Option<Cookie> {
     let valid = |s: &str| {
         !s.bytes()
@@ -1298,8 +1399,10 @@ pub fn parse_set_cookie_header(raw: &str, request_url: &Url) -> Option<Cookie> {
     let host = request_url
         .host_str()?
         .trim_matches(['[', ']'])
+        .trim_end_matches('.')
         .to_ascii_lowercase();
     let mut domain = host.clone();
+    let mut has_domain = false;
     let mut path: Option<String> = None;
     let mut expires: Option<f64> = None;
     let mut max_age: Option<i64> = None;
@@ -1317,18 +1420,19 @@ pub fn parse_set_cookie_header(raw: &str, request_url: &Url) -> Option<Cookie> {
         };
         match key.as_str() {
             "domain" => {
+                has_domain = true;
                 let d = val
                     .trim_start_matches('.')
                     .trim_end_matches('.')
                     .to_ascii_lowercase();
-                if d.is_empty() || !(host == d || host.ends_with(&format!(".{d}"))) {
+                let wide = format!(".{d}");
+                // No registrable domain in it means it is itself a public suffix or a single label.
+                let widens = matches!(request_url.host(), Some(url::Host::Domain(_)))
+                    && psl::domain_str(&d).is_some();
+                if host != d && !(widens && host.ends_with(&wide)) {
                     return None;
                 }
-                domain = if val.starts_with('.') {
-                    format!(".{d}")
-                } else {
-                    d
-                };
+                domain = if widens { wide } else { host.clone() };
             }
             "path" if val.starts_with('/') => path = Some(val.to_string()),
             "max-age" => {
@@ -1357,6 +1461,14 @@ pub fn parse_set_cookie_header(raw: &str, request_url: &Url) -> Option<Cookie> {
             _ => {}
         }
     }
+    let prefix = name.to_ascii_lowercase();
+    let host_only = prefix.starts_with("__host-");
+    if (host_only || prefix.starts_with("__secure-")) && !(secure && is_trustworthy(request_url)) {
+        return None;
+    }
+    if host_only && (has_domain || path.as_deref() != Some("/")) {
+        return None;
+    }
     let now = util::unix_now() as f64;
     if let Some(seconds) = max_age {
         expires = Some(if seconds <= 0 {
@@ -1379,7 +1491,7 @@ pub fn parse_set_cookie_header(raw: &str, request_url: &Url) -> Option<Cookie> {
 
 /// One entry of an RFC 8288 `Link` header or an HTML `<link>` tag, reduced to what discovery uses.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct LinkHint {
+pub struct LinkHint {
     pub href: String,
     pub rel: String,
     pub ty: String,
@@ -1424,7 +1536,7 @@ fn split_link_entries(value: &str) -> Vec<String> {
     out
 }
 
-pub(crate) fn parse_link_headers(value: &str) -> Vec<LinkHint> {
+pub fn parse_link_headers(value: &str) -> Vec<LinkHint> {
     let mut out = Vec::new();
     for entry in split_link_entries(value) {
         let Some(start) = entry.find('<') else {
@@ -1461,7 +1573,7 @@ pub(crate) fn parse_link_headers(value: &str) -> Vec<LinkHint> {
 
 /// Every `<tag ...>` tag in an HTML/XML document as `(name, value)` attributes, lowercased names.
 /// A bounded scanner, not a full DOM: it is used only for head metadata on already bounded bytes.
-pub(crate) fn html_tag_attrs(html: &str, tag: &str) -> Vec<Vec<(String, String)>> {
+pub fn html_tag_attrs(html: &str, tag: &str) -> Vec<Vec<(String, String)>> {
     let tag = tag.to_ascii_lowercase();
     if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Vec::new();
@@ -1553,11 +1665,11 @@ pub(crate) fn html_tag_attrs(html: &str, tag: &str) -> Vec<Vec<(String, String)>
     out
 }
 
-pub(crate) fn html_link_attrs(html: &str) -> Vec<Vec<(String, String)>> {
+pub fn html_link_attrs(html: &str) -> Vec<Vec<(String, String)>> {
     html_tag_attrs(html, "link")
 }
 
-pub(crate) fn attr_value<'a>(attrs: &'a [(String, String)], name: &str) -> &'a str {
+pub fn attr_value<'a>(attrs: &'a [(String, String)], name: &str) -> &'a str {
     attrs
         .iter()
         .find(|(k, _)| k == name)
@@ -1802,7 +1914,7 @@ fn strip_tags(s: &str) -> String {
     out
 }
 
-pub(crate) fn clean_text(s: &str) -> String {
+pub fn clean_text(s: &str) -> String {
     let needs_markup = s.contains('<') || s.contains('&');
     let plain = if needs_markup {
         decode_entities(&strip_tags(&ammonia::clean(s)))
@@ -2214,7 +2326,7 @@ fn finish(
 
 /// True when a raw HTML body is a JavaScript shell: it has a `<noscript>` hint, or after removing
 /// script/style/template/noscript blocks its body has no visible text or media elements.
-pub(crate) fn html_needs_render(html: &str) -> bool {
+pub fn html_needs_render(html: &str) -> bool {
     let lower = html.to_ascii_lowercase();
     if lower.contains("<noscript") {
         return true;
@@ -2382,7 +2494,7 @@ fn input_is_sensitive(attrs: &[(String, String)]) -> bool {
 }
 
 /// True when an HTML page is a sign-in/card/one-time-code/captcha step that a person must complete.
-pub(crate) fn html_needs_person(html: &str, status: u16) -> bool {
+pub fn html_needs_person(html: &str, status: u16) -> bool {
     if matches!(status, 401 | 403) {
         return true;
     }
@@ -2570,7 +2682,7 @@ fn mask_sensitive_html(html: &str) -> String {
 }
 
 /// Whether a rendered document is still a login/card/OTP/captcha step.
-pub(crate) fn rendered_needs_person(rendered: &crate::driver_seam::RenderedPage) -> bool {
+pub fn rendered_needs_person(rendered: &RenderedPage) -> bool {
     if matches!(rendered.status, 401 | 403) {
         return true;
     }
@@ -2593,9 +2705,9 @@ pub(crate) fn rendered_needs_person(rendered: &crate::driver_seam::RenderedPage)
 /// Turn a browser-rendered DOM into a typed resource through the same extractor and redaction
 /// pass as HTTP responses. The caller's cookies and every vault credential in the scope are
 /// scrubbed from the result.
-pub(crate) fn rendered_resource(
+pub fn rendered_resource(
     requested_url: &str,
-    rendered: &crate::driver_seam::RenderedPage,
+    rendered: &RenderedPage,
     extract: &Extract,
     scope: &RequestScope,
 ) -> Result<Resource, RequestError> {
@@ -2689,7 +2801,7 @@ fn scrub_resource(r: &mut Resource, secrets: &[&str]) {
 /// Fingerprint of the identity material a scope carries (cookie names/values/domains/paths and
 /// credential refs/values), used only to key the per-session cache. The digest is not reversible
 /// and never leaves process memory.
-pub(crate) fn scope_fingerprint(scope: &RequestScope) -> String {
+pub fn scope_fingerprint(scope: &RequestScope) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     let mut cookies: Vec<&Cookie> = scope.cookies.iter().collect();
@@ -2734,8 +2846,8 @@ pub fn audit_method(raw: &str) -> String {
     validate_method(raw).unwrap_or_else(|_| "request".into())
 }
 
-#[cfg(test)]
-pub(crate) mod test_server {
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_server {
     use super::*;
     use axum::body::{Body, to_bytes};
     use axum::extract::{Request, State};
@@ -3028,6 +3140,205 @@ mod tests {
             secure: false,
             same_site: None,
         }
+    }
+
+    /// A resolver whose only name server answers 127.0.0.1 for every name.
+    async fn loopback_dns() -> TokioResolver {
+        use hickory_resolver::config::{NameServerConfig, ResolverConfig};
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut server = NameServerConfig::udp("127.0.0.1".parse().unwrap());
+        server.connections[0].port = sock.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+                let question = &buf[12..n];
+                let name = question.iter().position(|&b| b == 0).unwrap() + 1;
+                let is_a = question[name..name + 2] == [0, 1];
+                let mut out = buf[..2].to_vec();
+                out.extend([0x81, 0x80, 0, 1, 0, is_a as u8, 0, 0, 0, 0]);
+                out.extend(&question[..name + 4]);
+                if is_a {
+                    out.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+                }
+                sock.send_to(&out, from).await.unwrap();
+            }
+        });
+        hickory_resolver::Resolver::builder_with_config(
+            ResolverConfig::from_parts(None, vec![], vec![server]),
+            Default::default(),
+        )
+        .build()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_name_that_resolves_to_a_private_address_is_dialled_only_when_exempt_on_that_port() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = dials.clone();
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let url = Url::parse(&format!("https://rebind.example:{port}/")).unwrap();
+        let resolver = loopback_dns().await;
+        for (exempt, dialled) in [
+            (String::new(), 0),
+            (format!("rebind.example:{}", port ^ 1), 0),
+            (format!("rebind.example:{port}"), 1),
+        ] {
+            let guard = NetGuard::default().with_exempt(&exempt);
+            let k = Kernel::with_resolver(guard, resolver.clone());
+            // The listener speaks no TLS, so every case ends in an error; only the dial tells them apart.
+            let e = k.fetch_page(url.clone(), "t", &RequestLimits::default()).await.err().unwrap();
+            assert_eq!(dials.swap(0, std::sync::atomic::Ordering::SeqCst), dialled, "exempt {exempt:?}: {e}");
+            assert_eq!(e.to_string().contains("non-public address"), dialled == 0, "{e}");
+        }
+    }
+
+    /// Answers every request with `reply` and keeps each request head, in lower case.
+    async fn canned(reply: String) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = heads.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(s.read_u8().await.unwrap());
+                }
+                seen.lock().unwrap().push(String::from_utf8(head).unwrap().to_ascii_lowercase());
+                let end = "Content-Length: 0\r\nConnection: close\r\n\r\n";
+                s.write_all(format!("HTTP/1.1 {reply}{end}").as_bytes()).await.unwrap();
+            }
+        });
+        (port, heads)
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_origin_carries_no_sign_in() {
+        let guard = NetGuard::default().with_exempt("a.evil.test, b.evil.test, victim.test");
+        let k = Kernel::with_resolver(guard, loopback_dns().await);
+        let limits = RequestLimits::default();
+        let (last, got) = canned("200 OK\r\n".into()).await;
+        for next in ["victim.test", "b.evil.test"] {
+            let (first, _) = canned(format!(
+                "302 Found\r\nLocation: http://u:pw@{next}:{last}/x\r\nSet-Cookie: own=1\r\n\
+                 Set-Cookie: tld=1; Domain=test\r\nSet-Cookie: wide=1; Domain=evil.test\r\n"
+            ))
+            .await;
+            let url = Url::parse(&format!("http://a.evil.test:{first}/")).unwrap();
+            k.fetch_page(url.clone(), "t", &limits).await.unwrap();
+            let headers = [
+                ("authorization".to_string(), "Bearer secret".to_string()),
+                ("cookie".to_string(), "typed=1".to_string()),
+                ("x-kept".to_string(), "1".to_string()),
+            ];
+            let scope = RequestScope::default();
+            k.fetch_raw(url, "GET", None, &headers, &scope, None, None, &limits).await.unwrap();
+            let heads = std::mem::take(&mut *got.lock().unwrap());
+            assert_eq!(heads.len(), 2);
+            let cookie = if next == "victim.test" { None } else { Some("cookie: wide=1") };
+            for h in &heads {
+                assert!(!h.contains("authorization:"), "{next} got {h}");
+                assert_eq!(h.lines().find(|l| l.starts_with("cookie:")), cookie, "{next} got {h}");
+            }
+            assert!(heads[1].contains("x-kept: 1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_inside_one_origin_keeps_the_sign_in() {
+        let k = Kernel::with_resolver(NetGuard::default().with_exempt("a.evil.test"), loopback_dns().await);
+        let (port, got) = canned("302 Found\r\nLocation: /next\r\nSet-Cookie: own=1\r\n".into()).await;
+        let url = Url::parse(&format!("http://a.evil.test:{port}/")).unwrap();
+        let headers = [("authorization".to_string(), "Bearer secret".to_string())];
+        let limits = RequestLimits { max_redirects: 1, ..Default::default() };
+        let scope = RequestScope::default();
+        let r = k.fetch_raw(url, "GET", None, &headers, &scope, None, None, &limits).await;
+        assert!(matches!(r, Err(RequestError::TooManyRedirects(1))));
+        let heads = got.lock().unwrap();
+        assert!(heads[1].contains("authorization: bearer secret") && heads[1].contains("cookie: own=1"), "{heads:?}");
+    }
+
+    #[test]
+    fn a_set_cookie_domain_widens_to_a_registrable_domain_and_never_to_a_public_suffix() {
+        for (host, domain, stored) in [
+            ("api.x.test", ".x.test", Some(".x.test")),
+            ("api.x.test", "X.test", Some(".x.test")),
+            ("x.test", "x.test", Some(".x.test")),
+            ("a.shop.co.uk", "shop.co.uk", Some(".shop.co.uk")),
+            ("a.me.github.io", "me.github.io", Some(".me.github.io")),
+            ("api.x.test", "test", None),
+            ("shop.com", "com", None),
+            ("shop.co.uk", ".co.uk", None),
+            ("me.github.io", "github.io", None),
+            ("a.xn--55qx5d.cn", "xn--55qx5d.cn", None),
+            ("api.x.test", "app.x.test", None),
+            ("evilx.test", "x.test", None),
+            ("api.x.test", "", None),
+            // The host is the suffix, a single label or an address: the cookie stays with it.
+            ("github.io", "github.io", Some("github.io")),
+            ("localhost", "localhost", Some("localhost")),
+            ("127.0.0.1", "127.0.0.1", Some("127.0.0.1")),
+            ("127.0.0.1", "0.1", None),
+            ("[::1]", "::1", Some("::1")),
+        ] {
+            let url = Url::parse(&format!("https://{host}/x")).unwrap();
+            let got = parse_set_cookie_header(&format!("s=1; Domain={domain}"), &url).map(|c| c.domain);
+            assert_eq!(got.as_deref(), stored, "{host} sets Domain={domain}");
+        }
+        let url = Url::parse("https://api.x.test/x").unwrap();
+        assert_eq!(parse_set_cookie_header("s=1", &url).unwrap().domain, "api.x.test");
+    }
+
+    #[test]
+    fn a_cookie_that_breaks_the_promise_of_its_name_prefix_is_refused() {
+        for (from, cookie, kept) in [
+            ("https://api.x.test/a/b", "__Host-s=1; Secure; Path=/", true),
+            ("https://api.x.test/a/b", "__hOST-s=1; path=/; secure; HttpOnly", true),
+            ("https://api.x.test/a/b", "__Host-s=1; Path=/", false),
+            ("https://api.x.test/a/b", "__host-s=1; Path=/", false),
+            ("https://api.x.test/a/b", "__Host-s=1; Secure; Path=/a", false),
+            ("https://api.x.test/", "__Host-s=1; Secure", false),
+            ("https://api.x.test/", "__Host-s=1; Secure; Path=/; Domain=x.test", false),
+            ("https://api.x.test/", "__HOST-s=1; Secure; Path=/; Domain=api.x.test", false),
+            ("https://github.io/", "__Host-s=1; Secure; Path=/; Domain=github.io", false),
+            ("https://api.x.test/", "__Secure-s=1; Secure; Domain=x.test; Path=/a", true),
+            ("https://api.x.test/", "__Secure-s=1", false),
+            ("https://api.x.test/", "__sECURE-s=1; Domain=x.test", false),
+            // An answer over plain http can be forged on the way; this machine's own cannot.
+            ("http://api.x.test/", "__Secure-s=1; Secure; Domain=x.test", false),
+            ("http://api.x.test/", "__Host-s=1; Secure; Path=/", false),
+            ("http://localhost:3000/", "__Host-s=1; Secure; Path=/", true),
+            ("http://127.0.0.1:3000/", "__Secure-s=1; Secure", true),
+            // Only the whole prefix counts.
+            ("https://api.x.test/", "__Hosts=1", true),
+            ("https://api.x.test/", "x__Secure-s=1", true),
+        ] {
+            let got = parse_set_cookie_header(cookie, &Url::parse(from).unwrap());
+            assert_eq!(got.is_some(), kept, "{from} sets {cookie}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_markdown_alternate_on_another_origin_gets_no_user_info_from_the_page() {
+        let guard = NetGuard::default().with_exempt("a.evil.test, victim.test");
+        let k = Kernel::with_resolver(guard.clone(), loopback_dns().await);
+        let (last, got) = canned("200 OK\r\nContent-Type: text/markdown\r\n".into()).await;
+        let (first, _) = canned(format!(
+            "200 OK\r\nContent-Type: text/html\r\n\
+             Link: <http://u:pw@victim.test:{last}/x.md>; rel=\"alternate\"; type=\"text/markdown\"\r\n"
+        ))
+        .await;
+        k.execute(Request::get(format!("http://a.evil.test:{first}/")), &scope(guard)).await.unwrap();
+        let heads = got.lock().unwrap();
+        assert_eq!(heads.len(), 1);
+        assert!(!heads[0].contains("authorization:"), "{heads:?}");
     }
 
     #[tokio::test]
@@ -3377,7 +3688,7 @@ mod tests {
         let s = serde_json::to_string(&v).unwrap();
         let plant = "line1\\r\\nX-Injected: yes";
         let idx = s.find(plant).unwrap();
-        assert!(s[..idx].rfind(crate::fetch::OPEN_TAG).is_some(), "{s}");
+        assert!(s[..idx].rfind(crate::html::OPEN_TAG).is_some(), "{s}");
         assert!(!s.contains(&format!("{plant}\"")), "{s}");
     }
 
@@ -3565,7 +3876,7 @@ mod tests {
             200
         ));
 
-        let login = crate::driver_seam::RenderedPage {
+        let login = RenderedPage {
             url: "https://site.test/login".into(),
             status: 200,
             content_type: Some("text/html".into()),
@@ -3573,14 +3884,14 @@ mod tests {
             headers: vec![],
         };
         assert!(rendered_needs_person(&login));
-        assert!(rendered_needs_person(&crate::driver_seam::RenderedPage {
+        assert!(rendered_needs_person(&RenderedPage {
             url: "https://site.test/x".into(),
             status: 403,
             content_type: Some("text/html".into()),
             html: "<p>No</p>".into(),
             headers: vec![],
         }));
-        assert!(!rendered_needs_person(&crate::driver_seam::RenderedPage {
+        assert!(!rendered_needs_person(&RenderedPage {
             url: "https://site.test/app".into(),
             status: 200,
             content_type: Some("text/html".into()),
@@ -3594,7 +3905,7 @@ mod tests {
         let guard = local_guard();
         let mut sc = scope(guard);
         sc.cookies.push(cookie("sid", "cookie-secret", "site.test"));
-        let rendered = crate::driver_seam::RenderedPage {
+        let rendered = RenderedPage {
             url: "https://site.test/app?token=abc#frag".into(),
             status: 200,
             content_type: Some("text/html; charset=utf-8".into()),

@@ -141,4 +141,4 @@ Preview, version 0.1.1 (workspace version in [Cargo.toml](Cargo.toml), 2026-12-1
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE). The browser engines keep their own licences (Lightpanda is AGPL-3.0 and runs unmodified as a separate process); see [session/README.md](session/README.md).
+MIT. See [LICENSE](LICENSE). The binaries contain the Public Suffix List, which is MPL-2.0; see [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES). The browser engines keep their own licences (Lightpanda is AGPL-3.0 and runs unmodified as a separate process); see [session/README.md](session/README.md).

@@ -1,0 +1,13 @@
+Third-party notices for Periscope
+
+Periscope is MIT licensed; see LICENSE. The part below has its own licence.
+
+Public Suffix List
+
+  Used in:  the `periscope` and `periscope-test` binaries, compiled in through the `psl` crate.
+            The npm package `@periscope/test` holds no copy; the `periscope-test` binary that runs it does.
+  Licence:  Mozilla Public License 2.0, https://www.mozilla.org/MPL/2.0/
+  Source:   https://publicsuffix.org/list/public_suffix_list.dat
+            The exact copy a build used is `data/rules.txt` of the `psl` crate, https://crates.io/crates/psl,
+            at the version in that build's `Cargo.lock`, https://github.com/Egoushka/periscope.
+  Changes:  the `psl` crate turns the list into code; Periscope does not change it.

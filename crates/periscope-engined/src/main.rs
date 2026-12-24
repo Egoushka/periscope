@@ -145,6 +145,12 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    let egress_allow = std::env::var("PERISCOPE_EGRESS_ALLOW").unwrap_or_default();
+    if egress_port.is_some() {
+        if let Some(w) = periscope_net::rules::Exemptions::unread_warning("PERISCOPE_EGRESS_ALLOW", &egress_allow) {
+            eprintln!("warning: {w}");
+        }
+    }
     let launch = match engine::launch(&engine_name, bin.as_deref(), &scratch, egress_port) {
         Ok(l) => l,
         Err(e) => {
@@ -163,7 +169,7 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
-            let e = std::sync::Arc::new(egress::Egress::from_env(std::env::var("PERISCOPE_EGRESS_ALLOW").ok().as_deref()));
+            let e = std::sync::Arc::new(egress::Egress::from_env(Some(&egress_allow)));
             let serving = e.clone();
             tokio::spawn(async move {
                 let r = serving.serve(listener).await;

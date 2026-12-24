@@ -42,6 +42,9 @@ async fn main() {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+    if let Some(w) = periscope::netpolicy::NetGuard::env_warning() {
+        tracing::warn!("{w}");
+    }
     let data_dir = PathBuf::from(env("PERISCOPE_DATA_DIR").unwrap_or_else(|| "/data".into()));
     let listen = env("PERISCOPE_LISTEN").unwrap_or_else(|| "0.0.0.0:8080".into());
     let wwwroot = PathBuf::from(env("PERISCOPE_WWWROOT").unwrap_or_else(|| "./wwwroot".into()));

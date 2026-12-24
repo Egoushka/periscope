@@ -16,6 +16,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"
 libc = "0.2"
+periscope-net = { path = "../periscope-net" }
 periscope-engines = { path = "../periscope-engines" }
 
 [dev-dependencies]

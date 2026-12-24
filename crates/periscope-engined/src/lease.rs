@@ -4,6 +4,7 @@
 
 use crate::egress::{Egress, FrameRx, Refused};
 use bytes::Bytes;
+use periscope_net::rules::HostLists;
 use hyper::body::{Body, Frame, SizeHint};
 use std::io::Read;
 use std::net::Ipv4Addr;
@@ -23,52 +24,10 @@ const FIRST: u32 = 0x7f40_0000;
 const ADDRESSES: u32 = 1 << 22;
 /// A peer that vanished without closing the connection is noticed when one of these cannot be written.
 const HEARTBEAT: Duration = Duration::from_secs(10);
-const MAX_RULES: usize = 1024;
-
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Sites {
-    allow: Vec<String>,
-    deny: Vec<String>,
-}
-
-/// Same patterns as the control plane's `NetPolicy`: `bank.example`, or `*.bank.example` for its subdomains.
-fn matches(pattern: &str, host: &str) -> bool {
-    match pattern.strip_prefix("*.") {
-        Some(suffix) => host.strip_suffix(suffix).is_some_and(|sub| sub.len() > 1 && sub.ends_with('.')),
-        None => pattern == host,
-    }
-}
-
-impl Sites {
-    /// Lines of `allow HOST` and `deny HOST`. A line that cannot be read refuses the whole lease.
-    fn parse(body: &str) -> Result<Sites, &'static str> {
-        let mut s = Sites::default();
-        for line in body.lines().filter(|l| !l.is_empty()) {
-            let (list, host) = match line.split_once(' ') {
-                Some(("allow", h)) => (&mut s.allow, h),
-                Some(("deny", h)) => (&mut s.deny, h),
-                _ => return Err("a rule is `allow HOST` or `deny HOST`"),
-            };
-            let bare = host.strip_prefix("*.").unwrap_or(host);
-            if bare.is_empty() || bare.contains(|c: char| c.is_whitespace() || c.is_ascii_uppercase() || "*/:?#@".contains(c)) {
-                return Err("a rule names a host");
-            }
-            list.push(host.to_string());
-        }
-        if s.allow.len() + s.deny.len() > MAX_RULES {
-            return Err("too many rules");
-        }
-        Ok(s)
-    }
-
-    fn permits(&self, host: &str) -> bool {
-        !self.deny.iter().any(|p| matches(p, host)) && (self.allow.is_empty() || self.allow.iter().any(|p| matches(p, host)))
-    }
-}
 
 /// What a session's exit proxy knows beyond the shared one.
 pub struct SessionRules {
-    sites: Sites,
+    sites: HostLists,
     /// A name only the control plane knows. A request for it proves that the session's traffic arrives here.
     probe: String,
     proved: AtomicBool,
@@ -149,7 +108,7 @@ impl Leases {
     }
 
     pub async fn open(&self, rules: &str) -> Result<LeaseBody, Refused> {
-        let sites = Sites::parse(rules).map_err(Refused::Request)?;
+        let sites = HostLists::parse_lines(rules).map_err(Refused::Request)?;
         let Some(shared) = &self.egress else { return Err(Refused::Request("the exit proxy is off, so nothing can be enforced")) };
         let failed = |_| Refused::Failed;
         let n = self.next.fetch_add(1, Ordering::SeqCst);

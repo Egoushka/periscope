@@ -56,6 +56,9 @@ jobs:
         run: |
           cargo nextest run --workspace --exclude periscope-e2e --locked
           cargo test --doc --workspace --exclude periscope-e2e --locked
+      # The feature is off in every shipped build, so the run above neither compiles nor tests these modules.
+      - name: Prototype tests
+        run: cargo nextest run -p periscope --features prototypes --lib --locked webbotauth webmcp
       - name: UI build, bundle size (check 15), tests
         working-directory: ui
         run: |
