@@ -121,3 +121,29 @@ export class FileChooser {
     await this._page._rpc().call('filechooser.setFiles', { page: this._page.pageId, node: this._node, files: list });
   }
 }
+
+/** An open `alert`, `confirm`, `prompt` or `beforeunload`. The page stands still until it is accepted or dismissed. */
+export class Dialog {
+  _page: Page;
+  _msg: any;
+  _handled = false;
+
+  constructor(page: Page, msg: any) {
+    this._page = page;
+    this._msg = msg;
+  }
+
+  page(): Page { return this._page; }
+  type(): string { return String(this._msg.type); }
+  message(): string { return String(this._msg.message ?? ''); }
+  defaultValue(): string { return String(this._msg.defaultValue ?? ''); }
+
+  accept(promptText?: string): Promise<void> { return this._answer('accept', { accept: true, promptText }); }
+  dismiss(): Promise<void> { return this._answer('dismiss', { accept: false }); }
+
+  private async _answer(how: string, answer: any): Promise<void> {
+    if (this._handled) throw new PeriscopeError('invalid', `dialog.${how}: Cannot ${how} dialog which is already handled!`);
+    this._handled = true;
+    await this._page._rpc().call('page.handleDialog', { page: this._page.pageId, ...answer });
+  }
+}

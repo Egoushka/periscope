@@ -57,18 +57,7 @@ pub trait PageDriver: Send + Sync {
     }
 }
 
-/// A page after navigation, script execution and a bounded network-idle wait.
-#[derive(Debug, Clone, Default)]
-pub struct RenderedPage {
-    /// Final URL after redirects, as the browser reports it.
-    pub url: String,
-    pub status: u16,
-    pub content_type: Option<String>,
-    /// Serialized rendered DOM (`documentElement.outerHTML`).
-    pub html: String,
-    /// Response headers as name/value pairs (lower-case names from the driver).
-    pub headers: Vec<(String, String)>,
-}
+pub use periscope_http::request::RenderedPage;
 
 pub use periscope_core::wire::InputEvent;
 

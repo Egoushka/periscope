@@ -96,8 +96,8 @@ export class RpcClient {
   }
 
   call(method: string, params: Record<string, any> = {}): Promise<any> {
-    // The page may be stopped until its route is answered or it is resumed, so those never wait.
-    if (this.gate && method !== 'page.routeAnswer' && method !== 'page.resume') return this.gate.then(() => this.send(method, params));
+    // The page may be stopped until its route or dialog is answered or it is resumed, so those never wait.
+    if (this.gate && !['page.routeAnswer', 'page.resume', 'page.handleDialog'].includes(method)) return this.gate.then(() => this.send(method, params));
     return this.send(method, params);
   }
 

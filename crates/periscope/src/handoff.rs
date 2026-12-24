@@ -1,7 +1,9 @@
 //! Pure session-driver state machine plus the "withheld pages" rule for card and password hand-offs.
 use std::collections::HashSet;
 
-use url::Url;
+use periscope_http::address::origin_path_raw;
+
+pub use periscope_http::address::{origin_only, origin_path};
 
 /// Who drives the session, as the live socket and the session list say it.
 pub use periscope_core::wire::TabState as State;
@@ -218,48 +220,6 @@ pub fn is_sensitive_reason(reason: &str) -> bool {
                 | "mfa"
         )
     })
-}
-
-/// Scheme, host, port and path as an agent, a log or a notification may see them: query and fragment
-/// can hold tokens, and so can the path (a reset or invite link), which goes through `redact_path`.
-pub fn origin_path(url: &str) -> String {
-    match Url::parse(url) {
-        Ok(mut u) => {
-            let shown = crate::safety::redact_path(u.path());
-            u.set_path(&shown);
-            origin_path_raw(u.as_str())
-        }
-        Err(_) => String::new(),
-    }
-}
-
-/// Scheme, host and port only: after a sensitive hand-off the path may be a short one-use code that no
-/// shape test can tell from an ordinary id.
-pub fn origin_only(url: &str) -> String {
-    match Url::parse(url) {
-        Ok(mut u) => {
-            u.set_path("");
-            origin_path_raw(u.as_str())
-                .trim_end_matches('/')
-                .to_string()
-        }
-        Err(_) => String::new(),
-    }
-}
-
-/// The same without path redaction, for comparing two addresses; never shown.
-fn origin_path_raw(url: &str) -> String {
-    match Url::parse(url) {
-        Ok(u) => {
-            let mut s = format!("{}://{}", u.scheme(), u.host_str().unwrap_or(""));
-            if let Some(p) = u.port() {
-                s.push_str(&format!(":{p}"));
-            }
-            s.push_str(u.path());
-            s
-        }
-        Err(_) => String::new(),
-    }
 }
 
 /// Free text with every `scheme://...` token cut down to origin and path, so a URL pasted into a

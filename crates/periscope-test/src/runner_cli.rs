@@ -20,11 +20,12 @@ struct Options {
     config: Option<PathBuf>,
     reporter: Option<String>,
     workers: Option<usize>,
+    forbid_only: bool,
     filters: Vec<String>,
 }
 
 fn parse_run_args(args: &[String]) -> Options {
-    let mut o = Options { config: None, reporter: None, workers: None, filters: Vec::new() };
+    let mut o = Options { config: None, reporter: None, workers: None, forbid_only: false, filters: Vec::new() };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -46,6 +47,7 @@ fn parse_run_args(args: &[String]) -> Options {
                     i += 1;
                 }
             }
+            "--forbid-only" => o.forbid_only = true,
             a if a.starts_with("--config=") => o.config = Some(PathBuf::from(&a[9..])),
             a if a.starts_with("--reporter=") => o.reporter = Some(a[11..].to_string()),
             a if a.starts_with("--workers=") => o.workers = a[10..].parse().ok(),
@@ -508,6 +510,26 @@ struct Task {
     attempt: usize,
 }
 
+fn only_marks(test: &Value) -> &[Value] {
+    test.get("only").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
+}
+
+/// With a `.only` anywhere, keeps the marked tests and the tests of marked groups. A mark inside a marked group
+/// narrows that group, as in Playwright.
+fn keep_only(tests: &mut Vec<Value>) {
+    let mut focused = false;
+    let mut narrowed: Vec<Value> = Vec::new();
+    for t in tests.iter() {
+        if let Some((_, outer)) = only_marks(t).split_last() {
+            focused = true;
+            narrowed.extend(outer.iter().map(|m| m["id"].clone()));
+        }
+    }
+    if focused {
+        tests.retain(|t| only_marks(t).last().is_some_and(|m| !narrowed.contains(&m["id"])));
+    }
+}
+
 /// Refuses a `trace` or `screenshot` value nobody knows before any test runs.
 fn check_modes(cfg: &Value) -> Result<(), String> {
     let projects = cfg["projects"].as_array().into_iter().flatten().map(|p| &p["use"]);
@@ -631,6 +653,34 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
             opts.filters.iter().any(|f| file.contains(f.as_str()) || title.contains(f.as_str()))
         });
     }
+
+    let forbidden = if opts.forbid_only {
+        Some("'--forbid-only' CLI flag".to_string())
+    } else if cfg.get("forbidOnly").and_then(Value::as_bool).unwrap_or(false) {
+        let name = config_path.file_name().unwrap_or_default().to_string_lossy();
+        Some(format!("'forbidOnly' option in '{name}'"))
+    } else {
+        None
+    };
+    if let Some(by) = forbidden {
+        let mut focused: Vec<&Value> = Vec::new();
+        for mark in tests.iter().flat_map(only_marks) {
+            if !focused.contains(&mark) {
+                focused.push(mark);
+            }
+        }
+        if !focused.is_empty() {
+            first.shutdown().await;
+            if let Some(gs) = global_setup { gs.stop().await; }
+            if let Some(mut ws) = webserver.take() { ws.stop().await; }
+            for mark in focused {
+                let title = mark["title"].as_str().unwrap_or("");
+                eprintln!("Error: item focused with '.only' is not allowed due to the {by}: \"{title}\"");
+            }
+            return Ok(1);
+        }
+    }
+    keep_only(&mut tests);
 
     let mut queue: VecDeque<Task> = VecDeque::new();
     let mut skipped: Vec<(String, String)> = Vec::new();

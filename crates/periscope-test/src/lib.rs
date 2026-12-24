@@ -5,6 +5,7 @@
 
 mod browser;
 mod clock;
+mod dialogs;
 mod downloads;
 mod drag;
 mod error;
@@ -26,6 +27,7 @@ pub mod trace;
 
 pub use browser::{Browser, Context};
 pub use clock::Clock;
+pub use dialogs::{Dialog, Dialogs};
 pub use downloads::{Download, Downloads};
 pub use drag::DragOptions;
 pub use error::{Error, ErrorKind, Result};

@@ -132,3 +132,37 @@ async fn describe_spells_the_chain_the_way_failures_show_it() {
     let l = f.page.locator("#list").get_by_role("listitem", RoleOptions::named("a")).filter_has_text("x").last();
     assert_eq!(l.describe(), r##"locator("#list").getByRole("listitem", { name: "a" }).filter({ hasText: "x" }).last()"##);
 }
+
+#[tokio::test]
+async fn visible_in_a_selector_keeps_what_shows() {
+    let f = Fixture::open(
+        r#"<body><style>.off{display:none}</style>
+        <a id="a1" class="off">x</a><a id="a2" title="a:visible, b">x</a>
+        <div id="d1" class="off"><b id="b1">x</b></div><div id="d2"><i></i> <b id="b2">x</b><b id="b3" class="off">x</b><u id="u1">x</u></div>
+        </body>"#,
+    )
+    .await;
+    for (css, want) in [
+        ("a:visible", "a2"),
+        ("a:not(:visible)", "a1"),
+        ("div:visible > b", "b2 b3"),
+        ("div:visible b:visible, a:visible", "a2 b2"),
+        ("b:visible ~ u", "u1"),
+        ("b:visible + u", ""),
+        (":is(a, u):visible", "a2 u1"),
+        (":is(b:visible, u)", "b2 u1"),
+        ("a[title=\"a:visible, b\"]:visible", "a2"),
+        ("a[title=\"a:visible, b\"]", "a2"),
+    ] {
+        let mut ids = Vec::new();
+        for i in 0..f.page.locator(css).count().await.unwrap() {
+            ids.push(f.page.locator(css).nth(i as i64).get_attribute("id").await.unwrap().unwrap_or_default());
+        }
+        assert_eq!(ids.join(" "), want, "{css}");
+    }
+    assert_eq!(f.page.locator("#d2").locator(":scope > b:visible").count().await.unwrap(), 1);
+    for (css, why) in [("div:has(:visible)", ":has()"), ("a:visible >", "a part is empty"), ("a:nope:visible", "invalid selector")] {
+        let e = f.page.locator(css).count().await.unwrap_err();
+        assert!(e.kind == ErrorKind::Invalid && e.message.contains(why), "{css}: {e}");
+    }
+}

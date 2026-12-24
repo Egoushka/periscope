@@ -27,10 +27,9 @@ use crate::sockets::SocketReport;
 use crate::session::{LoadState, RouteAnswer};
 use crate::steps::{Step, TextMatch, WaitState};
 use crate::trace::{Recorder, Started};
-use periscope::manager::estimate_tokens;
-use periscope::netpolicy::{NetGuard, NetPolicy};
-use periscope::request::{audit_method, audit_target, upsert_cookie, Extract, Kernel, Mode, Request as KernelRequest, RequestError, RequestLimits, RequestScope};
-use periscope::safety::Policy;
+use periscope_http::request::{audit_method, audit_target, upsert_cookie, Extract, Kernel, Mode, Policy, Request as KernelRequest, RequestError, RequestLimits, RequestScope};
+use periscope_http::util::estimate_tokens;
+use periscope_net::guard::{NetGuard, NetPolicy};
 use periscope_driver::{Cookie, PageEvent};
 
 /// A standalone API request jar, optionally linked to a browser context so cookies are shared.
@@ -86,6 +85,9 @@ pub struct Server {
 impl Default for Server {
     fn default() -> Server {
         let (out, rx) = unbounded_channel();
+        if let Some(w) = NetGuard::env_warning() {
+            eprintln!("warning: {w}");
+        }
         let guard = NetGuard::from_env().with_exempt("127.0.0.1,localhost,::1");
         Server { reg: Arc::default(), out, events: Mutex::new(Some(rx)), kernel: Kernel::new(guard.clone()), guard, recorder: Arc::default() }
     }
@@ -746,7 +748,7 @@ impl Server {
                 if !matches!(
                     kind,
                     "console" | "pageerror" | "request" | "route" | "response" | "requestfinished" | "requestfailed" | "websocket" | "wsroute" | "navigation" | "worker"
-                        | "load" | "domcontentloaded" | "download" | "filechooser"
+                        | "load" | "domcontentloaded" | "download" | "filechooser" | "dialog"
                 ) {
                     return Err(Error::invalid(format!("unknown page event \"{kind}\"")));
                 }
@@ -757,6 +759,15 @@ impl Server {
                 }
                 if matches!(kind, "console" | "pageerror") {
                     page.enable_runtime_events().await?;
+                }
+                if kind == "dialog" {
+                    let mut dialogs = page.dialogs();
+                    let (out, id) = (self.out.clone(), text(p, "page")?.to_string());
+                    tokio::spawn(async move {
+                        while let Some(d) = dialogs.recv().await {
+                            let _ = out.send(json!({"event": "page.dialog", "page": id, "type": d.kind, "message": d.message, "defaultValue": d.default_value}));
+                        }
+                    });
                 }
                 if kind == "download" {
                     page.inner.context.accept_downloads().await?;
@@ -793,6 +804,19 @@ impl Server {
                 .wait_for_load_state(typed::<LoadState>(p, "state")?, limit(p))
                 .await
                 .map(|_| json!({})),
+            "page.setContent" => {
+                let until = if p["state"] == "commit" { None } else { Some(typed::<LoadState>(p, "state")?) };
+                self.page(p)?.set_content(text(p, "html")?, until, limit(p)).await.map(|_| json!({}))
+            }
+            "page.handleDialog" => {
+                let page = self.page(p)?;
+                if flag(p, "accept") {
+                    page.accept_dialog(p["promptText"].as_str()).await?;
+                } else {
+                    page.dismiss_dialog().await?;
+                }
+                Ok(json!({}))
+            }
             "page.setViewport" => self
                 .page(p)?
                 .set_viewport(

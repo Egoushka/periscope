@@ -18,6 +18,9 @@ import {
   effectiveAfterEach,
   effectiveBeforeAll,
   effectiveBeforeEach,
+  expectedFailures,
+  suiteTimeout,
+  onlyMarks,
   registry,
   resetRegistry,
   setCurrentFile,
@@ -147,15 +150,17 @@ function fixtureUse(fn: Function): { page: boolean; context: boolean; browser: b
 function fixtureNeeds(test: any, cfg: WorkerConfig): { browser: boolean; page: boolean; context: boolean; request: boolean } {
   const beforeAllHooks = effectiveBeforeAll(test).flatMap((s: any) => s.beforeAll ?? []);
   const afterAllHooks = effectiveAfterAll(test).flatMap((s: any) => s.afterAll ?? []);
+  const conditions = expectedFailures(test).flatMap((f) => f.condition ?? []);
   const allFns = [
     test.fn,
+    ...conditions,
     ...beforeAllHooks,
     ...afterAllHooks,
     ...effectiveBeforeEach(test),
     ...effectiveAfterEach(test),
   ];
   const allUses = allFns.map((fn) => fixtureUse(fn));
-  const testUses = [test.fn, ...effectiveBeforeEach(test), ...effectiveAfterEach(test)].map((fn) => fixtureUse(fn));
+  const testUses = [test.fn, ...conditions, ...effectiveBeforeEach(test), ...effectiveAfterEach(test)].map((fn) => fixtureUse(fn));
   const page = testUses.some((u) => u.page);
   const context = page || testUses.some((u) => u.context);
   const browser = allUses.some((u) => u.browser || u.page || u.context);
@@ -261,6 +266,7 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
       title: t.title,
       titlePath: t.titlePath.filter((x) => x !== '__skip__'),
       skipped: t.titlePath.includes('__skip__'),
+      only: onlyMarks(t),
     }));
   }
 
@@ -273,11 +279,16 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
     const started = Date.now();
     const rpcClient = await ensureRpc();
     const testCfg = testConfigFor(test, { ...(cfg.use ?? {}), ...projectUse });
-    const baseTimeout = cfg.timeout ?? 30000;
+    const baseTimeout = suiteTimeout(test) ?? cfg.timeout ?? 30000;
     state.baseURL = testCfg.baseURL;
-    state.defaultTimeoutMs = baseTimeout;
     state.expectTimeoutMs = cfg.expect?.timeout ?? 5000;
-    state.actionTimeoutMs = testCfg.actionTimeout ?? Math.max(baseTimeout, 30000);
+    // Zero is no limit. A wait inside the test needs a number all the same, and this one outlasts any run.
+    const waitsUpTo = (ms: number) => {
+      const longest = ms > 0 ? ms : 24 * 3600 * 1000;
+      state.defaultTimeoutMs = longest;
+      state.actionTimeoutMs = testCfg.actionTimeout || Math.max(longest, 30000);
+    };
+    waitsUpTo(baseTimeout);
     const needed = fixtureNeeds(test, cfg);
 
     let page: Page | null = null;
@@ -294,8 +305,10 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
     timeoutPromise.catch(() => {});
     const arm = () => {
       if (timer) clearTimeout(timer);
+      if (timedOut || !timeoutMs) return;
       const elapsed = Date.now() - started;
-      const remain = Math.max(1, timeoutMs - elapsed);
+      // A Node timer set for longer than this fires at once.
+      const remain = Math.min(Math.max(1, timeoutMs - elapsed), 2 ** 31 - 1);
       timer = setTimeout(() => {
         timedOut = true;
         rejectTimeout(new Error(`Test timeout of ${timeoutMs}ms exceeded.`));
@@ -318,7 +331,7 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
       file: test.file,
       line: 1,
       column: 1,
-      retry: 0,
+      retry: attempt,
       workerIndex: Math.max(0, (Number(workerId) || 1) - 1),
       parallelIndex: Math.max(0, (Number(workerId) || 1) - 1),
       repeatEachIndex: 0,
@@ -343,12 +356,23 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
       }, name, options),
     };
     const setTestTimeout = (ms: number) => {
-      timeoutMs = Math.max(1, Number(ms) || baseTimeout);
+      if (typeof ms !== 'number' || !(ms >= 0)) throw new Error(`test.setTimeout: expected a number of milliseconds, 0 for no limit, received ${String(ms)}`);
+      timeoutMs = ms;
       testInfo.timeout = timeoutMs;
+      waitsUpTo(ms);
       arm();
     };
     testInfo.setTimeout = setTestTimeout;
-    const cur = { id: test.id, title: test.title, slow: false, info: testInfo, onSlow: () => setTestTimeout(baseTimeout * 3) };
+    testInfo.fail = (...args: any[]) => {
+      if (typeof args[0] === 'function') {
+        throw new Error('test.fail() inside a test takes a condition, not a callback: test.fail(isMobile, "why")');
+      }
+      if (args.length >= 1 && !args[0]) return;
+      const description = args.length === 1 && typeof args[0] === 'string' ? args[0] : args[1];
+      testInfo.annotations.push({ type: 'fail', description });
+      if (testInfo.expectedStatus !== 'skipped') testInfo.expectedStatus = 'failed';
+    };
+    const cur = { id: test.id, title: test.title, slow: false, info: testInfo, onSlow: () => setTestTimeout(timeoutMs * 3) };
     state.currentTest = cur;
     arm();
 
@@ -396,6 +420,7 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
         baseURL: testCfg.baseURL,
         permissions: testCfg.permissions,
         storageState: testCfg.storageState,
+        serviceWorkers: testCfg.serviceWorkers,
       };
       for (const k of Object.keys(contextDefaults)) if (contextDefaults[k] === undefined) delete contextDefaults[k];
       state.contextDefaults = contextDefaults;
@@ -421,6 +446,10 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
         let failure: any = null;
         let failed = false;
         try {
+          for (const { condition, description } of expectedFailures(test)) {
+            if (!condition) testInfo.fail(true, description);
+            else testInfo.fail(!!(await condition(fixture)), description);
+          }
           for (const hook of effectiveBeforeEach(test)) await hook(fixture);
           await Promise.race([Promise.resolve().then(() => test.fn(fixture, testInfo)), timeoutPromise]);
         } catch (e: any) {
@@ -470,6 +499,10 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
       if (timer) clearTimeout(timer);
       state.currentTest = null;
       state.traceSink = undefined;
+      // Running out of time is never the failure a test expects.
+      if (testInfo.expectedStatus === 'failed' && status !== 'skipped' && !timedOut) {
+        [status, error] = status === 'failed' ? ['passed', undefined] : ['failed', 'Expected to fail, but passed.'];
+      }
       const bounded = (work: Promise<any>, ms: number) => Promise.race([work, new Promise<undefined>((r) => setTimeout(r, ms))]);
       if (traceFile) {
         const kept = await bounded(rpcClient.call('trace.stop', { status, error, timedOut }).catch((e: any) => ({ error: errorText(e) })), 15000);
@@ -513,7 +546,6 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
         } catch {}
       }
     }
-
     emit({
       type: 'result',
       test: test.id,

@@ -23,7 +23,7 @@ A locator is a page plus a list of steps, resolved afresh on every attempt, so i
 
 | Call | Finds |
 | --- | --- |
-| `page.locator(css)` | CSS selector (also inside open shadow roots) |
+| `page.locator(css)` | CSS selector (also inside open shadow roots), with Playwright's `:visible` anywhere except inside `:has()` |
 | `get_by_role(role, RoleOptions)` | ARIA role (explicit or implied), `name`, `level`, `checked`, `disabled`, `expanded`, `pressed`, `selected`, `include_hidden`; hidden elements are left out unless asked |
 | `get_by_text(text)` / `_matching(TextMatch)` | the deepest element whose readable text matches; script and style text is ignored |
 | `get_by_label(text)` / `_matching` | form control named by `<label>`, `aria-label` or `aria-labelledby` |
@@ -47,6 +47,8 @@ A `FrameLocator` has no element of its own. The iframe is found again on every a
 | `browser.new_context()` | | `Context` with its own cookies and storage |
 | `browser.close()` | the process to exit | `()`; no process or profile directory is left |
 | `context.new_page()` / `cookies()` / `close()` | | `Page` / `Vec<Cookie>` / `()` |
+| `page.set_content(html, until, limit)` | the state asked for (`None` does not wait) | `()`; the page keeps its address |
+| `page.dialogs()` | nothing | `Dialogs`: `next(limit)` gives a `Dialog` (`kind`, `message`, `default_value`), which waits for `page.accept_dialog(text)` or `page.dismiss_dialog()`. With nobody listening a dialog is dismissed, and `beforeunload` is accepted |
 | `page.goto(url)` | load (`timeouts.navigation`) | `()`; failure is kind `navigation` and names the URL |
 | `page.url()` / `title()` | | `String` |
 | `page.evaluate(function, arg)` | the returned promise | JSON value; `function` is source such as `(a) => a.x`; a page error keeps its own message (kind `script`) |
@@ -159,6 +161,8 @@ A step is tagged by `kind`: `css {selector}`, `role {role, name?, level?, checke
 | `page.responseBody` | `page`, `requestId` | `{body, base64Encoded}` |
 | `page.screenshot` | `page` | `{base64}` |
 | `page.waitForLoadState` | `page`, `state`, `timeoutMs?` | `{}` |
+| `page.setContent` | `page`, `html`, `state` (as above, or `commit` for no wait), `timeoutMs?` | `{}` |
+| `page.handleDialog` | `page`, `accept`, `promptText?` | `{}`; answers the dialog the event `page.dialog` (`type`, `message`, `defaultValue`) reported |
 | `page.reload`, `page.setViewport`, `page.setColorScheme` | `page`, ... (`setViewport` accepts `width`, `height`, `deviceScaleFactor?`, `mobile?`, `screenWidth?`, `screenHeight?`) | `{}` |
 | `page.setUserAgent`, `page.setTouch` | `page`, `userAgent` / `enabled` | `{}` |
 | `page.setReducedMotion` | `page`, `value` (`reduce`/`no-preference`) | `{}` |
@@ -168,7 +172,7 @@ A step is tagged by `kind`: `css {selector}`, `role {role, name?, level?, checke
 | `page.mouseMove`, `page.mouseDown`, `page.mouseUp`, `page.mouseWheel` | `page`, coordinates/button/deltas | `{}` |
 | `page.clock` | `page`, `steps`: `{type, at, value?}` with `type` `install`, `setFixedTime`, `setSystemTime`, `runFor`, `fastForward`, `pauseAt`, `resume`, `at` the real time and `value` a time or length, all in milliseconds; `past?`: the steps were taken before this page opened | `{}` |
 | `page.answerSockets` | `page`, `document`, `messages`: `{socket, type}` with `type` `passthrough`, `connect`, `open`, `toPage`/`toServer` (`text` or `base64`), `closePage`/`closeServer` (`code?`, `reason?`) | `{}` |
-| `page.listen` | `page`, `kind` (`console`, `pageerror`, `request`, `route`, `response`, `requestfinished`, `requestfailed`, `websocket`, `wsroute`, `navigation`, `worker`, `load`, `domcontentloaded`, `download`, `filechooser`) | `{}`; a page that is gone sends `page.closed` unasked |
+| `page.listen` | `page`, `kind` (`console`, `pageerror`, `request`, `route`, `response`, `requestfinished`, `requestfailed`, `websocket`, `wsroute`, `navigation`, `worker`, `load`, `domcontentloaded`, `download`, `filechooser`, `dialog`) | `{}`; a page that is gone sends `page.closed` unasked |
 | `page.routePatterns` / `page.routeAnswer` | `page`, patterns / request answer | `{}` |
 | `locator.create` | `parent` (a page or locator id), `step` | `{locator}` |
 | `locator.describe` | `locator` | `{description}` |
@@ -203,7 +207,9 @@ A step is tagged by `kind`: `css {selector}`, `role {role, name?, level?, checke
 - `page.routeWebSocket` does not reach a worker's sockets, or a frame Chromium puts in another process. Two behaviours differ from Playwright: `send` on a closing or closed routed socket does nothing, as in a real browser, and an `onClose` handler is not called a second time for the close it answers. An error in a handler is printed and does not fail the test.
 - `page.mouse` cannot start an HTML5 drag inside a cross-origin frame; `drag_to` can.
 - A file chooser opened with `showOpenFilePicker`, or inside a frame Chromium puts in another process, is not reported. `fileChooser.element()` is an error.
-- No `dialog` event: a page's `alert`, `confirm` or `prompt` is not reported.
+- `serviceWorkers: 'block'` works by an init script, so a frame Chromium puts in another process can still register one.
+- `page.goto` and `page.reload` keep the limit the run started with; `test.setTimeout` moves the test's limit and that of its actions.
+- `:visible` is the only one of Playwright's own selector words; `:has-text()`, `text=` and `>>` are errors.
 - `Page::evaluate` takes the source of a function, not a closure.
 - `Locator::evaluate` on an element removed between the lookup and the call fails with kind `script`.
 - The engine's clipboard is shared, so copy, cut and paste chords are dropped by the driver.
@@ -223,14 +229,21 @@ extensionless relative TypeScript imports the way the suites' bundler/tsconfig d
   Playwright matcher names, and asymmetric matchers `expect.any/anything/objectContaining/
   arrayContaining/stringContaining/stringMatching/closeTo`, including inside `toEqual` and
   `toContain`), `test.describe/beforeEach/afterEach/beforeAll/afterAll/use/skip/only/fixme/
-  slow/step`, `test.describe.configure`, and `devices` presets. `beforeAll`/`afterAll` run
+  slow/fail/step`, `test.describe.only`, `test.describe.configure`, and `devices` presets. `beforeAll`/`afterAll` run
   once per worker for each suite that has tests. `test.use()` sets defaults for live and
   newly created pages; `test.info()` exposes `project.name`, `outputPath()` and `attach()`.
-- `Page`, `Locator`, `FrameLocator`, `Context`, `Request`, `Response`, `Route`, `Download`, `FileChooser`, keyboard, mouse
+- With a `test.only` or `test.describe.only` in any file, only the marked tests and the tests of
+  marked groups run; a mark inside a marked group narrows that group. `test.fail(condition?,
+  description?)` in a test, a group or a file, `test.fail(title, body)`, `test.fail.only` and
+  `testInfo.fail()` turn the result round: the test passes when it fails and fails when it passes.
+  A test that runs out of time still fails. `test.setTimeout(ms)` in a test, a group or a file, `testInfo.setTimeout`
+  and `test.describe.configure({ timeout })` set the test's limit, counted from its start; 0 is no limit.
+  `testInfo.retry` is the number of the attempt, from 0.
+- `Page`, `Locator`, `FrameLocator`, `Context`, `Request`, `Response`, `Route`, `Download`, `FileChooser`, `Dialog`, keyboard, mouse
   (including `down`/`up` and stepped `move`), screenshots, navigation, `evaluate`,
   `waitForFunction/URL/Response/Request`, `waitForLoadState`, events (`page.on('request'|
   'response'|'requestfinished'|'requestfailed'|'console'|'pageerror'|
-  'framenavigated'|'load'|'domcontentloaded'|'popup'|'download'|'filechooser'|'close')`),
+  'framenavigated'|'load'|'domcontentloaded'|'popup'|'download'|'filechooser'|'dialog'|'close')`), `context.on('dialog')`, `page.setContent`,
   `page.waitForEvent` for the same events, `context.on`/`waitForEvent('page')`, `setInputFiles`,
   `dragTo`, `page.dragAndDrop`, `page.routeWebSocket`/`context.routeWebSocket` (glob, RegExp or
   URL predicate; `connectToServer`), WebSocket `framesent`/`framereceived` (a binary frame is a `Buffer`), `Response.body/text/json`, `page.route/unroute`,
@@ -243,7 +256,7 @@ extensionless relative TypeScript imports the way the suites' bundler/tsconfig d
   `locator.allTextContents/allInnerTexts`.
 - `browser.newContext(options)` honors `viewport`, `deviceScaleFactor`, `isMobile`,
   `hasTouch`, `userAgent`, `screen`, `colorScheme`, `reducedMotion`, `javaScriptEnabled`,
-  `permissions`, `extraHTTPHeaders` and `offline` for each page it creates and each page those open;
+  `permissions`, `serviceWorkers`, `extraHTTPHeaders` and `offline` for each page it creates and each page those open;
   a popup gets them, and the context's routes and init scripts, before its first request. Options left out
   come from the config and `test.use()`, as in Playwright. `devices`
   exports `Desktop Chrome`, `Pixel 5`, `Pixel 7` and `iPhone 12` presets.
@@ -328,12 +341,14 @@ page changes (reverses, encodes in base64) is not recognised, and a screenshot s
 
 ## Runner: `periscope-test run`
 
-`periscope-test run [filters...] [--config path] [--workers N] [--reporter list|json]`
+`periscope-test run [filters...] [--config path] [--workers N] [--reporter list|json] [--forbid-only]`
 
 - Finds `playwright.config.{ts,mts,mjs,cjs,js}` in the cwd or `--config`; loads it with Node
   (`worker.ts config`) so TypeScript/ESM configs work. Reads `testDir`, `projects` (`use`),
   `use`, `webServer` (`command`, `url`, `reuseExistingServer`, `timeout`), `globalSetup`,
-  `testIgnore`, `workers`, `retries`, `timeout`, `expect.timeout`.
+  `testIgnore`, `workers`, `retries`, `timeout`, `expect.timeout`, `forbidOnly`.
+- `forbidOnly` or `--forbid-only` ends the run with exit code 1 when a test or group is marked
+  `.only`, names each one, and runs nothing.
 - Discovers `*.spec.{ts,tsx,js,mjs}` and `*.test.{ts,tsx,js,mjs}` under `testDir`, skipping
   `node_modules`, `.git`, `dist`, `build`, `.vite`.
 - Starts `webServer` in its own process group (stdout/stderr to `/dev/null`), waits for its

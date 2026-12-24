@@ -57,3 +57,18 @@ fn clock() {
 fn routing() {
     run("routing");
 }
+
+#[test]
+fn dialogs() {
+    run("dialogs");
+}
+
+#[test]
+fn content() {
+    run("content");
+}
+
+#[test]
+fn service_workers() {
+    run("service_workers");
+}

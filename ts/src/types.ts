@@ -32,7 +32,12 @@ export interface TestApi {
   fixme(condition?: unknown, description?: string): void;
   fixme(title: string, body: TestBody): void;
   slow(condition?: unknown): void;
-  fail(condition?: unknown, description?: string): void;
+  fail: {
+    (title: string, body: TestBody): void;
+    (condition: (fixtures: Fixtures) => unknown, description?: string): void;
+    (condition?: unknown, description?: string): void;
+    only(title: string, body: TestBody): void;
+  };
   step<T>(title: string, body: () => T | Promise<T>): Promise<T>;
   info(): any;
   setTimeout(ms: number): void;
