@@ -56,9 +56,22 @@ impl NetPolicy {
         self.allow.is_empty() && self.deny.is_empty()
     }
 
+    /// The lists as the exit proxy reads them: one `allow HOST` or `deny HOST` per line.
+    pub fn rule_lines(&self) -> String {
+        let line = |verb: &str, l: &[String]| -> String {
+            l.iter().map(|h| format!("{verb} {h}\n")).collect()
+        };
+        line("allow", &self.allow) + &line("deny", &self.deny)
+    }
+
     /// `Err(why)` when the request must be refused. Deny wins over allow; with an allow list, anything not on it is refused.
     /// URLs without a host (about:blank, data:) reach no site, so they pass.
     pub fn check(&self, url: &str) -> Result<(), String> {
+        const PAGE_SCHEMES: [&str; 7] = ["http", "https", "ws", "wss", "about", "data", "blob"];
+        let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
+        if !PAGE_SCHEMES.contains(&scheme.as_str()) {
+            return Err("an address that opens another program is not followed".into());
+        }
         self.guard.check_request(url)?;
         self.check_lists(url)
     }
@@ -313,6 +326,17 @@ impl NetGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_for_another_program_is_refused() {
+        let p = NetPolicy::default();
+        for u in ["mailto:a@b.test", "tel:1", "zoommtg://x.test/j", "file:///etc/passwd", "MAILTO:a@b.test"] {
+            assert!(p.check(u).is_err(), "{u}");
+        }
+        for u in ["https://a.test/", "wss://a.test/", "about:blank", "data:text/html,x", "blob:https://a.test/1"] {
+            assert!(p.check(u).is_ok(), "{u}");
+        }
+    }
 
     fn pol(a: &[&str], d: &[&str]) -> NetPolicy {
         NetPolicy::new(

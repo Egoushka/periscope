@@ -36,6 +36,65 @@ async fn refused_context_is_an_error_never_the_default_context() {
 }
 
 #[tokio::test]
+async fn a_context_gets_its_own_proxy_or_none_at_all() {
+    let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    b.new_context_through("http://127.64.0.1:9225").await.unwrap();
+    let made = &fake.calls_of("Target.createBrowserContext")[0].params;
+    assert_eq!(made["proxyServer"], "http://127.64.0.1:9225");
+    assert_eq!(made["proxyBypassList"], "<-loopback>");
+
+    let fake = start(crate::testutil::bidi_handler(|_| Ok(Value::Null))).await;
+    let b = connect(&fake.ws, Engine::Firefox).await.unwrap();
+    let e = b.new_context_through("http://127.64.0.1:9225").await.err().expect("no proxy per session over BiDi");
+    assert!(matches!(e, Error::Unsupported(_)), "{e}");
+    assert!(fake.calls_of("browser.createUserContext").is_empty());
+}
+
+#[tokio::test]
+async fn the_quarantine_keeps_its_own_files_only_and_holds_its_limits() {
+    use crate::downloads::{MAX_FILES, MAX_FILE_BYTES};
+    let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let c = b.new_context().await.unwrap();
+    let q = c.quarantine_downloads(std::path::Path::new("/q/one")).await.unwrap();
+    let begin = |g: &str| fake.push(json!({"method": "Browser.downloadWillBegin", "params": {"guid": g, "suggestedFilename": format!("{g}.txt")}}));
+    let progress = |p: Value| fake.push(json!({"method": "Browser.downloadProgress", "params": p}));
+    let eventually = |ok: Box<dyn Fn() -> bool>| async move {
+        for _ in 0..200 {
+            if ok() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    };
+    let denies = || fake.calls_of("Browser.setDownloadBehavior").iter().filter(|c| c.params["behavior"] == "deny").count();
+
+    begin("big");
+    progress(json!({"guid": "big", "state": "inProgress", "receivedBytes": MAX_FILE_BYTES + 1, "totalBytes": 0}));
+    begin("other");
+    progress(json!({"guid": "other", "state": "completed", "filePath": "/q/two/other"}));
+    begin("nopath");
+    progress(json!({"guid": "nopath", "state": "completed"}));
+    let before = denies();
+    for i in 0..MAX_FILES {
+        let g = format!("g{i}");
+        begin(&g);
+        progress(json!({"guid": g, "state": "completed", "filePath": format!("/q/one/{g}")}));
+    }
+    let calls = fake.calls.clone();
+    let denied = move || calls.lock().unwrap().iter().filter(|c| c.method == "Browser.setDownloadBehavior" && c.params["behavior"] == "deny").count();
+    assert!(eventually(Box::new(move || denied() > before)).await, "downloads stay allowed after the last one");
+    let files = q.files();
+    assert_eq!(files.len(), MAX_FILES);
+    assert_eq!((files[0].guid.as_str(), files[0].name.as_str()), ("g0", "g0.txt"));
+    let cancelled = fake.calls_of("Browser.cancelDownload");
+    assert_eq!(cancelled.len(), 1);
+    assert_eq!(cancelled[0].params["guid"], "big");
+}
+
+#[tokio::test]
 async fn new_context_is_isolated() {
     let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
     let b = connect(&fake.http, Engine::Chromium).await.unwrap();

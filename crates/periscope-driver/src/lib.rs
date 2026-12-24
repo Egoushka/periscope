@@ -26,7 +26,7 @@ mod tests_cdp_gaps;
 mod tests_test_support;
 
 pub use browser::{connect, connect_with, Browser, Context, ONE_SESSION};
-pub use downloads::DownloadEnd;
+pub use downloads::{DownloadEnd, Quarantine, QuarantinedFile, MAX_FILES, MAX_FILE_BYTES};
 pub use engine::{Engine, Protocol};
 pub use error::{Error, Result};
 pub use page::{FrameLookup, FrameRef, NavigationResponse, Page, PageEvent, PageEvents, Screencast, WALKER_JS};

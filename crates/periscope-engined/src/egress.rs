@@ -3,6 +3,7 @@
 //! and Firefox's lack of one cannot.
 
 use bytes::Bytes;
+use crate::lease::SessionRules;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -18,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 pub const DEFAULT_PORT: u16 = 9225;
 
@@ -180,12 +181,23 @@ pub fn fd_limit() -> Option<u64> {
     (unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) } == 0).then_some(l.rlim_cur as u64)
 }
 
+pub type FrameRx = mpsc::Receiver<Bytes>;
+
+/// Why a session got no exit proxy of its own.
+#[derive(Debug)]
+pub enum Refused {
+    Request(&'static str),
+    Failed,
+}
+
 type AcceptFut = Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send>>;
 
 pub struct Egress {
-    allow: Vec<AllowEntry>,
-    resolve: ResolveFn,
-    refused: AtomicU64,
+    allow: Arc<Vec<AllowEntry>>,
+    resolve: Arc<ResolveFn>,
+    refused: Arc<AtomicU64>,
+    /// Set on the proxy of one session; `None` on the shared one.
+    session: Option<SessionRules>,
     /// Plain `http://` through the proxy is refused for hosts not on the allow list (HTTPS-only, shield A4).
     allow_http: bool,
     dial_timeout: Duration,
@@ -201,12 +213,26 @@ impl Egress {
             .map(parse_allow_entry)
             .collect();
         Egress {
-            allow,
-            resolve,
-            refused: AtomicU64::new(0),
+            allow: Arc::new(allow),
+            resolve: Arc::new(resolve),
+            refused: Arc::default(),
+            session: None,
             allow_http: false,
             dial_timeout: Duration::from_secs(10),
             header_timeout: Duration::from_secs(15),
+        }
+    }
+
+    /// The same proxy with one session's site rules on top: they can only refuse more.
+    pub fn for_session(&self, rules: SessionRules) -> Egress {
+        Egress {
+            allow: self.allow.clone(),
+            resolve: self.resolve.clone(),
+            refused: self.refused.clone(),
+            session: Some(rules),
+            allow_http: self.allow_http,
+            dial_timeout: self.dial_timeout,
+            header_timeout: self.header_timeout,
         }
     }
 
@@ -258,6 +284,9 @@ impl Egress {
 
     async fn dial_untimed(&self, host: &str, port: u16) -> Result<TcpStream, Refusal> {
         let host = host.trim_end_matches('.').trim_matches(['[', ']']).to_ascii_lowercase();
+        if self.session.as_ref().is_some_and(|s| !s.permits(&host)) {
+            return Err(self.refuse(&host, port));
+        }
         let exempt = self.allowed(&host, port);
         let ips = match parse_ip_literal(&host) {
             Some(ip) => vec![ip],
@@ -276,6 +305,14 @@ impl Egress {
             }
         }
         Err(Refusal::Unreachable)
+    }
+
+    /// The end of the session this proxy serves; the shared proxy never ends.
+    fn ended(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        match &self.session {
+            Some(s) => Box::pin(s.ended()),
+            None => Box::pin(std::future::pending()),
+        }
     }
 
     fn refuse(&self, host: &str, port: u16) -> Refusal {
@@ -340,11 +377,12 @@ impl Egress {
                 Ok(s) => s,
                 Err(r) => return Ok(refusal(r)),
             };
+            let ended = self.ended();
             tokio::spawn(async move {
                 let _slot = slot;
                 if let Ok(client) = hyper::upgrade::on(&mut req).await {
                     let (mut c, mut u) = (TokioIo::new(client), upstream);
-                    let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
+                    tokio::select! { _ = tokio::io::copy_bidirectional(&mut c, &mut u) => {}, _ = ended => {} }
                 }
             });
             return Ok(reply(StatusCode::OK, ""));
@@ -354,6 +392,9 @@ impl Egress {
             return Ok(reply(StatusCode::BAD_REQUEST, "this is a proxy: send absolute http:// URIs or CONNECT"));
         }
         let Some((host, port)) = authority(req.uri(), 80) else { return Ok(reply(StatusCode::BAD_REQUEST, "bad target")) };
+        if self.session.as_ref().is_some_and(|s| s.is_probe(&host)) {
+            return Ok(reply(StatusCode::OK, ""));
+        }
         if !self.allow_http && !self.allowed(&host, port) {
             return Ok(refusal(self.refuse(&host, port)));
         }
@@ -388,11 +429,12 @@ impl Egress {
             let server_upgrade = hyper::upgrade::on(&mut out);
             let (mut parts, _) = out.into_parts();
             parts.headers.remove(CONTENT_LENGTH);
+            let ended = self.ended();
             tokio::spawn(async move {
                 let _slot = slot;
                 if let (Ok(c), Ok(s)) = (client_upgrade.unwrap().await, server_upgrade.await) {
                     let (mut c, mut s) = (TokioIo::new(c), TokioIo::new(s));
-                    let _ = tokio::io::copy_bidirectional(&mut c, &mut s).await;
+                    tokio::select! { _ = tokio::io::copy_bidirectional(&mut c, &mut s) => {}, _ = ended => {} }
                 }
             });
             return Ok(Response::from_parts(parts, empty()));

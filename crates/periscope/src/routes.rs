@@ -378,6 +378,8 @@ pub fn router(st: AppState) -> Router {
         .route("/sessions/{id}/actions", get(actions))
         .route("/sessions/{id}/snapshot", get(snapshot))
         .route("/sessions/{id}/screenshot", get(screenshot))
+        .route("/sessions/{id}/downloads", get(downloads))
+        .route("/sessions/{id}/downloads/{file}", get(download))
         .route("/sessions/{id}/live", get(live))
         .route("/profiles", get(list_profiles))
         .route("/profiles/{name}", delete(delete_profile))
@@ -663,6 +665,95 @@ async fn screenshot(
         Read::Content(_, png) => png,
     };
     Ok(([(header::CONTENT_TYPE, "image/png")], png))
+}
+
+/// Quarantined files are for the person alone: signed in from a browser. A bearer token is what agents hold, the
+/// owner's included, so it is not enough.
+fn person_only(c: &Caller) -> Res<()> {
+    c.owner()?;
+    if c.ambient {
+        Ok(())
+    } else {
+        Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "downloads are fetched by a person signed in from a browser".into(),
+        ))
+    }
+}
+
+async fn downloads(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+) -> Res<Json<serde_json::Value>> {
+    person_only(&c)?;
+    let page = st.manager.page(&c.who(), &id).await?;
+    let files = page.downloads().await.map_err(download_error)?;
+    Ok(Json(json!(files)))
+}
+
+fn download_error(e: periscope_driver::Error) -> ApiError {
+    tracing::warn!("a quarantined file could not be read: {e}");
+    ApiError(StatusCode::NOT_FOUND, "no such download".into())
+}
+
+/// The page chose the name: only characters that cannot end the header or name a path are kept.
+fn plain_file_name(name: &str) -> String {
+    let kept: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || ".-_ ".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    match kept.trim_matches([' ', '.']) {
+        "" => "download".into(),
+        k => k.into(),
+    }
+}
+
+/// Always an attachment of no particular type, so the browser saves it and never opens it on this origin.
+async fn download(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+    Path((id, file)): Path<(String, String)>,
+) -> Res<impl IntoResponse> {
+    person_only(&c)?;
+    let page = st.manager.page(&c.who(), &id).await?;
+    let files = page.downloads().await.map_err(download_error)?;
+    let found = files.into_iter().find(|f| f.id == file).ok_or(ApiError(
+        StatusCode::NOT_FOUND,
+        "no such download".into(),
+    ))?;
+    let body = page
+        .download_content(&found.id)
+        .await
+        .map_err(download_error)?;
+    st.manager
+        .record(
+            &id,
+            &c.actor,
+            "download_fetch",
+            &format!("{} bytes, sha256 {}", found.size, found.sha256),
+            "ok",
+        )
+        .await?;
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/octet-stream".to_string(),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{}\"", plain_file_name(&found.name)),
+            ),
+        ],
+        axum::body::Body::from_stream(body),
+    ))
 }
 
 async fn list_profiles(

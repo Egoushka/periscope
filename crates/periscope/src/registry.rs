@@ -46,6 +46,14 @@ impl Engine {
         ALL.into_iter().find(|e| e.name() == s.to_ascii_lowercase())
     }
 
+    /// Whether a session's host rules can hold on this engine: its exit proxy must know which session a
+    /// connection belongs to. Firefox takes no proxy per session here, Lightpanda takes one but sends a page's
+    /// WebSockets through the engine-wide one (1.0.7, measured by periscope-e2e `shield`), and the fetch tier has no
+    /// browser network.
+    pub fn enforces_host_rules(self) -> bool {
+        matches!(self, Engine::Chromium | Engine::Moli)
+    }
+
     pub fn tier(self) -> Tier {
         match self {
             Engine::Fetch => Tier::Fetch,
@@ -364,6 +372,13 @@ mod tests {
             r.config(Engine::Firefox).unwrap().stats_url.as_deref(),
             Some("http://stats:1")
         );
+    }
+
+    #[test]
+    fn host_rules_hold_only_where_the_proxy_knows_the_session() {
+        let holds: Vec<Engine> = ALL.into_iter().filter(|e| e.enforces_host_rules()).collect();
+        assert_eq!(holds.len(), 2, "{holds:?}");
+        assert!(holds.contains(&Engine::Chromium) && holds.contains(&Engine::Moli));
     }
 
     #[test]

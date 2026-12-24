@@ -82,6 +82,9 @@ pub fn launch(engine: &str, bin: Option<&str>, scratch: &Path, egress: Option<u1
                         // UDP does not pass an HTTP proxy: no WebRTC sockets outside it, no QUIC.
                         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
                         "--disable-quic".to_string(),
+                        // The exit proxy resolves names. A lookup made by the browser itself (dns-prefetch) would
+                        // carry data out in the name, past every rule.
+                        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.*".to_string(),
                     ]
                 }))
                 .chain(["about:blank".to_string()])
@@ -192,6 +195,7 @@ mod tests {
     fn udp_and_quic_are_closed_where_the_engine_has_a_switch() {
         let s = Path::new("/s");
         let c = launch("chromium", None, s, Some(9225), 9224).unwrap();
+        assert!(c.args.contains(&"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.*".to_string()));
         assert!(c.args.contains(&"--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()));
         assert!(c.args.contains(&"--disable-quic".to_string()));
         let f = launch("firefox", None, s, Some(9225), 9224).unwrap().user_js.unwrap();

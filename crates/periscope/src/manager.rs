@@ -102,6 +102,16 @@ impl From<ProfileError> for ManagerError {
     }
 }
 
+/// Why a session with host rules must not run on `engine`; `None` when it may.
+fn host_rules_refusal(engine: Engine, net: &NetPolicy) -> Option<String> {
+    (!net.is_empty() && !engine.enforces_host_rules()).then(|| {
+        format!(
+            "{} cannot enforce a domain policy at the network level; use chromium or engine=auto",
+            engine.name()
+        )
+    })
+}
+
 fn drv<E: std::fmt::Display>(e: E) -> ManagerError {
     ManagerError::Driver(e.to_string())
 }
@@ -1621,11 +1631,8 @@ impl Manager {
                 );
                 continue;
             }
-            if e.tier() == Tier::Fetch && !req.net.is_empty() {
-                passed.push(
-                    "the fetch tier cannot enforce a domain policy at the network level"
-                        .to_string(),
-                );
+            if let Some(why) = host_rules_refusal(e, &req.net) {
+                passed.push(why);
                 continue;
             }
             if req.driver == Driver::Human && !e.can_host_input() {
@@ -1676,11 +1683,11 @@ impl Manager {
         } else {
             self.rss_of(engine).await
         };
-        let page: Arc<dyn PageDriver> =
-            Arc::from(host.new_page(state.as_ref()).await.map_err(drv)?);
         let mut net = req.net;
         net.guard = self.guard.clone();
         let net = Arc::new(net);
+        let page: Arc<dyn PageDriver> =
+            Arc::from(host.new_page(state.as_ref(), &net).await.map_err(drv)?);
         if engine != Engine::Fetch {
             // An engine without a request filter (Firefox) still opens when the session asked for no domain rules:
             // the internal-address rule then holds at navigate time only.
@@ -1932,6 +1939,12 @@ impl Manager {
         }
         s.last_activity = util::unix_now();
         Ok((s.page.clone(), s.policy))
+    }
+
+    /// Whether a person has driven this session: what was downloaded then is theirs, name included.
+    pub async fn person_drove(&self, who: &Who, id: &str) -> Result<bool, ManagerError> {
+        let sessions = self.sessions.lock().await;
+        Ok(visible(&sessions, id, who)?.handoff.person_drove())
     }
 
     pub async fn is_blocked(&self, who: &Who, id: &str, url: &str) -> Result<bool, ManagerError> {
@@ -2280,7 +2293,12 @@ impl Manager {
             (s.engine, s.pinned, s.opener())
         };
         let mut options = Vec::new();
+        let net = sessions.get(id).ok_or(ManagerError::NotFound)?.net.clone();
         for e in self.registry.full_engines() {
+            if let Some(why) = host_rules_refusal(e, &net) {
+                options.push((e, Decision::Refuse(why)));
+                continue;
+            }
             options.push((e, self.decision_for(&sessions, e, Some(id), &opener).await));
         }
         match escalation::decide(engine, pinned, trigger, reason, &options) {
@@ -2301,8 +2319,7 @@ impl Manager {
                 let state = old.export_state().await.ok();
                 let before = self.rss_of(target).await;
                 let page: Arc<dyn PageDriver> =
-                    Arc::from(host.new_page(state.as_ref()).await.map_err(drv)?);
-                let net = sessions.get(id).ok_or(ManagerError::NotFound)?.net.clone();
+                    Arc::from(host.new_page(state.as_ref(), &net).await.map_err(drv)?);
                 if target != Engine::Fetch {
                     let ruled = !net.is_empty();
                     if let Err(e) = page.set_net_policy(net).await {
