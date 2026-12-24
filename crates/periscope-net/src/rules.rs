@@ -1,0 +1,264 @@
+//! Which single addresses and names are refused, and the owner's exemption list. No DNS, no dependencies.
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+fn v4_forbidden(a: Ipv4Addr) -> bool {
+    let [o0, o1, o2, _] = a.octets();
+    a.is_unspecified()
+        || a.is_loopback()
+        || a.is_private()
+        || a.is_link_local()
+        || a.is_multicast()
+        || a.is_broadcast()
+        || a.is_documentation()
+        || o0 == 0
+        || o0 >= 240
+        || (o0 == 100 && (o1 & 0xc0) == 64)
+        || (o0 == 192 && o1 == 0 && o2 == 0)
+        || (o0 == 198 && (o1 & 0xfe) == 18)
+}
+
+/// True when connecting to this address is refused. IPv6 forms that embed an IPv4 address are
+/// judged by the address inside.
+pub fn ip_forbidden(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => v4_forbidden(a),
+        IpAddr::V6(a) => v6_forbidden(a),
+    }
+}
+
+fn v6_forbidden(a: Ipv6Addr) -> bool {
+    let s = a.segments();
+    let embedded = |hi: u16, lo: u16| Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
+    if let Some(v4) = a.to_ipv4_mapped() {
+        return v4_forbidden(v4);
+    }
+    if s[..6] == [0; 6] {
+        return v4_forbidden(embedded(s[6], s[7]));
+    }
+    if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0; 4] {
+        return v4_forbidden(embedded(s[6], s[7]));
+    }
+    if s[0] == 0x2002 {
+        return v4_forbidden(embedded(s[1], s[2]));
+    }
+    a.is_unspecified()
+        || a.is_loopback()
+        || a.is_multicast()
+        || (s[0] & 0xfe00) == 0xfc00
+        || (s[0] & 0xffc0) == 0xfe80
+        || (s[0] & 0xffc0) == 0xfec0
+        || (s[0] == 0x2001 && s[1] == 0x0db8)
+}
+
+/// Names that never leave this host's trust zone: single labels (sibling service names), the reserved
+/// local suffixes, names every resolver sends to loopback, and names whose last label is a number, which
+/// are malformed addresses (a well-formed one is an address: see [`parse_ip_literal`]).
+pub fn name_forbidden(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    h.is_empty()
+        || !h.contains('.')
+        || h == "localhost.localdomain"
+        || [".localhost", ".internal", ".local"].iter().any(|s| h.ends_with(s))
+        || h.rsplit('.').next().is_some_and(is_number)
+}
+
+fn is_number(label: &str) -> bool {
+    let hex = label.strip_prefix("0x").is_some_and(|x| x.bytes().all(|b| b.is_ascii_hexdigit()));
+    hex || (!label.is_empty() && label.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// An IP literal in any notation a resolver accepts: dotted, IPv6, or the inet_aton forms
+/// (decimal, hex, octal, fewer than four parts).
+pub fn parse_ip_literal(host: &str) -> Option<IpAddr> {
+    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    let parts: Vec<&str> = bare.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut nums = Vec::new();
+    for p in &parts {
+        let n = if let Some(h) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            u64::from_str_radix(h, 16).ok()?
+        } else if p.len() > 1 && p.starts_with('0') {
+            u64::from_str_radix(&p[1..], 8).ok()?
+        } else if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            p.parse().ok()?
+        } else {
+            return None;
+        };
+        nums.push(n);
+    }
+    let (last, head) = nums.split_last()?;
+    if head.iter().any(|&n| n > 255) || *last >= 1u64 << (8 * (4 - head.len())) {
+        return None;
+    }
+    let mut v = *last;
+    for (i, n) in head.iter().enumerate() {
+        v |= n << (8 * (3 - i));
+    }
+    Some(IpAddr::V4(Ipv4Addr::from(v as u32)))
+}
+
+/// Hosts the owner exempted, as `host`, `host:port`, `[v6]`, `[v6]:port` or a bare IPv6 address (which has no
+/// port: its colons are part of the address). An entry matches exactly: a listed port exempts that port only,
+/// and an entry that cannot be read exempts nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Exemptions(Vec<Exempt>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Exempt {
+    host: String,
+    port: Option<u16>,
+}
+
+impl Exemptions {
+    /// A comma list; empty items are skipped.
+    pub fn parse(list: &str) -> Self {
+        Exemptions(list.split(',').map(str::trim).filter(|e| !e.is_empty()).filter_map(parse_exempt).collect())
+    }
+
+    pub fn extend(&mut self, other: Exemptions) {
+        self.0.extend(other.0);
+    }
+
+    /// True when the host is listed for any port. For a caller that cannot know the port; prefer [`Self::allows`].
+    pub fn names(&self, host: &str) -> bool {
+        self.0.iter().any(|e| e.host == host)
+    }
+
+    /// `host` without brackets or a trailing dot, in lower case.
+    pub fn allows(&self, host: &str, port: Option<u16>) -> bool {
+        let v6 = host.parse::<Ipv6Addr>().ok();
+        self.0.iter().any(|e| {
+            let same = e.host == host || v6.is_some_and(|a| e.host.parse::<Ipv6Addr>().is_ok_and(|b| a == b));
+            same && (e.port.is_none() || e.port == port)
+        })
+    }
+}
+
+fn parse_exempt(e: &str) -> Option<Exempt> {
+    let e = e.to_ascii_lowercase();
+    if let Some(rest) = e.strip_prefix('[') {
+        let (h, tail) = rest.split_once(']')?;
+        let port = match tail {
+            "" => None,
+            t => Some(t.strip_prefix(':')?.parse().ok()?),
+        };
+        return Some(Exempt { host: h.to_string(), port });
+    }
+    if e.parse::<Ipv6Addr>().is_ok() {
+        return Some(Exempt { host: e, port: None });
+    }
+    match e.split_once(':') {
+        Some((h, p)) => Some(Exempt { host: h.to_string(), port: Some(p.parse().ok()?) }),
+        None => Some(Exempt { host: e, port: None }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Before this crate existed the control plane and the exit proxy each had a copy of these rules. The comment on
+    // a row says which side let it through; rows without one were already refused, or already passed, on both.
+    #[test]
+    fn every_address_class() {
+        for (class, a, refused) in [
+            ("unspecified", "0.0.0.0", true),
+            ("this network", "0.1.2.3", true),
+            ("loopback", "127.0.0.1", true),
+            ("private 10/8", "10.0.0.1", true),
+            ("private 172.16/12", "172.31.255.254", true),
+            ("private 192.168/16", "192.168.1.1", true),
+            ("link local and metadata", "169.254.169.254", true),
+            ("carrier NAT", "100.64.0.4", true),
+            ("protocol assignments", "192.0.0.1", true),
+            ("documentation", "203.0.113.9", true),
+            ("benchmarking", "198.19.0.1", true),
+            ("multicast", "224.0.0.1", true),
+            ("reserved", "240.0.0.1", true),
+            ("broadcast", "255.255.255.255", true),
+            ("v6 unspecified", "::", true),
+            ("v6 loopback", "::1", true),
+            ("v6 multicast", "ff02::1", true),
+            ("v6 unique local", "fd12::1", true),
+            ("v6 link local", "fe80::1", true),
+            ("v6 site local", "fec0::1", true),
+            ("v6 documentation", "2001:db8::1", true),
+            ("v4-mapped private", "::ffff:10.0.0.1", true),
+            ("v4-compatible private", "::127.0.0.1", true),
+            ("NAT64 of a private address", "64:ff9b::a9fe:a9fe", true),
+            ("6to4 of a private address", "2002:a00:1::", true), // control plane
+            ("6to4 of loopback", "2002:7f00:1::1", true),        // control plane
+            ("public v4", "1.1.1.1", false),
+            ("next to carrier NAT", "100.128.0.1", false),
+            ("public v6", "2606:4700:4700::1111", false),
+            ("v4-mapped public", "::ffff:1.1.1.1", false),
+            ("NAT64 of a public address", "64:ff9b::101:101", false),
+            ("6to4 of a public address", "2002:101:101::1", false),
+        ] {
+            assert_eq!(ip_forbidden(a.parse().unwrap()), refused, "{class}: {a}");
+        }
+    }
+
+    #[test]
+    fn every_name_rule() {
+        for (n, refused) in [
+            ("", true),
+            ("localhost", true),
+            ("LocalHost.", true),
+            ("a.localhost", true),
+            ("ip6-localhost", true),
+            ("ip6-loopback", true),
+            ("chromium", true),
+            ("localhost.localdomain", true), // exit proxy
+            ("intranet", true),              // control plane
+            ("nas.local", true),             // control plane
+            ("metadata.google.internal", true), // control plane
+            ("host.docker.internal.", true), // control plane
+            ("08.8.8.8", true),              // exit proxy: sent to DNS as a name
+            ("256.1.1.1", true),             // exit proxy: the same
+            ("a.0x7f", true),                // exit proxy: the same
+            ("example.com", false),
+            ("local.example", false),
+            ("internal.example.com", false),
+            ("notlocalhost.example", false),
+            ("1.example.com", false),
+        ] {
+            assert_eq!(name_forbidden(n), refused, "{n:?}");
+        }
+    }
+
+    #[test]
+    fn an_exemption_covers_its_own_port_and_a_broken_entry_covers_nothing() {
+        let x = |list: &str, host: &str, port| Exemptions::parse(list).allows(host, Some(port));
+        assert!(x("a.test", "a.test", 1) && x("b.test, a.test:80", "a.test", 80));
+        assert!(!x("a.test:80", "a.test", 443)); // control plane: port 80 read as "any port"
+        assert!(!x("a.test:", "a.test", 1)); // control plane
+        assert!(!x("a.test/path", "a.test", 1)); // control plane
+        assert!(!x("2130706433", "127.0.0.1", 1)); // control plane
+        assert!(!x("[::1]:99999", "::1", 1) && !x("[::1]x", "::1", 1)); // exit proxy
+        assert!(!x("*.test", "a.test", 1));
+        assert!(!x("", "", 1));
+    }
+
+    #[test]
+    fn allow_entries_parse_bracketed_and_bare_ipv6() {
+        let cases = [
+            ("example.test", "example.test", None),
+            ("Example.test:8080", "example.test", Some(8080)),
+            ("::1", "::1", None),
+            ("[::1]", "::1", None),
+            ("[::1]:8080", "::1", Some(8080)),
+            ("fd00::5", "fd00::5", None),
+            ("2001:db8::1", "2001:db8::1", None),
+        ];
+        for (input, host, port) in cases {
+            let e = parse_exempt(input).unwrap();
+            assert_eq!((e.host.as_str(), e.port), (host, port), "{input}");
+        }
+    }
+}

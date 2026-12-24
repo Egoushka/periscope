@@ -17,7 +17,7 @@ use url::Url;
 
 use crate::fetch::{Item, parse_html, wrap_untrusted};
 use crate::handoff::origin_path;
-use crate::netpolicy::{NetGuard, NetPolicy, system_resolver};
+use crate::netpolicy::{NetGuard, NetPolicy, resolve_checked, system_resolver};
 use crate::safety::{Policy, redact_url};
 use crate::util;
 
@@ -782,19 +782,18 @@ fn all_scope_secrets<'a>(scope: &'a RequestScope) -> Vec<&'a str> {
 }
 
 struct KernelResolver {
-    guard: GuardCell,
+    /// Set only for the client that serves hosts exempt on the very port being dialled: the resolver sees no port.
+    exempt: bool,
     resolver: TokioResolver,
 }
 
 impl reqwest::dns::Resolve for KernelResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let guard = self.guard.clone();
+        let exempt = self.exempt;
         let resolver = self.resolver.clone();
         Box::pin(async move {
             let host = name.as_str().to_string();
-            let g = guard.snapshot();
-            let ips = g
-                .resolve_checked(&host, &resolver)
+            let ips = resolve_checked(&host, exempt, &resolver)
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
             let addrs: Vec<SocketAddr> = ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect();
@@ -807,6 +806,8 @@ impl reqwest::dns::Resolve for KernelResolver {
 #[derive(Clone)]
 pub struct Kernel {
     client: reqwest::Client,
+    /// Serves only hosts the guard exempts on the port being dialled; the other client never dials a private address.
+    exempt_client: reqwest::Client,
     guard: GuardCell,
 }
 
@@ -834,18 +835,24 @@ impl Kernel {
     pub fn new(guard: NetGuard) -> Self {
         let resolver = system_resolver().expect("system resolver");
         let guard = GuardCell(Arc::new(RwLock::new(guard)));
-        let client = reqwest::Client::builder()
-            .user_agent("periscope-kernel/0.1")
-            // A proxy would resolve the target itself and skip the hickory/guard check below.
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(KernelResolver {
-                guard: guard.clone(),
-                resolver,
-            }))
-            .build()
-            .expect("reqwest client");
-        Kernel { client, guard }
+        let client = |exempt| {
+            reqwest::Client::builder()
+                .user_agent("periscope-kernel/0.1")
+                // A proxy would resolve the target itself and skip the hickory/guard check below.
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(Arc::new(KernelResolver {
+                    exempt,
+                    resolver: resolver.clone(),
+                }))
+                .build()
+                .expect("reqwest client")
+        };
+        Kernel {
+            client: client(false),
+            exempt_client: client(true),
+            guard,
+        }
     }
 
     pub fn with_guard(self, guard: NetGuard) -> Self {
@@ -1079,7 +1086,14 @@ impl Kernel {
         let mut set_cookies: Vec<Cookie> = Vec::new();
         let mut redirects = 0usize;
         loop {
-            self.check_hop(&current_url, scope)?;
+            let guard = self.guard.snapshot();
+            check_request_hop(&guard, scope, &current_url)?;
+            let client = match current_url.host_str() {
+                Some(h) if guard.exempt_for(h, current_url.port_or_known_default()) => {
+                    &self.exempt_client
+                }
+                _ => &self.client,
+            };
             if let Some(c) = credential {
                 if !c.matches(&current_url) {
                     return Err(RequestError::CredentialOrigin(
@@ -1087,7 +1101,7 @@ impl Kernel {
                     ));
                 }
             }
-            let mut builder = self.client.request(
+            let mut builder = client.request(
                 reqwest::Method::from_bytes(current_method.as_bytes()).map_err(|_| {
                     RequestError::InvalidMethod("method is not a valid HTTP token".into())
                 })?,
@@ -1219,11 +1233,6 @@ impl Kernel {
                 set_cookies,
             });
         }
-    }
-
-    fn check_hop(&self, url: &Url, scope: &RequestScope) -> Result<(), RequestError> {
-        let guard = self.guard.snapshot();
-        check_request_hop(&guard, scope, url)
     }
 }
 

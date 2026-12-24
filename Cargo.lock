@@ -1924,6 +1924,7 @@ dependencies = [
  "hickory-resolver",
  "httpdate",
  "periscope-driver",
+ "periscope-net",
  "png",
  "rand 0.8.8",
  "regex",
@@ -1983,6 +1984,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "periscope-engines",
+ "periscope-net",
  "tempfile",
  "tokio",
 ]
@@ -1994,6 +1996,15 @@ dependencies = [
  "libc",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "periscope-net"
+version = "0.1.1"
+dependencies = [
+ "hickory-resolver",
+ "tokio",
+ "url",
 ]
 
 [[package]]

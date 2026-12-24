@@ -1,0 +1,17 @@
+[package]
+name = "periscope-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The one network policy: which addresses and names a browser, a request or an engine may reach"
+
+[features]
+# The per-session policy and guard over whole URLs, with DNS. The engine supervisor needs only the rules, so it leaves this off.
+guard = ["dep:hickory-resolver", "dep:url"]
+
+[dependencies]
+hickory-resolver = { version = "0.26", optional = true }
+url = { version = "2", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

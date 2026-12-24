@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 periscope-driver = { path = "../periscope-driver" }
+periscope-net = { path = "../periscope-net", features = ["guard"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "tracing", "ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs", "signal", "io-util"] }
 tower-http = { version = "0.6", features = ["fs"] }

@@ -1,5 +1,5 @@
 //! Tier 0: plain HTTP plus a small HTML-to-text pass. No JavaScript, reading only.
-use crate::netpolicy::{NetGuard, system_resolver};
+use crate::netpolicy::{NetGuard, resolve_checked, system_resolver};
 use hickory_resolver::TokioResolver;
 use std::sync::Arc;
 use std::time::Duration;
@@ -605,8 +605,7 @@ impl reqwest::dns::Resolve for GuardedResolver {
         let resolver = self.resolver.clone();
         Box::pin(async move {
             let host = name.as_str().to_string();
-            let ips = guard
-                .resolve_checked(&host, &resolver)
+            let ips = resolve_checked(&host, guard.exempt_name(&host), &resolver)
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
             let addrs: Vec<std::net::SocketAddr> = ips
