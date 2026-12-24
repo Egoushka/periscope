@@ -660,7 +660,12 @@ async fn live_socket_rejects_input_until_takeover() {
     ws.send(Message::Text(r#"{"type":"click","x":1,"y":2}"#.into()))
         .await
         .unwrap();
-    assert_eq!(next_text(&mut ws).await["type"], "rejected");
+    let mut next = next_text(&mut ws).await;
+    // The page's address comes on its own time.
+    while next["type"] == "url" {
+        next = next_text(&mut ws).await;
+    }
+    assert_eq!(next["type"], "rejected");
     assert!(
         !r.shared[&Engine::Chromium]
             .log

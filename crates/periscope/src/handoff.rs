@@ -2,19 +2,11 @@
 use std::collections::HashSet;
 
 use periscope_http::address::origin_path_raw;
-use serde::Serialize;
 
 pub use periscope_http::address::{origin_only, origin_path};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum State {
-    Starting,
-    Agent,
-    Human,
-    NeedsYou,
-    Closed,
-}
+/// Who drives the session, as the live socket and the session list say it.
+pub use periscope_core::wire::TabState as State;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("cannot {action} while the session is {state:?}")]

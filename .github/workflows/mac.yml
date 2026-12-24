@@ -1,0 +1,115 @@
+name: mac
+
+# The Mac app: Rust tests, Swift build, unit tests and a UI test against a local fake hub. The repository is public, so
+# the standard macOS runner is free; a larger runner is billed even here, so do not switch to one.
+on:
+  pull_request:
+    paths: &paths
+      - 'mac/**'
+      - 'crates/**'
+      - 'Cargo.*'
+      - '.github/workflows/mac.yml'
+  # A change can land without a pull request.
+  push:
+    branches: [main]
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: '1.100.1'
+  CARGO_TERM_COLOR: never
+  XCODEGEN_VERSION: '2.49.1'
+  XCODEGEN_SHA256: 85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  app:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchains
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          echo "$XCODEGEN_SHA256  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/xcodegen/bin:$PATH"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+          sw_vers; xcodebuild -version; xcodegen --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            . -> target/bindgen
+      - name: Rust tests on macOS
+        run: cargo test -p periscope-core -p periscope-mac --locked
+      - name: Library and Swift binding
+        run: mac/scripts/rust.sh debug
+      - name: Build
+        working-directory: mac
+        run: |
+          set -o pipefail
+          xcodegen generate
+          xcodebuild build-for-testing -project Periscope.xcodeproj -scheme Periscope -destination 'platform=macOS' \
+            -derivedDataPath build/derived | grep -E 'error:|warning:|BUILD|FAILED'
+      - name: Unit tests
+        working-directory: mac
+        run: |
+          set -o pipefail
+          xcodebuild test-without-building -project Periscope.xcodeproj -scheme Periscope -destination 'platform=macOS' \
+            -derivedDataPath build/derived -only-testing:PeriscopeTests | grep -vE '^\s*$|IDETestOperations'
+      - name: UI test against the fake hub
+        working-directory: mac
+        run: |
+          set -o pipefail
+          cargo build --manifest-path ../Cargo.toml -p periscope-mac --example fake_hub --locked
+          ../target/debug/examples/fake_hub 18999 19000 > build/fake-hub.log 2>&1 &
+          swift scripts/display.swift 1920 1080 || echo "the screen keeps its size"
+          for _ in $(seq 50); do curl -fsS http://127.0.0.1:19000/seen && break; sleep 0.2; done
+          xcodebuild test-without-building -project Periscope.xcodeproj -scheme Periscope -destination 'platform=macOS' \
+            -derivedDataPath build/derived -only-testing:PeriscopeUITests -resultBundlePath build/ui.xcresult \
+            | grep -vE '^\s*$|IDETestOperations'
+      - name: Screenshots
+        if: always()
+        working-directory: mac
+        run: |
+          [ -d build/ui.xcresult ] || exit 0
+          xcrun xcresulttool export attachments --path build/ui.xcresult --output-path build/shots
+          ls -la build/shots
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mac-screenshots
+          path: |
+            mac/build/shots/
+            mac/build/fake-hub.log
+          if-no-files-found: warn
+      - name: Release build, signature and size
+        working-directory: mac
+        run: |
+          scripts/app.sh
+          du -sh build/Periscope.app
+          codesign -dv build/Periscope.app 2>&1 | grep -E 'Identifier|Signature|flags'
+          codesign -d --entitlements - build/Periscope.app
+          otool -L build/Periscope.app/Contents/MacOS/Periscope | head -40
+      # The debug build has the entitlement, so a check that passes on it checks nothing.
+      - name: The release build is closed to other programs
+        working-directory: mac
+        run: |
+          scripts/closed.sh build/Periscope.app
+          if scripts/closed.sh build/derived/Build/Products/Debug/Periscope.app; then
+            echo "the check does not see get-task-allow"; exit 1
+          fi
