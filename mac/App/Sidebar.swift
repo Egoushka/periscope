@@ -25,7 +25,7 @@ final class Sidebar: NSView, NSTableViewDataSource, NSTableViewDelegate {
         path.setContentHuggingPriority(.defaultLow, for: .horizontal)
         place.pin(height: 24)
         let line = stack(.horizontal, 8, [place, host, path])
-        line.setCustomSpacing(0, after: host)
+        line.setCustomSpacing(4, after: host)
         pill.add(line) {
             [
                 $0.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 12),

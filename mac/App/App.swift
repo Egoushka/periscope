@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard !Settings.isUnitTest else { return }
         NSApp.mainMenu = menu()
+        NSApp.appearance = Settings.appearance
         let window = MainWindow(store: store)
         self.window = window
         window.makeKeyAndOrderFront(nil)

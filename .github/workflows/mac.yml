@@ -67,6 +67,7 @@ jobs:
           set -o pipefail
           cargo build --manifest-path ../Cargo.toml -p periscope-mac --example fake_hub --locked
           ../target/debug/examples/fake_hub 18999 19000 > build/fake-hub.log 2>&1 &
+          swift scripts/display.swift 1920 1080 || echo "the screen keeps its size"
           for _ in $(seq 50); do curl -fsS http://127.0.0.1:19000/seen && break; sleep 0.2; done
           xcodebuild test-without-building -project Periscope.xcodeproj -scheme Periscope -destination 'platform=macOS' \
             -derivedDataPath build/derived -only-testing:PeriscopeUITests -resultBundlePath build/ui.xcresult \

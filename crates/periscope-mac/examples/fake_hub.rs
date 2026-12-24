@@ -10,6 +10,11 @@ use axum::extract::State;
 use axum::routing::{get, post};
 use periscope::manager::Who;
 
+/// The hub orders tabs by the second they were opened in.
+async fn second() {
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+}
+
 #[tokio::main]
 async fn main() {
     let port = |i: usize| -> u16 {
@@ -21,6 +26,7 @@ async fn main() {
     let hub = Arc::new(support::FakeHub::start(port(1)));
     hub.open("Order coffee beans", "https://kavarnia.example/checkout?cart=s3cret-cart")
         .await;
+    second().await;
     let ask = hub.open("Renew the library card", "https://library.example/renew").await;
     hub.state
         .manager
@@ -33,6 +39,7 @@ async fn main() {
         )
         .await
         .expect("hand-off");
+    second().await;
     hub.open("Compare tram timetables", "https://tram.example/18").await;
     let app = axum::Router::new()
         .route("/seen", get(|State(h): State<Arc<support::FakeHub>>| async move { Json(h.seen(0)) }))

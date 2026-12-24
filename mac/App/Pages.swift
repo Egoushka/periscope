@@ -60,8 +60,7 @@ final class SignInPage: NSView, NSTextFieldDelegate {
             tile.raised = true
             tile.pin(width: 72, height: 72)
             tile.center(iconView(icon, 32, Palette.n12))
-            let about = paragraph(text, Size.small, width: 120)
-            about.alignment = .center
+            let about = paragraph(text, Size.small, width: 120, align: .center)
             let s = stack(.vertical, 8, [tile, name, about])
             s.alignment = .centerX
             return s
@@ -85,7 +84,7 @@ final class SignInPage: NSView, NSTextFieldDelegate {
 
     func update() {
         if address.input.stringValue.isEmpty { address.input.stringValue = store.address }
-        problem.stringValue = store.problem ?? ""
+        problem.words = store.problem ?? ""
         problem.isHidden = store.problem == nil
         go.rename(store.phase == .connecting ? "Connecting" : "Connect this Mac")
         for i in [address.input, token.input] { i.isEnabled = store.phase != .connecting }
@@ -193,7 +192,7 @@ final class NoticePage: NSView {
         icon.contentTintColor = bad ? Palette.bad11 : Palette.n11
         badge.fill = bad ? Palette.bad3 : Palette.n3
         title.stringValue = headline
-        text.stringValue = body
+        text.words = body
         button.isHidden = note == nil
         small.isHidden = note == nil
         small.stringValue = note ?? ""

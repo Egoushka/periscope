@@ -156,7 +156,7 @@ final class HubTabTests: XCTestCase {
     }
 
     func testDark() throws {
-        app.launchArguments = ["-AppleInterfaceStyle", "Dark"]
+        app.launchEnvironment["PERISCOPE_APPEARANCE"] = "dark"
         app.launch()
         let address = app.textFields["hub-address"]
         XCTAssertTrue(address.waitForExistence(timeout: 20))

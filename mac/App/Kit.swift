@@ -27,14 +27,32 @@ func label(_ text: String = "", _ size: CGFloat = Size.body, _ weight: NSFont.We
     return l
 }
 
-func paragraph(_ text: String, _ size: CGFloat = Size.body, _ color: NSColor = Palette.n11, width: CGFloat) -> NSTextField {
-    let l = NSTextField(wrappingLabelWithString: text)
+/// Wrapped text with the design's line height: 24 for body, 20 for small.
+final class Paragraph: NSTextField {
+    var words = "" {
+        didSet {
+            let style = NSMutableParagraphStyle()
+            style.minimumLineHeight = (font?.pointSize ?? Size.body) >= Size.body ? 24 : 20
+            style.maximumLineHeight = style.minimumLineHeight
+            style.alignment = alignment
+            attributedStringValue = NSAttributedString(
+                string: words, attributes: [.paragraphStyle: style, .font: font as Any, .foregroundColor: textColor as Any])
+        }
+    }
+}
+
+func paragraph(
+    _ text: String, _ size: CGFloat = Size.body, _ color: NSColor = Palette.n11, width: CGFloat, align: NSTextAlignment = .natural
+) -> Paragraph {
+    let l = Paragraph(wrappingLabelWithString: "")
     l.font = .systemFont(ofSize: size)
     l.textColor = color
+    l.alignment = align
     l.isSelectable = false
     l.preferredMaxLayoutWidth = width
     l.translatesAutoresizingMaskIntoConstraints = false
     l.widthAnchor.constraint(lessThanOrEqualToConstant: width).isActive = true
+    l.words = text
     return l
 }
 
@@ -143,7 +161,7 @@ final class FadeLabel: NSView {
 
     override func layout() {
         super.layout()
-        let wide = text.attributedStringValue.size().width > bounds.width - 2
+        let wide = text.intrinsicContentSize.width > bounds.width + 1
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         fade.frame = bounds
@@ -172,9 +190,14 @@ final class Button: NSButton {
         setButtonType(.momentaryChange)
         translatesAutoresizingMaskIntoConstraints = false
         if let icon {
-            let i = NSImage.icon(icon).copy() as? NSImage
-            i?.size = NSSize(width: 18, height: 18)
-            image = i
+            // The gap to the word is part of the picture: AppKit sets the two edge to edge.
+            let gap: CGFloat = title.isEmpty ? 0 : 8
+            let drawn = NSImage(size: NSSize(width: 18 + gap, height: 18), flipped: false) { _ in
+                NSImage.icon(icon).draw(in: NSRect(x: 0, y: 0, width: 18, height: 18))
+                return true
+            }
+            drawn.isTemplate = true
+            image = drawn
             imagePosition = title.isEmpty ? .imageOnly : .imageLeading
             imageHugsTitle = true
         }
