@@ -169,7 +169,7 @@ struct Host(Arc<Mutex<Vec<Arc<Page>>>>);
 
 #[async_trait]
 impl ContextHost for Host {
-    async fn new_page(&self, _: Option<&StorageState>) -> DriverResult<Box<dyn PageDriver>> {
+    async fn new_page(&self, _: Option<&StorageState>, _: &periscope::netpolicy::NetPolicy) -> DriverResult<Box<dyn PageDriver>> {
         let page = Arc::new(Page {
             seen: Mutex::default(),
             changed: Notify::new(),
