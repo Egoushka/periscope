@@ -13,8 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use periscope::request::audit_method;
-use periscope::safety::redact_url;
+use periscope_http::request::audit_method;
+use periscope_http::address::redact_url;
 use periscope_driver::PageEvent;
 use regex::{Captures, Regex};
 use serde_json::{json, Map, Value};

@@ -8,14 +8,16 @@ pub mod fetch;
 pub mod handoff;
 pub mod manager;
 pub mod mcp;
-pub mod netpolicy;
+pub use periscope_net::guard as netpolicy;
 pub mod people;
 pub mod profiles;
 pub mod registry;
-pub mod request;
+pub use periscope_http::request;
 pub mod routes;
 pub mod safety;
 pub mod search;
 pub mod util;
+#[cfg(feature = "prototypes")]
 pub mod webbotauth;
+#[cfg(feature = "prototypes")]
 pub mod webmcp;

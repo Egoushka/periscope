@@ -49,7 +49,7 @@ LABEL org.opencontainers.image.title="periscope" \
 COPY --from=rust /out/periscope /usr/local/bin/periscope
 COPY --from=rust --chown=65532:65532 /out/data /data
 COPY --from=ui /ui/dist/periscope/browser /wwwroot
-COPY LICENSE /licenses/periscope/LICENSE
+COPY LICENSE THIRD-PARTY-NOTICES /licenses/periscope/
 ENV PERISCOPE_WWWROOT=/wwwroot \
     PERISCOPE_DATA_DIR=/data \
     PERISCOPE_LISTEN=0.0.0.0:8080

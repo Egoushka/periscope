@@ -433,10 +433,7 @@ struct BudgetUsage {
     bytes: u64,
 }
 
-/// Rough token estimate: bytes / 4, rounded up. An estimate, not the model's tokenizer.
-pub fn estimate_tokens(bytes: usize) -> u64 {
-    bytes.div_ceil(4) as u64
-}
+pub use periscope_http::util::estimate_tokens;
 
 /// Cache key for an idempotent GET: method+URL+extract+auth+headers plus the scope's cookie and
 /// credential fingerprint, hashed so no header or secret is retained in the key itself.

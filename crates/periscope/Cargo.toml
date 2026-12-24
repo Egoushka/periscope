@@ -12,8 +12,14 @@ path = "src/lib.rs"
 name = "periscope"
 path = "src/main.rs"
 
+[features]
+# Web Bot Auth and the WebMCP bridge: tested prototypes that no tool or route reaches yet.
+prototypes = ["dep:ed25519-dalek"]
+
 [dependencies]
 periscope-driver = { path = "../periscope-driver" }
+periscope-http = { path = "../periscope-http" }
+periscope-net = { path = "../periscope-net", features = ["guard"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "tracing", "ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs", "signal", "io-util"] }
 tower-http = { version = "0.6", features = ["fs"] }
@@ -34,14 +40,10 @@ url = "2"
 regex = "1"
 png = "0.17"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-hickory-resolver = "0.26"
-httpdate = "1"
-feed-rs = "3.1"
-dom_smoothie = "0.20"
-ammonia = "4.2"
-ed25519-dalek = "2"
+ed25519-dalek = { version = "2", optional = true }
 
 [dev-dependencies]
+periscope-http = { path = "../periscope-http", features = ["test-support"] }
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }

@@ -27,10 +27,9 @@ use crate::sockets::SocketReport;
 use crate::session::{LoadState, RouteAnswer};
 use crate::steps::{Step, TextMatch, WaitState};
 use crate::trace::{Recorder, Started};
-use periscope::manager::estimate_tokens;
-use periscope::netpolicy::{NetGuard, NetPolicy};
-use periscope::request::{audit_method, audit_target, upsert_cookie, Extract, Kernel, Mode, Request as KernelRequest, RequestError, RequestLimits, RequestScope};
-use periscope::safety::Policy;
+use periscope_http::request::{audit_method, audit_target, upsert_cookie, Extract, Kernel, Mode, Policy, Request as KernelRequest, RequestError, RequestLimits, RequestScope};
+use periscope_http::util::estimate_tokens;
+use periscope_net::guard::{NetGuard, NetPolicy};
 use periscope_driver::{Cookie, PageEvent};
 
 /// A standalone API request jar, optionally linked to a browser context so cookies are shared.
@@ -86,6 +85,9 @@ pub struct Server {
 impl Default for Server {
     fn default() -> Server {
         let (out, rx) = unbounded_channel();
+        if let Some(w) = NetGuard::env_warning() {
+            eprintln!("warning: {w}");
+        }
         let guard = NetGuard::from_env().with_exempt("127.0.0.1,localhost,::1");
         Server { reg: Arc::default(), out, events: Mutex::new(Some(rx)), kernel: Kernel::new(guard.clone()), guard, recorder: Arc::default() }
     }
