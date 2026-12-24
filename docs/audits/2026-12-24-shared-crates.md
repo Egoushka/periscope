@@ -22,7 +22,7 @@ Three independent read-only reviews of the move of the network rules, the reques
 
 #### F1 High: the landing check skipped the moved tests (proven)
 - Where: the workspace manifest's fast tier ran `-p periscope -p periscope-driver`; 36 tests had moved to `periscope-net` and `periscope-http`. Two guards could be removed and the check still passed.
-- Fix: the landing command must cover every crate except `periscope-e2e`. It is kept outside this repository and still had the old form in the workspace checkout when this file was written. Review 2 judged the branch on the assumption that the change lands first. GitHub CI covers every crate.
+- Fix: the landing command covers every crate except `periscope-e2e` since efcbb23d of the workspace repository, where it is kept.
 
 #### F2 Low: some exemption entries opened what the old parser refused (proven)
 - Where: `parse_exempt` and `exempt_for` in `periscope-net`: brackets around an IPv4 address or a name, a port with `+`, plain http to a name with a trailing dot. Only an owner's setting reaches it, never a page.
