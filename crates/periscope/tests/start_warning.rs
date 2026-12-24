@@ -1,4 +1,4 @@
-//! The control plane names an exemption it cannot read, once, although it reads the list in several places.
+//! The control plane points at an exemption it cannot read, once and without its text, although it reads the list in several places.
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 
@@ -28,9 +28,9 @@ fn log_until_listening(hosts: &str) -> String {
 }
 
 #[test]
-fn an_unread_exemption_is_named_once() {
-    let log = log_until_listening("a.test, nas.local/, ::1");
-    assert_eq!(log.matches("PERISCOPE_ALLOW_PRIVATE_HOSTS: cannot read").count(), 1, "{log}");
-    assert!(log.contains(r#""nas.local/", "::1""#), "{log}");
+fn an_unread_exemption_is_reported_once_without_its_text() {
+    let log = log_until_listening("a.test, http://admin:S3CRET@nas.local, ::1");
+    assert_eq!(log.matches("PERISCOPE_ALLOW_PRIVATE_HOSTS: cannot read entry #2, #3 ").count(), 1, "{log}");
+    assert!(!log.contains("S3CRET"), "{log}");
     assert!(!log_until_listening("a.test, [::1]").contains("PERISCOPE_ALLOW_PRIVATE_HOSTS"));
 }

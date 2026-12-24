@@ -445,10 +445,10 @@ mod tests {
     }
 
     #[test]
-    fn the_warning_names_exactly_the_entries_the_guard_drops() {
+    fn the_warning_counts_exactly_the_entries_the_guard_drops() {
         for e in ["127.1", "nas.local/", "::1", "[localhost]", "nas.local", "[::1]", "10.0.0.1:80"] {
             let dropped = NetGuard::default().with_exempt(e) == NetGuard::default();
-            assert_eq!(NetGuard::unread_warning(e).is_some_and(|w| w.contains(e)), dropped, "{e}");
+            assert_eq!(NetGuard::unread_warning(e).is_some_and(|w| w.contains("entry #1 ")), dropped, "{e}");
         }
     }
 

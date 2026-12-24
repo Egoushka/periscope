@@ -142,13 +142,18 @@ impl Exemptions {
     }
 }
 
-/// One line naming every entry `read` turns down, quoted so an entry cannot break the log line.
+/// One line that points at every entry `read` turns down by its position. Never the text: an entry pasted as a whole
+/// URL can hold a password or a token, and a comma inside one splits it, so no part of it is safe to print.
 pub(crate) fn unread_warning(var: &str, list: &str, read: impl Fn(&str) -> bool) -> Option<String> {
-    let unread: Vec<String> =
-        list.split(',').map(str::trim).filter(|e| !e.is_empty() && !read(e)).map(|e| format!("{e:?}")).collect();
+    let unread: Vec<String> = list
+        .split(',')
+        .enumerate()
+        .filter(|(_, e)| !e.trim().is_empty() && !read(e.trim()))
+        .map(|(i, _)| format!("#{}", i + 1))
+        .collect();
     (!unread.is_empty()).then(|| {
         format!(
-            "{var}: cannot read {}, which exempts nothing; write host, host:port, [ipv6] or [ipv6]:port, a non-ASCII name as xn--",
+            "{var}: cannot read entry {} (counted by commas), which exempts nothing; write host, host:port, [ipv6] or [ipv6]:port, a non-ASCII name as xn--",
             unread.join(", ")
         )
     })
@@ -302,9 +307,13 @@ mod tests {
     }
 
     #[test]
-    fn a_warning_names_each_unread_entry_and_only_those() {
+    fn a_warning_counts_each_unread_entry_and_shows_none() {
         let w = Exemptions::unread_warning("LIST", "127.1, a.test:80,, b\u{fc}cher.internal, nas.local/, ::1").unwrap();
-        assert!(w.starts_with("LIST: cannot read \"127.1\", \"b\u{fc}cher.internal\", \"nas.local/\", which"), "{w}");
+        assert!(w.starts_with("LIST: cannot read entry #1, #4, #5 (counted"), "{w}");
+        for secret in ["http://admin:S3CRET@nas.local", "u:S3C,RET@nas.local", "nas.local/?token=S3CRET", "S3CRET/"] {
+            let w = Exemptions::unread_warning("LIST", secret).unwrap();
+            assert!(!w.contains("S3C") && !w.contains("RET") && !w.contains("nas.local"), "{w}");
+        }
         assert_eq!(Exemptions::unread_warning("LIST", "a.test, [::1]:80, 10.0.0.1, ::1, chromium:9222"), None);
         assert_eq!(Exemptions::unread_warning("LIST", ""), None);
     }

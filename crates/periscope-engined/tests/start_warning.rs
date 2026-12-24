@@ -1,4 +1,4 @@
-//! The program names an exit-proxy exemption it cannot read, once, before the engine starts.
+//! The program points at an exit-proxy exemption it cannot read, once and without its text, before the engine starts.
 use std::process::Command;
 
 fn stderr(allow: &str) -> String {
@@ -13,8 +13,9 @@ fn stderr(allow: &str) -> String {
 }
 
 #[test]
-fn an_unread_exemption_is_named_once() {
-    let e = stderr("a.test, nas.local/, 127.1");
-    assert_eq!(e.matches("PERISCOPE_EGRESS_ALLOW: cannot read \"nas.local/\", \"127.1\"").count(), 1, "{e}");
+fn an_unread_exemption_is_reported_once_without_its_text() {
+    let e = stderr("a.test, http://admin:S3CRET@nas.local, 127.1");
+    assert_eq!(e.matches("PERISCOPE_EGRESS_ALLOW: cannot read entry #2, #3 ").count(), 1, "{e}");
+    assert!(!e.contains("S3CRET"), "{e}");
     assert!(!stderr("a.test, ::1").contains("PERISCOPE_EGRESS_ALLOW"));
 }
