@@ -49,12 +49,17 @@ async fn called(fake: &crate::testutil::Fake, method: &str, n: usize) {
 /// A browser with a still page: it sends one frame when a screencast starts from standstill, and none when it is told
 /// to start while one runs. The frame is `picture`.
 async fn still_page(picture: Arc<Mutex<&'static str>>) -> crate::testutil::Fake {
+    still_page_that_stops_in(Duration::ZERO, picture).await
+}
+
+async fn still_page_that_stops_in(stop: Duration, picture: Arc<Mutex<&'static str>>) -> crate::testutil::Fake {
     let inner = cdp_handler(|_| Ok(Value::Null));
     let on = Mutex::new(false);
     start(move |c| {
         let was = match c.method.as_str() {
             "Page.startScreencast" => std::mem::replace(&mut *on.lock().unwrap(), true),
             "Page.stopScreencast" => {
+                std::thread::sleep(stop);
                 *on.lock().unwrap() = false;
                 true
             }
@@ -102,6 +107,18 @@ async fn every_viewer_of_a_still_page_gets_the_current_frame() {
     fake.event("S1", "Page.screencastFrame", json!({"data": "AAEC", "sessionId": 4}));
     assert_eq!(frame(&mut late).await.jpeg, [0, 1, 2], "it runs on for the last viewer");
     assert!(fake.calls_of("Page.stopScreencast").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_viewer_who_comes_during_the_stop_sees_no_old_frame() {
+    let picture = Arc::new(Mutex::new("AAEC"));
+    let fake = still_page_that_stops_in(Duration::from_millis(500), picture.clone()).await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let p = b.default_context().new_page().await.unwrap();
+    assert_eq!(frame(&mut p.screencast().unwrap()).await.jpeg, [0, 1, 2]);
+    called(&fake, "Page.stopScreencast", 1).await;
+    *picture.lock().unwrap() = "AgIC";
+    assert_eq!(frame(&mut p.screencast().unwrap()).await.jpeg, [2, 2, 2]);
 }
 
 /// Viewers come and go faster than the browser answers: each new one gets the page as it is now, and starts and stops
