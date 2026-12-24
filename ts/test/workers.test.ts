@@ -36,7 +36,7 @@ for (const count of counts) {
 test('a shared context is caught', async () => {
   const r = await workers(1, 'context');
   assert.equal(r.code, 1, r.stderr);
-  assert.deepEqual(r.results.map((x) => x.status).sort(), ['failed', 'passed']);
+  assert.deepEqual(r.results.map((x) => x.status).sort(), ['failed', 'passed'], r.results.map((x) => `${x.title}: ${x.error}`).join('\n'));
   assert.match(r.results.find((x) => x.status === 'failed')!.error ?? '', /own=t1/);
 });
 

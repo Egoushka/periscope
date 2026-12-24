@@ -1,8 +1,9 @@
 // Starts the runner under test and watches every process it creates.
 
 import { spawn } from 'node:child_process';
+import { randomInt } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { createServer, type AddressInfo } from 'node:net';
+import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 
 export const packageDir = fileURLToPath(new URL('..', import.meta.url));
@@ -83,19 +84,14 @@ export async function run(cwd: string, args: string[] = [], env: Record<string, 
   return { code, stdout, stderr, seen: new Set([...known.values()].map((p) => p.command)), left: alive().map((p) => `${p.pid} ${p.command}`) };
 }
 
-export async function freePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
-  const { port } = server.address() as AddressInfo;
-  await new Promise((done) => server.close(done));
-  return port;
-}
+export const freePort = () => freePorts(1);
 
 /** The first of `count` free ports in a row. */
 export async function freePorts(count: number): Promise<number> {
   for (let tries = 0; tries < 50; tries++) {
-    const first = await freePort();
-    if (first + count > 65_536) continue;
+    // Below the range the system hands to outgoing connections (from 32768 on Linux, 49152 on macOS): Chromium opens
+    // many, and one of them could take a port between this check and the test that listens on it.
+    const first = randomInt(20_000, 32_768 - count);
     const servers = Array.from({ length: count }, () => createServer());
     const taken = await Promise.allSettled(
       servers.map((s, i) => new Promise<void>((done, fail) => s.once('error', fail).listen(first + i, '127.0.0.1', done))),
