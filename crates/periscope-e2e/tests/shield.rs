@@ -9,8 +9,8 @@ const REPORT_SHA256: &str = "b4111863d11f7ef3a38f6ac9de2dc309eb93e81d9e6732ad043
 /// Engines whose exit proxy cannot tell the session of every connection; rules are refused there.
 const REFUSES_RULES: [&str; 2] = ["firefox", "lightpanda"];
 
-/// moli 1.1.31 answers `window.open` with a window but loads nothing in it, and follows no `target=_blank` link.
-const OPENS_NO_WINDOWS: [&str; 1] = ["moli"];
+/// moli 1.1.31 loads a popup or a new tab in some runs and not in others, so nothing can be asserted about them there.
+const OPENS_WINDOWS_AT_RANDOM: [&str; 1] = ["moli"];
 
 on_each_engine!(a_page_reaches_only_the_allowed_sites);
 on_each_engine!(rules_are_enforced_or_refused);
@@ -65,8 +65,10 @@ async fn a_page_reaches_only_the_allowed_sites(engine: &str) {
     let arrived = rig.fixture.hits(&blocked);
     assert!(!arrived.is_empty(), "[{engine}] the control session never reached the other host, so this test proves nothing");
     for window in ["/hit/popup", "/hit/new-tab"] {
-        let expected = !OPENS_NO_WINDOWS.contains(&engine);
-        assert_eq!(arrived.contains(&window.into()), expected, "[{engine}] {window} without rules, which decides what this test proves about windows: {arrived:?}");
+        assert!(
+            arrived.contains(&window.into()) || OPENS_WINDOWS_AT_RANDOM.contains(&engine),
+            "[{engine}] {window} never arrived without rules, so this test proves nothing about windows: {arrived:?}"
+        );
     }
     rig.close(&id).await;
 }

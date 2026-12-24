@@ -127,7 +127,7 @@ A session with `allow` or `deny` lists gets an exit proxy address of its own; ev
 | Engine | `allow`/`deny` | What is held, measured by `periscope-e2e` `shield` |
 | --- | --- | --- |
 | chromium | enforced | fetch, XHR, images, scripts, styles, frames, redirects, WebSocket, EventSource, beacons, workers (WebSockets in them too), popups and new tabs from a click |
-| moli | enforced | the same except images, which it does not load, and popups and new tabs: 1.1.31 loads nothing in either |
+| moli | enforced | the same except images, which it does not load, and popups and new tabs only in some runs: when 1.1.31 loads them they go through the same proxy |
 | lightpanda | refused | 1.0.7 honours a per-context proxy for requests but sends WebSockets through the engine-wide proxy, which cannot tell the session |
 | firefox | refused | one proxy for the whole browser |
 | fetch | refused | no browser network |
