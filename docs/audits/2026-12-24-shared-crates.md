@@ -2,19 +2,20 @@ Verdict: PASS
 
 # Security review: branch refactor/shared-crates (PR #36), 90907aa..4570d25
 
-Three independent read-only reviews of the move of the network rules, the request kernel and the test runner into their own crates. The first two failed; the third passed at 4570d25. "Proven" means run on a copy of the commit with local listeners; "inferred" means read from the code.
+Three independent read-only reviews of the move of the network rules, the request kernel and the test runner into their own crates, and a fourth of the commits after them. The first two failed; the third passed at 4570d25 and the fourth at 407cc93. "Proven" means run on a copy of the commit with local listeners; "inferred" means read from the code.
 
 | Review | Range or head | Verdict |
 |---|---|---|
 | 1 | 90907aa..c7167d9 | FAIL |
 | 2 | 5002fac | FAIL |
 | 3 | 4570d25 | PASS |
+| 4 | 4570d25..407cc93 | PASS |
 
 ## Short result
 
 - No address or name rule is looser than before the move: 6,000,000 random addresses, URL host forms on six schemes and 47,988 exemption entries, old code beside new, 0 looser at 5002fac.
-- Every fix has a test that fails without it: 17 of 17 undo mutations at 4570d25.
-- The third review found two low problems and one nit. They are fixed after it, in commits no reviewer has read (see the end).
+- Every fix has a test that fails without it: 17 of 17 undo mutations at 4570d25, for the fixes to the second review's findings; the first review's fixes were tested the same way in the second review.
+- The third review found two low problems and one nit. They are fixed after it, in commits the fourth review read (see the end).
 
 ## Findings, ranked
 
@@ -92,9 +93,15 @@ Three independent read-only reviews of the move of the network rules, the reques
 
 ## Commits after the third review
 
-No reviewer has read these:
+The fourth review read these and passed them:
 
 - 20527ef merges main at 6eaa57a (dialogs, `setContent`, service workers) without a conflict. That commit of main was outside all three reviews.
 - c2a3afc refuses cookies that break their name prefix. It goes one step past the finding: both prefixes also need https or a loopback address.
 - 0dc4f07 adds the third-party notice to the image and the npm package.
 - The commit that adds this file.
+
+It found no bypass of the prefix rules and no redaction lost in the merge. Left open, none of it new network access:
+
+- Low, on main since 6eaa57a (proven): `serviceWorkers: 'block'` misses a cross-site frame that runs in its own process, so the frame can register a worker.
+- Nit: the newer `__Http-` and `__Host-Http-` cookie prefixes are not enforced.
+- Nit: a prefixed cookie from `http://localhost.` (trailing dot) is refused, which is stricter than needed.
