@@ -202,6 +202,10 @@ pub struct Progress {
 }
 
 impl Progress {
+    pub fn new(read: u64, sent: u64) -> Progress {
+        Progress { read: read.into(), sent: sent.into() }
+    }
+
     /// Events read, and events sent when the last one was read.
     pub fn now(&self) -> (u64, u64) {
         (self.read.load(Ordering::SeqCst), self.sent.load(Ordering::SeqCst))
