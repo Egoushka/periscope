@@ -382,3 +382,16 @@ page changes (reverses, encodes in base64) is not recognised, and a screenshot s
 Node 22.18 or 23.6 and later: earlier versions do not run a TypeScript spec without a flag.
 
 `npm test` in `ts/` needs a built runner (`cargo build -p periscope-test`, or `PERISCOPE_TEST_BIN`) and Linux: it reads `/proc` to check that no process outlives a run.
+
+## Suites Periscope runs on itself
+
+- `ts/test/workers.test.ts`: at every worker count from 1 to 4 (or the core count, if lower), all workers write cookies, web storage, IndexedDB, caches and a service worker on one origin at the same moment, and each sees only its own. Each also listens on its own port, `base + testInfo.parallelIndex`. Two runs that share a context or a port on purpose must fail. `PERISCOPE_WORKER_COUNTS=24 npm test` picks other counts.
+- `ui/e2e/`: the web UI against the real control plane and one Chromium: sign-in, the session list, the new session form, the live view, take over and hand back. CI job `test-ui`. On your machine, from the repo root:
+
+```sh
+(cd ts && npm ci) && (cd ui && npm ci && npm run build)
+cargo build -p periscope-test -p periscope
+target/debug/periscope-test run --config ui/e2e/periscope.config.ts
+```
+
+Which of our other browser scripts could move to Periscope Test: [adoption.md](adoption.md).

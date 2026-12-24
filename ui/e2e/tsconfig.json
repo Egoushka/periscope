@@ -1,0 +1,8 @@
+{
+  "extends": "../../ts/tsconfig.json",
+  "compilerOptions": {
+    "typeRoots": ["../../ts/node_modules/@types"],
+    "paths": { "@periscope/test": ["../../ts/src/index.ts"] }
+  },
+  "include": ["*.ts"]
+}
