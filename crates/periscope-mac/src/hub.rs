@@ -11,6 +11,8 @@ use crate::live::{LiveObserver, LiveTab};
 use crate::on_runtime;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// Far above any tab list. More than this is not a hub's answer.
+const ANSWER_MAX: usize = 4 << 20;
 
 /// No variant carries the token or an address with a query.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
@@ -70,6 +72,30 @@ pub fn parse_address(text: &str) -> Result<Url, HubError> {
     }
 }
 
+/// Where a page is, in the parts a window shows; a query never leaves this library. All empty when it is not known.
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct Address {
+    /// `http://` and the like; empty for https.
+    pub scheme: String,
+    /// What stands in front of `site`. Only this may be cut to fit.
+    pub sub: String,
+    /// The registrable domain, with the port.
+    pub site: String,
+    pub path: String,
+}
+
+impl Address {
+    pub(crate) fn of(url: &str) -> Self {
+        let a = wire::shown_address(url);
+        Address {
+            scheme: a.scheme,
+            sub: a.sub,
+            site: a.site,
+            path: a.path,
+        }
+    }
+}
+
 /// One tab that runs on the hub.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct HubSession {
@@ -78,9 +104,7 @@ pub struct HubSession {
     pub state: Drive,
     /// The person holds the tab, so their input is delivered.
     pub yours: bool,
-    /// Host and path of the page; a query never leaves this library.
-    pub host: String,
-    pub path: String,
+    pub address: Address,
     /// False when the engine has no pictures.
     pub has_picture: bool,
     pub reason: Option<String>,
@@ -110,14 +134,12 @@ impl From<TabState> for Drive {
 
 impl From<wire::Session> for HubSession {
     fn from(s: wire::Session) -> Self {
-        let (host, path) = wire::shown_address(s.url.as_deref().unwrap_or_default());
         HubSession {
             id: s.id,
             purpose: s.purpose,
             state: s.state.into(),
             yours: s.driver == "human",
-            host,
-            path,
+            address: Address::of(s.url.as_deref().unwrap_or_default()),
             has_picture: s.viewer != "none",
             reason: s.handoff_reason,
         }
@@ -185,11 +207,23 @@ impl Hub {
     async fn change(self: Arc<Self>, id: String, verb: &'static str) -> Result<HubSession, HubError> {
         on_runtime(async move {
             let r = self.send(Method::POST, &["sessions", &id, verb]).await?;
-            let s: wire::Session = r.json().await.map_err(|_| HubError::NotAHub)?;
+            let s: wire::Session = read(r).await?;
             Ok(s.into())
         })
         .await
     }
+}
+
+/// An answer of a hub's size. The client asks for no compression, so what arrives is what is counted.
+async fn read<T: serde::de::DeserializeOwned>(mut r: reqwest::Response) -> Result<T, HubError> {
+    let mut body = Vec::new();
+    while let Some(part) = r.chunk().await.map_err(|_| HubError::Unreachable)? {
+        if body.len() + part.len() > ANSWER_MAX {
+            return Err(HubError::NotAHub);
+        }
+        body.extend_from_slice(&part);
+    }
+    serde_json::from_slice(&body).map_err(|_| HubError::NotAHub)
 }
 
 /// What a status means to the person.
@@ -219,13 +253,21 @@ impl Hub {
             return Err(HubError::BadToken);
         }
         let tls = tls();
-        let http = reqwest::Client::builder()
+        let mut http = reqwest::Client::builder()
             .use_preconfigured_tls((*tls).clone())
             // A redirect would carry the request somewhere the person did not name.
             .redirect(reqwest::redirect::Policy::none())
             .timeout(TIMEOUT)
-            .build()
-            .map_err(|_| HubError::Unreachable)?;
+            // Another crate in the app turns decompression on for every client.
+            .no_gzip()
+            .no_brotli()
+            .no_zstd()
+            .no_deflate();
+        if base.scheme() == "http" {
+            // This Mac itself. A proxy from the environment would get the token in the clear.
+            http = http.no_proxy();
+        }
+        let http = http.build().map_err(|_| HubError::Unreachable)?;
         Ok(Arc::new(Hub {
             base,
             token,
@@ -255,7 +297,7 @@ impl Hub {
                 Err(HubError::Gone) => return Err(HubError::NotAHub),
                 r => r?,
             };
-            let me: serde_json::Value = r.json().await.map_err(|_| HubError::NotAHub)?;
+            let me: serde_json::Value = read(r).await?;
             match me["tier"].as_str() {
                 Some("owner") => Ok(()),
                 Some(_) => Err(HubError::AgentToken),
@@ -269,7 +311,7 @@ impl Hub {
     pub async fn sessions(self: Arc<Self>) -> Result<Vec<HubSession>, HubError> {
         on_runtime(async move {
             let r = self.send(Method::GET, &["sessions"]).await?;
-            let list: Vec<wire::Session> = r.json().await.map_err(|_| HubError::NotAHub)?;
+            let list: Vec<wire::Session> = read(r).await?;
             Ok(list
                 .into_iter()
                 .filter(|s| s.state != TabState::Closed)

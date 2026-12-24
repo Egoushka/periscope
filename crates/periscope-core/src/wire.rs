@@ -120,20 +120,49 @@ impl LiveMessage {
     }
 }
 
-/// An address cut to what a window may show: host and path. A query or a fragment can carry a token.
-pub fn shown_address(url: &str) -> (String, String) {
-    match url::Url::parse(url) {
-        Ok(u) if u.has_host() => {
-            let host = u.host_str().unwrap_or_default().to_string();
-            let host = match u.port() {
-                Some(p) => format!("{host}:{p}"),
-                None => host,
-            };
-            let path = if u.path() == "/" { "" } else { u.path() };
-            (host, path.to_string())
+/// An address cut to what a window may show. A query, a fragment or a login can carry a secret, so none is here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShownAddress {
+    /// `http://` and the like; empty for https, which needs no remark.
+    pub scheme: String,
+    /// The labels in front of `site`, with the last dot. This is the part a narrow window may cut.
+    pub sub: String,
+    /// The registrable domain (who the page belongs to) or an address of numbers, with the port.
+    pub site: String,
+    pub path: String,
+}
+
+pub fn shown_address(url: &str) -> ShownAddress {
+    let Ok(u) = url::Url::parse(url) else {
+        return ShownAddress::default();
+    };
+    let Some(host) = u.host() else {
+        return ShownAddress {
+            site: format!("{}:", u.scheme()),
+            ..Default::default()
+        };
+    };
+    let full = host.to_string();
+    let site = match host {
+        url::Host::Domain(d) => {
+            // The list knows no closing dot, which a browser takes as part of the name.
+            let bare = d.strip_suffix('.').unwrap_or(d);
+            psl::domain_str(bare).unwrap_or(bare).len() + d.len() - bare.len()
         }
-        Ok(u) => (format!("{}:", u.scheme()), String::new()),
-        Err(_) => (String::new(), String::new()),
+        _ => full.len(),
+    };
+    let (sub, site) = full.split_at(full.len() - site);
+    ShownAddress {
+        scheme: match u.scheme() {
+            "https" => String::new(),
+            s => format!("{s}://"),
+        },
+        sub: sub.into(),
+        site: match u.port() {
+            Some(p) => format!("{site}:{p}"),
+            None => site.into(),
+        },
+        path: if u.path() == "/" { String::new() } else { u.path().into() },
     }
 }
 
@@ -178,20 +207,37 @@ mod tests {
         }
     }
 
+    fn shown(url: &str) -> [String; 4] {
+        let a = shown_address(url);
+        [a.scheme, a.sub, a.site, a.path]
+    }
+
     #[test]
     fn a_shown_address_has_no_query_fragment_or_login() {
-        assert_eq!(
-            shown_address("https://me:pw@shop.test/pay?token=s3cret#s3cret"),
-            ("shop.test".into(), "/pay".into())
-        );
-        assert_eq!(
-            shown_address("http://localhost:8080/"),
-            ("localhost:8080".into(), String::new())
-        );
-        assert_eq!(
-            shown_address("data:text/html,s3cret"),
-            ("data:".into(), String::new())
-        );
-        assert_eq!(shown_address(""), (String::new(), String::new()));
+        assert_eq!(shown("https://me:pw@shop.test/pay?token=s3cret#s3cret"), ["", "", "shop.test", "/pay"]);
+        assert_eq!(shown("data:text/html,s3cret"), ["", "", "data:", ""]);
+        assert_eq!(shown(""), [""; 4]);
+    }
+
+    #[test]
+    fn an_address_that_is_not_https_says_so() {
+        assert_eq!(shown("http://localhost:8080/"), ["http://", "", "localhost:8080", ""]);
+        assert_eq!(shown("https://shop.test:8443/"), ["", "", "shop.test:8443", ""]);
+    }
+
+    /// The front of a host is anybody's to choose; only the registrable domain says whose page it is.
+    #[test]
+    fn the_registrable_domain_is_apart_from_what_stands_in_front_of_it() {
+        for (url, sub, site) in [
+            ("https://accounts.bank.example.login.evil.co.uk/", "accounts.bank.example.login.", "evil.co.uk"),
+            ("https://someone.github.io/", "", "someone.github.io"),
+            ("https://www.shop.com./", "www.", "shop.com."),
+            ("https://10.0.0.7:81/", "", "10.0.0.7:81"),
+            ("https://[::1]/", "", "[::1]"),
+            ("https://\u{430}pple.com/", "", "xn--pple-43d.com"),
+        ] {
+            let a = shown_address(url);
+            assert_eq!((a.sub.as_str(), a.site.as_str()), (sub, site), "{url}");
+        }
     }
 }

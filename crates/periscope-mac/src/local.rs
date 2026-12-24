@@ -140,6 +140,8 @@ fn uid() -> io::Result<u32> {
 
 /// Makes `dir`, or checks it: a real folder, this user's, closed to everyone else.
 fn private_dir(dir: &Path) -> Result<(), LocalError> {
+    // With a slash at the end the system follows a link and reports the folder behind it.
+    let dir = &dir.components().collect::<PathBuf>();
     match std::fs::DirBuilder::new().mode(0o700).recursive(true).create(dir) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
         _ => {}

@@ -35,9 +35,7 @@ final class LocalControlTests: XCTestCase {
 
 @MainActor
 final class LookTests: XCTestCase {
-    private func tab(_ state: Drive, yours: Bool = false) -> HubSession {
-        HubSession(id: "1", purpose: "p", state: state, yours: yours, host: "a.example", path: "/", hasPicture: true, reason: nil)
-    }
+    private func tab(_ state: Drive, yours: Bool = false) -> HubSession { session("1", state, yours: yours) }
 
     func testTealOnlyWhenThePersonDrives() {
         XCTAssertEqual(TabLook(tab(.needsYou, yours: true)).line, "You have control")

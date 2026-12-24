@@ -98,7 +98,9 @@ final class MainView: Box {
         content?.view.removeFromSuperview()
         content = nil
         guard let hub = store.hub, let tab = store.tab, tab.hasPicture else { return }
-        let view: any TabContent = HubTabView(hub: hub, tab: tab)
+        let view: any TabContent = HubTabView(tab: tab) { hub.watch(id: tab.id, observer: $0) }
+        view.clickedIn = { [store] in store.attend() }
+        view.moved = { [store] in store.hear($0, from: tab.id) }
         view.statusChanged = { [weak self] in self?.show() }
         frameBox.add(view) {
             [
@@ -115,13 +117,13 @@ final class MainView: Box {
     private func show() {
         let tab = store.tab
         let offline = store.isOffline
-        content?.view.driving = tab?.yours == true && !offline
+        content?.view.driving = store.takesInput
         content?.view.isHidden = offline
         frameBox.stroke = offline ? nil : tab.flatMap { TabLook($0).ring }
         if let tab, let view = content?.view, !offline {
             var status = view.status
             status.note = barNote ?? status.note
-            bar.show(tab, status, busy: store.changing)
+            bar.show(tab, status, busy: store.changing, attended: store.takesInput)
             bar.isHidden = false
         } else {
             bar.isHidden = true

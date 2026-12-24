@@ -48,13 +48,13 @@ final class DriveBar: Box {
         return d
     }
 
-    func show(_ tab: HubSession, _ status: TabStatus, busy: Bool) {
+    func show(_ tab: HubSession, _ status: TabStatus, busy: Bool, attended: Bool) {
         let look = TabLook(tab)
         let mine = tab.yours
         let asks = !mine && tab.state == .needsYou
         title.stringValue = mine ? "You have control" : asks ? "The agent needs you" : look.line
         detail.stringValue =
-            status.note ?? (mine ? "The agent waits until you hand it back." : asks ? tab.reason ?? tab.purpose : tab.purpose)
+            status.note ?? (mine ? attended ? "The agent waits until you hand it back." : "Click the page to use your mouse and keys in it." : asks ? tab.reason ?? tab.purpose : tab.purpose)
         detail.textColor = mine || asks ? look.ink : Palette.n11
         fill = mine ? Palette.you3 : asks ? Palette.ask3 : Palette.n1
         stroke = mine ? Palette.you6 : asks ? Palette.ask6 : Palette.n6
@@ -67,11 +67,18 @@ final class DriveBar: Box {
         quality.stringValue = link.quality
         delay.stringValue = link.delay
         delay.isHidden = link.delay.isEmpty
-        toolTip = status.inputToFrame.map { "Last input to a changed picture: \($0) ms" }
+        toolTip = Self.measured(status)
         take.isHidden = mine
         give.isHidden = !mine
         take.isEnabled = !busy && status.link == .live && (tab.state == .agent || tab.state == .needsYou)
         give.isEnabled = !busy
+    }
+
+    /// The next picture after a click may show something else that moved, so the words do not call it the answer.
+    static func measured(_ s: TabStatus) -> String? {
+        guard s.link == .live, let there = s.roundTrip else { return nil }
+        let next = s.inputToFrame.map { " The next picture came \($0) ms after your last click or key." } ?? ""
+        return "The link takes \(there) ms there and back.\(next) Pictures in the last second: \(s.framesPerSecond)."
     }
 
     static func words(_ s: TabStatus) -> (icon: String, quality: String, delay: String) {

@@ -8,4 +8,5 @@ xcodebuild -project Periscope.xcodeproj -scheme Periscope -configuration Release
 rm -rf build/Periscope.app
 cp -R build/derived/Build/Products/Release/Periscope.app build/
 codesign --verify --strict build/Periscope.app
+scripts/closed.sh build/Periscope.app
 echo "mac/build/Periscope.app"

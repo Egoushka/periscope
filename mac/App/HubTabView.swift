@@ -1,5 +1,7 @@
 import AppKit
+import Carbon.HIToolbox
 import ImageIO
+import UniformTypeIdentifiers
 
 /// A tab that runs on the hub: its pictures come in, the person's mouse, keys and scrolling go out.
 final class HubTabView: NSView, TabContent {
@@ -7,16 +9,24 @@ final class HubTabView: NSView, TabContent {
         didSet {
             guard driving != oldValue else { return }
             discardComposed()
+            // What began while this page had the input ends with it.
+            pendingMove = nil
+            pendingScroll = nil
+            pressed = false
+            keysDown = []
             window?.invalidateCursorRects(for: self)
             if driving { window?.makeFirstResponder(self) }
+            guardKeys()
         }
     }
+    var clickedIn: () -> Void = {}
+    var moved: (Address?) -> Void = { _ in }
     private(set) var status = TabStatus() { didSet { if status != oldValue { statusChanged() } } }
     var statusChanged: () -> Void = {}
 
     private let picture = CALayer()
     private var frameSize = CGSize.zero
-    private var live: LiveTab?
+    private var live: (any LiveTabProtocol)?
     private let mail = Mailbox()
 
     // Moves and scrolling are joined up to one event per frame time; everything else goes at once and in order.
@@ -24,13 +34,20 @@ final class HubTabView: NSView, TabContent {
     private var pendingScroll: (at: CGPoint, by: CGVector)?
     private var flushing = false
 
+    /// The button and the keys that went down while this page had the input. A release, a drag or a repeat of any other
+    /// press belongs to another page.
+    private var pressed = false
+    private var keysDown: Set<UInt16> = []
+    private var focused = false
+    private let secure = SecureTyping()
+
     private var composed = ""
     private var lastPoint = CGPoint(x: 24, y: 24)
     private let composing = label("", Size.body, .medium, Palette.youOn)
     private let bubble = Box(fill: Palette.you9, radius: 6)
     private var noteTimer: Task<Void, Never>?
 
-    init(hub: Hub, tab: HubSession) {
+    init(tab: HubSession, open: (any LiveObserver) -> any LiveTabProtocol) {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = true
@@ -47,12 +64,13 @@ final class HubTabView: NSView, TabContent {
         setAccessibilityIdentifier("live-page")
         setAccessibilityLabel("Live page: \(tab.purpose)")
         mail.view = self
-        live = hub.watch(id: tab.id, observer: mail)
+        live = open(mail)
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     func close() {
+        driving = false
         mail.close()
         live?.close()
         live = nil
@@ -91,12 +109,16 @@ final class HubTabView: NSView, TabContent {
     fileprivate func link(_ now: Link) {
         status.link = now
         picture.opacity = now == .live ? 1 : 0.4
-        if now != .live { discardComposed() }
+        if now != .live {
+            discardComposed()
+            moved(nil)
+        }
     }
 
     fileprivate func health(_ h: Health) {
         status.roundTrip = h.roundTripMs
         status.inputToFrame = h.inputToFrameMs
+        status.framesPerSecond = h.framesPerSecond
     }
 
     fileprivate func note(_ text: String) {
@@ -127,19 +149,23 @@ final class HubTabView: NSView, TabContent {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        guard driving, let p = pixel(event) else { return }
+        // The click that chooses the page is not a click on something in it.
+        guard driving else { return clickedIn() }
+        guard let p = pixel(event) else { return }
+        pressed = true
         lastPoint = convert(event.locationInWindow, from: nil)
         discardComposed()
         send(.down(x: p.x, y: p.y))
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard driving, let p = pixel(event, clamp: true) else { return }
+        guard driving, pressed, let p = pixel(event, clamp: true) else { return }
+        pressed = false
         send(.up(x: p.x, y: p.y))
     }
 
     override func mouseMoved(with event: NSEvent) { move(pixel(event)) }
-    override func mouseDragged(with event: NSEvent) { move(pixel(event, clamp: true)) }
+    override func mouseDragged(with event: NSEvent) { if pressed { move(pixel(event, clamp: true)) } }
 
     private func move(_ p: CGPoint?) {
         guard driving, let p else { return }
@@ -199,14 +225,23 @@ final class HubTabView: NSView, TabContent {
         return event.characters(byApplyingModifiers: .command)?.lowercased() ?? plain
     }
 
+    /// False for the repeats of a key that went down in front of another page.
+    private func began(_ event: NSEvent) -> Bool {
+        if !event.isARepeat { keysDown.insert(event.keyCode) }
+        return keysDown.contains(event.keyCode)
+    }
+
+    override func keyUp(with event: NSEvent) { keysDown.remove(event.keyCode) }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard driving, event.type == .keyDown, window?.firstResponder === self, event.modifierFlags.contains(.command)
         else { return super.performKeyEquivalent(with: event) }
-        return run(action(event), event)
+        return began(event) ? run(action(event), event) : true
     }
 
     override func keyDown(with event: NSEvent) {
         guard driving else { return super.keyDown(with: event) }
+        guard began(event) else { return }
         // An open composition owns every key, Return and Escape too.
         if hasMarkedText() { return interpretKeyEvents([event]) }
         if !run(action(event), event) { super.keyDown(with: event) }
@@ -226,10 +261,41 @@ final class HubTabView: NSView, TabContent {
     }
 
     private func type(_ text: String) {
-        guard !text.isEmpty else { return }
+        guard driving, !text.isEmpty else { return }
         flush()
         if live?.text(text: text) != true { missed() }
     }
+
+    // MARK: Secure typing
+
+    override func accessibilityPerformPress() -> Bool {
+        clickedIn()
+        return true
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        focused = true
+        guardKeys()
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        focused = false
+        guardKeys()
+        return true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        let center = NotificationCenter.default
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            center.removeObserver(self, name: name, object: nil)
+            if let window { center.addObserver(self, selector: #selector(guardKeys), name: name, object: window) }
+        }
+        guardKeys()
+    }
+
+    @objc private func guardKeys() { secure.on = driving && focused && window?.isKeyWindow == true }
 
     private func discardComposed() {
         guard hasMarkedText() else { return }
@@ -276,6 +342,34 @@ extension HubTabView: @preconcurrency NSTextInputClient {
     }
 }
 
+/// A page may ask for a password, so other programs can't read the keys while they go to one.
+@MainActor
+final class SecureTyping {
+    var on = false {
+        didSet {
+            guard on != oldValue else { return }
+            _ = on ? EnableSecureEventInput() : DisableSecureEventInput()
+        }
+    }
+}
+
+/// A frame from the hub: a JPEG of a screen's size, and nothing else the system could open.
+enum Picture {
+    private static let sideMax = 8192
+    private static let pixelsMax = 40_000_000
+
+    static func decode(_ data: Data) -> CGImage? {
+        guard data.starts(with: [0xFF, 0xD8, 0xFF]),
+            let source = CGImageSourceCreateWithData(data as CFData, nil),
+            CGImageSourceGetType(source) as String? == UTType.jpeg.identifier,
+            let about = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+            let width = about[kCGImagePropertyPixelWidth] as? Int, let height = about[kCGImagePropertyPixelHeight] as? Int,
+            (1...sideMax).contains(width), (1...sideMax).contains(height), width * height <= pixelsMax
+        else { return nil }
+        return CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+    }
+}
+
 /// Carries events from the link's threads to the view. Only the newest picture waits, so a slow Mac skips frames.
 private final class Mailbox: LiveObserver, @unchecked Sendable {
     @MainActor weak var view: HubTabView?
@@ -291,9 +385,7 @@ private final class Mailbox: LiveObserver, @unchecked Sendable {
     }
 
     func frame(jpeg: Data) {
-        guard let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
-            let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
-        else { return }
+        guard let image = Picture.decode(jpeg) else { return }
         let alone = lock.withLock {
             let alone = newest == nil && !closed
             if !closed { newest = image }
@@ -311,6 +403,7 @@ private final class Mailbox: LiveObserver, @unchecked Sendable {
 
     func link(link: Link) { post { $0.link(link) } }
     func health(health: Health) { post { $0.health(health) } }
+    func moved(address: Address) { post { $0.moved(address) } }
     func refused(reason: String) { post { $0.note(reason) } }
     /// The hub's list says who drives and why; a change there is asked for at once.
     func drive(state: Drive) { post { _ in NotificationCenter.default.post(name: .tabDriveChanged, object: nil) } }

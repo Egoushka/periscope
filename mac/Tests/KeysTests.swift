@@ -29,6 +29,8 @@ final class KeysTests: XCTestCase {
         XCTAssertEqual(act(7, "x", .control), .noCopy)
         XCTAssertEqual(act(12, "q", .command), .app)
         XCTAssertEqual(act(13, "w", .command), .app)
+        XCTAssertEqual(act(36, "\r", .command), .key("Control+Enter"))
+        XCTAssertEqual(act(36, "\r", [.command, .shift]), .app, "Hand Back")
     }
 }
 

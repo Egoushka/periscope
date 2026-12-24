@@ -34,6 +34,10 @@ targets:
         SWIFT_INCLUDE_PATHS: $(SRCROOT)/Generated/ffi
         LIBRARY_SEARCH_PATHS: $(SRCROOT)/Generated
         OTHER_LDFLAGS: -lperiscope_mac -framework Security -framework SystemConfiguration -framework CoreFoundation
+      configs:
+        Release:
+          # Xcode adds get-task-allow to every build it does not archive, and that opens the app's memory to other programs.
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: 'NO'
   PeriscopeTests:
     type: bundle.unit-test
     platform: macOS

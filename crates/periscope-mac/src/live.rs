@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
-use crate::hub::{Drive, Hub, HubError, check};
+use crate::hub::{Address, Drive, Hub, HubError, check};
 use crate::runtime;
 
 const CONNECT: Duration = Duration::from_secs(10);
@@ -49,8 +49,10 @@ pub enum Link {
 #[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
 pub struct Health {
     pub round_trip_ms: u32,
-    /// From the last input sent to the next frame that arrived.
+    /// From the last click, key or text sent to the next frame that arrived, whatever that frame shows.
     pub input_to_frame_ms: Option<u32>,
+    /// Frames that arrived in the last whole second. A page that does not move sends none.
+    pub frames_per_second: u32,
 }
 
 /// Called on a background thread.
@@ -60,6 +62,8 @@ pub trait LiveObserver: Send + Sync {
     fn frame(&self, jpeg: Vec<u8>);
     fn link(&self, link: Link);
     fn drive(&self, state: Drive);
+    /// The page is somewhere else now. All parts are empty when the hub could not tell where.
+    fn moved(&self, address: Address);
     fn health(&self, health: Health);
     /// The hub did not deliver an input event.
     fn refused(&self, reason: String);
@@ -184,6 +188,7 @@ async fn connect(
     let mut pinged: Option<Instant> = None;
     let mut acted: Option<Instant> = None;
     let mut input_to_frame_ms = None;
+    let mut frames = Rate::new(Instant::now());
     loop {
         tokio::select! {
             m = ws.next() => match m {
@@ -191,6 +196,7 @@ async fn connect(
                     if let Some(t) = acted.take() {
                         input_to_frame_ms = Some(millis(t));
                     }
+                    frames.add(Instant::now());
                     seen.frame(jpeg.to_vec());
                 }
                 Some(Ok(Message::Text(t))) => match LiveMessage::parse(&t) {
@@ -202,17 +208,26 @@ async fn connect(
                         }
                     }
                     LiveMessage::Rejected(why) => seen.refused(why),
-                    LiveMessage::Url(_) | LiveMessage::Other => {}
+                    LiveMessage::Url(url) => seen.moved(Address::of(&url)),
+                    LiveMessage::Other => {}
                 },
                 Some(Ok(Message::Pong(_))) => if let Some(t) = pinged.take() {
-                    seen.health(Health { round_trip_ms: millis(t), input_to_frame_ms });
+                    seen.health(Health {
+                        round_trip_ms: millis(t),
+                        input_to_frame_ms,
+                        frames_per_second: frames.last_second(Instant::now()),
+                    });
                 },
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
                 Some(Ok(_)) => {}
             },
             ev = input.recv() => {
-                let text = serde_json::to_string(&ev?).ok()?;
-                acted.get_or_insert_with(Instant::now);
+                let ev = ev?;
+                let text = serde_json::to_string(&ev).ok()?;
+                // A move or a scroll comes many times a second and would hide how long a click takes.
+                if !matches!(ev.kind.as_str(), "move" | "scroll") {
+                    acted = Some(Instant::now());
+                }
                 if ws.send(Message::text(text)).await.is_err() {
                     return None;
                 }
@@ -231,6 +246,56 @@ async fn connect(
     }
 }
 
+/// Frames of the current second and of the one before it.
+struct Rate {
+    from: Instant,
+    now: u32,
+    before: u32,
+}
+
+impl Rate {
+    fn new(at: Instant) -> Self {
+        Rate { from: at, now: 0, before: 0 }
+    }
+
+    fn turn(&mut self, at: Instant) {
+        let past = at.duration_since(self.from).as_secs();
+        if past > 0 {
+            self.before = if past == 1 { self.now } else { 0 };
+            self.now = 0;
+            self.from += Duration::from_secs(past);
+        }
+    }
+
+    fn add(&mut self, at: Instant) {
+        self.turn(at);
+        self.now += 1;
+    }
+
+    fn last_second(&mut self, at: Instant) -> u32 {
+        self.turn(at);
+        self.before
+    }
+}
+
 fn millis(since: Instant) -> u32 {
     since.elapsed().as_millis().try_into().unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_are_counted_by_the_whole_second() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut r = Rate::new(start);
+        for ms in [0, 300, 999, 1000, 1500] {
+            r.add(at(ms));
+        }
+        assert_eq!(r.last_second(at(1900)), 3);
+        assert_eq!(r.last_second(at(2100)), 2);
+        assert_eq!(r.last_second(at(9000)), 0, "a page that stands still");
+    }
 }

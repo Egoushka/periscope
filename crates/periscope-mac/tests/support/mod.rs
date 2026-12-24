@@ -225,7 +225,6 @@ impl FakeHub {
         };
         let probe = std::net::TcpListener::bind(("127.0.0.1", port)).expect("port");
         let addr = probe.local_addr().unwrap();
-        drop(probe);
         let hub = FakeHub {
             state,
             pages,
@@ -233,7 +232,7 @@ impl FakeHub {
             server: Mutex::new(None),
             _dir: dir,
         };
-        hub.up();
+        hub.listen(probe);
         hub
     }
 
@@ -245,30 +244,36 @@ impl FakeHub {
         self.pages.lock().unwrap()[i].clone()
     }
 
+    /// The page follows a link: another address, the same picture.
+    pub fn go(&self, i: usize, url: &str) {
+        self.page(i).seen.lock().unwrap().url = url.into();
+    }
+
     pub fn seen(&self, i: usize) -> Seen {
         self.page(i).seen.lock().unwrap().clone()
     }
 
     pub fn up(&self) {
-        let mut server = self.server.lock().unwrap();
-        if server.is_some() {
-            return;
+        if self.server.lock().unwrap().is_none() {
+            // Bound before `up` returns, so the next request reaches it.
+            self.listen(std::net::TcpListener::bind(self.addr).expect("port is still free"));
         }
+    }
+
+    fn listen(&self, socket: std::net::TcpListener) {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .unwrap();
-        // Bound before `up` returns, so the next request reaches it.
+        socket.set_nonblocking(true).unwrap();
         let listener = {
             let _in = rt.enter();
-            let s = std::net::TcpListener::bind(self.addr).expect("port is still free");
-            s.set_nonblocking(true).unwrap();
-            tokio::net::TcpListener::from_std(s).unwrap()
+            tokio::net::TcpListener::from_std(socket).unwrap()
         };
         let app = router(self.state.clone());
         rt.spawn(async move { axum::serve(listener, app).await });
-        *server = Some(rt);
+        *self.server.lock().unwrap() = Some(rt);
     }
 
     /// Every connection breaks at once.

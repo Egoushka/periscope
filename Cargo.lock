@@ -2138,6 +2138,7 @@ dependencies = [
 name = "periscope-core"
 version = "0.1.1"
 dependencies = [
+ "psl",
  "serde",
  "serde_json",
  "url",

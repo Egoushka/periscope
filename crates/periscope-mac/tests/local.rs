@@ -71,10 +71,15 @@ async fn an_open_folder_is_closed_and_a_link_or_a_file_is_refused() {
 
     let link = tmp.path().join("link");
     std::os::unix::fs::symlink(&open, &link).unwrap();
-    assert!(matches!(
-        LocalControl::start(link.display().to_string()).await,
-        Err(LocalError::NotPrivate(_))
-    ));
+    for end in ["", "/", "//", "/."] {
+        assert!(
+            matches!(
+                LocalControl::start(format!("{}{end}", link.display())).await,
+                Err(LocalError::NotPrivate(_))
+            ),
+            "{end:?}"
+        );
+    }
 
     std::fs::write(open.join("control.sock"), "keep me").unwrap();
     assert!(LocalControl::start(open.display().to_string()).await.is_err());

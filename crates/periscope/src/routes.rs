@@ -10,6 +10,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 use tower_http::services::{ServeDir, ServeFile};
@@ -713,7 +714,13 @@ async fn live(
     Ok(ws.on_upgrade(move |sock| live_socket(st, c, id, sock, signin, ended, off)))
 }
 
+/// How often the live socket asks a page where it is, and how long the page has to say it.
+const ADDRESS_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+const ADDRESS_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Frames and events out; input in, honoured only while the person drives.
+/// The page's address goes out when it changes, and as an empty one when the page does not say it: a window that shows
+/// the picture must not name the page that was there before.
 /// A cookie sign-in that ends (logout or expiry) closes its socket, and no input is delivered after.
 async fn live_socket(
     st: AppState,
@@ -756,8 +763,25 @@ async fn live_socket(
         return;
     }
     let mut frames = true;
+    // Yields on a change only: each event of this loop drops a wait for a frame, and with it a screencast that is starting.
+    let addresses = futures_util::stream::unfold((page.clone(), None), |(page, told)| async move {
+        loop {
+            if told.is_some() {
+                tokio::time::sleep(ADDRESS_EVERY).await;
+            }
+            let url = tokio::time::timeout(ADDRESS_WITHIN, page.url()).await;
+            let url = url.ok().and_then(Result::ok).unwrap_or_default();
+            if told.as_ref() != Some(&url) {
+                return Some((url.clone(), (page, Some(url))));
+            }
+        }
+    });
+    tokio::pin!(addresses);
     loop {
         tokio::select! {
+            Some(url) = addresses.next() => {
+                if sock.send(Message::Text(json!({"type": "url", "url": url}).to_string().into())).await.is_err() { return; }
+            }
             _ = &mut expired => return,
             gone = ended.recv() => match gone {
                 Ok(g) if cookie.as_deref() == Some(g.as_str()) => return,

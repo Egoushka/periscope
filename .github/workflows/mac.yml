@@ -4,11 +4,15 @@ name: mac
 # the standard macOS runner is free; a larger runner is billed even here, so do not switch to one.
 on:
   pull_request:
-    paths:
+    paths: &paths
       - 'mac/**'
       - 'crates/**'
       - 'Cargo.*'
       - '.github/workflows/mac.yml'
+  # A change can land without a pull request.
+  push:
+    branches: [main]
+    paths: *paths
 
 permissions:
   contents: read
@@ -20,6 +24,8 @@ concurrency:
 env:
   RUST_VERSION: '1.100.1'
   CARGO_TERM_COLOR: never
+  XCODEGEN_VERSION: '2.49.1'
+  XCODEGEN_SHA256: 85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
 
 defaults:
   run:
@@ -37,7 +43,11 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
-          command -v xcodegen >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          echo "$XCODEGEN_SHA256  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/xcodegen/bin:$PATH"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
           sw_vers; xcodebuild -version; xcodegen --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -93,4 +103,13 @@ jobs:
           scripts/app.sh
           du -sh build/Periscope.app
           codesign -dv build/Periscope.app 2>&1 | grep -E 'Identifier|Signature|flags'
+          codesign -d --entitlements - build/Periscope.app
           otool -L build/Periscope.app/Contents/MacOS/Periscope | head -40
+      # The debug build has the entitlement, so a check that passes on it checks nothing.
+      - name: The release build is closed to other programs
+        working-directory: mac
+        run: |
+          scripts/closed.sh build/Periscope.app
+          if scripts/closed.sh build/derived/Build/Products/Debug/Periscope.app; then
+            echo "the check does not see get-task-allow"; exit 1
+          fi

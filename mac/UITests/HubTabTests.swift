@@ -155,6 +155,66 @@ final class HubTabTests: XCTestCase {
         XCTAssertFalse(address.exists)
     }
 
+    /// Runs last: it leaves the hub's first tab as it found it, but the page has more text.
+    func testTheNextTabGetsNoKeysAndHandBackSendsNone() throws {
+        func seen() throws -> Seen { try JSONDecoder().decode(Seen.self, from: ask("seen")) }
+        app.launch()
+        let address = app.textFields["hub-address"]
+        XCTAssertTrue(address.waitForExistence(timeout: 20))
+        address.click()
+        address.typeText(hub)
+        app.secureTextFields["hub-token"].click()
+        app.secureTextFields["hub-token"].typeText(token)
+        app.buttons["connect"].click()
+        wait(text("bar-title"), says: "An agent is driving")
+        app.buttons["take-over"].click()
+        wait(text("bar-title"), says: "You have control")
+
+        // A second tab, on a long host without https, taken over too.
+        try ask("open", "POST")
+        let titles = app.staticTexts.matching(identifier: "tab-title")
+        XCTAssertTrue(titles.element(boundBy: 3).waitForExistence(timeout: 15))
+        titles.element(boundBy: 3).click()
+        wait(text("address-scheme"), says: "http://")
+        wait(text("address-host"), says: "tram-cards.example")
+        wait(text("bar-title"), says: "An agent is driving")
+        app.buttons["take-over"].click()
+        wait(text("bar-title"), says: "You have control")
+        XCTAssertFalse(app.debugDescription.contains("s3cret-cart"), "a query is not shown")
+        shot("a-long-host")
+
+        // The page goes elsewhere, with no new picture.
+        try ask("go", "POST")
+        wait(text("address-host"), says: "library.example", 2)
+        XCTAssertFalse(text("address-scheme").exists)
+
+        // It closes under the person's hands; the first tab is theirs too, and must not get the rest of the word.
+        let before = try seen()
+        try ask("close", "POST")
+        wait(text("address-host"), says: "kavarnia.example")
+        wait(text("bar-detail"), says: "Click the page")
+        shot("b-next-tab-waits")
+        for k in ["l", "e", "a", "k"] { app.typeKey(k, modifierFlags: []) }
+        app.typeKey(.return, modifierFlags: [])
+        Thread.sleep(forTimeInterval: 1)
+        XCTAssertEqual(try seen().keys, before.keys)
+        XCTAssertEqual(try seen().typed, before.typed)
+
+        // The first click chooses the page and is not sent; from then on it is as before.
+        page(100, 296).click()
+        wait(text("bar-detail"), says: "The agent waits")
+        XCTAssertEqual(try seen().clicks.count, before.clicks.count)
+        page(100, 296).click()
+        try eventually("click in the field") { $0.clicks.count == before.clicks.count + 1 }
+        app.typeText("ok")
+        try eventually("typed text") { $0.typed == before.typed + "ok" }
+
+        app.typeKey(.return, modifierFlags: [.command, .shift])
+        wait(text("bar-title"), says: "An agent is driving")
+        shot("c-handed-back")
+        XCTAssertEqual(try seen().keys, before.keys, "Hand Back sent a key to the page")
+    }
+
     func testDark() throws {
         app.launchEnvironment["PERISCOPE_APPEARANCE"] = "dark"
         app.launch()

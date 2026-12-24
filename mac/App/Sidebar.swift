@@ -5,6 +5,7 @@ final class Sidebar: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private let store: Store
     private let pill = Box(fill: Palette.winWell, radius: 10)
     private let place = Chip(icon: "server", id: "hub-chip")
+    private let scheme = label("", Size.body, .medium, Palette.bad11)
     private let host = label("", Size.body, .medium, Palette.winText)
     private let path = FadeLabel(Size.body, .regular, Palette.winMuted)
     private let header = label("", Size.body, .semibold, Palette.winText)
@@ -13,6 +14,9 @@ final class Sidebar: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private let footer = Chip(icon: "bot", id: "hub-state")
     private var shown: [HubSession] = []
     private var shownOffline = false
+    private var pillHeight: NSLayoutConstraint!
+    /// The pill's width inside its margins.
+    private static let lineWidth: CGFloat = 280 - 12 - 4 - 12 - 8
 
     init(store: Store) {
         self.store = store
@@ -20,11 +24,14 @@ final class Sidebar: NSView, NSTableViewDataSource, NSTableViewDelegate {
         super.init(frame: .zero)
 
         host.setAccessibilityIdentifier("address-host")
-        host.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        scheme.setAccessibilityIdentifier("address-scheme")
+        for l in [scheme, host] { l.setContentCompressionResistancePriority(.required, for: .horizontal) }
+        scheme.setContentHuggingPriority(.required, for: .horizontal)
         path.text.setAccessibilityIdentifier("address-path")
         path.setContentHuggingPriority(.defaultLow, for: .horizontal)
         place.pin(height: 24)
-        let line = stack(.horizontal, 8, [place, host, path])
+        let line = stack(.horizontal, 8, [place, scheme, host, path])
+        line.setCustomSpacing(0, after: scheme)
         line.setCustomSpacing(4, after: host)
         pill.add(line) {
             [
@@ -56,12 +63,13 @@ final class Sidebar: NSView, NSTableViewDataSource, NSTableViewDelegate {
         footer.pin(height: 32)
         footer.radius = 8
 
+        pillHeight = pill.heightAnchor.constraint(equalToConstant: 40)
         add(pill) {
             [
                 $0.topAnchor.constraint(equalTo: topAnchor, constant: 48),
                 $0.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
                 $0.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
-                $0.heightAnchor.constraint(equalToConstant: 40),
+                pillHeight,
             ]
         }
         add(headerRow) {
@@ -97,8 +105,8 @@ final class Sidebar: NSView, NSTableViewDataSource, NSTableViewDelegate {
         place.show(
             store.hubName, icon: offline ? "cloud-off" : "server", ink: offline ? Palette.bad11 : Palette.winText,
             fill: offline ? Palette.bad3 : Palette.winSel)
-        host.stringValue = store.tab?.host ?? ""
-        path.string = store.tab?.path ?? ""
+        // Out of reach, nobody knows where the page is now.
+        show(offline ? nil : store.tab?.address)
         if offline {
             footer.show("Offline", icon: "cloud-off", ink: Palette.bad11, fill: Palette.bad3)
         } else {
@@ -120,6 +128,44 @@ final class Sidebar: NSView, NSTableViewDataSource, NSTableViewDelegate {
         }
         let row = shown.firstIndex { $0.id == store.selected }
         if let row, table.selectedRow != row { table.selectRowIndexes([row], byExtendingSelection: false) }
+    }
+
+    /// The registrable domain is always there in full: first the front of the host goes, then the hub's name, which the
+    /// header repeats, and at last the pill grows.
+    private func show(_ address: Address?) {
+        let address = address ?? Address(scheme: "", sub: "", site: "", path: "")
+        let whole = address.sub + address.site
+        scheme.stringValue = address.scheme
+        scheme.isHidden = address.scheme.isEmpty
+        host.toolTip = address.scheme + whole
+        host.setAccessibilityHelp(address.scheme + whole)
+
+        host.maximumNumberOfLines = 1
+        host.cell?.wraps = false
+        host.lineBreakMode = .byTruncatingHead
+        host.preferredMaxLayoutWidth = 0
+        let room = Self.lineWidth - (scheme.isHidden ? 0 : scheme.intrinsicContentSize.width)
+        func fit(_ room: CGFloat) -> String? {
+            HostFit.text(address) {
+                host.stringValue = $0
+                return host.intrinsicContentSize.width <= room
+            }
+        }
+        let beside = fit(room - place.fittingSize.width - 12)
+        place.isHidden = beside == nil
+        if let text = beside ?? fit(room) {
+            host.stringValue = text
+            pillHeight.constant = 40
+        } else {
+            host.stringValue = (address.sub.isEmpty ? "" : "…") + address.site
+            host.maximumNumberOfLines = 0
+            host.cell?.wraps = true
+            host.lineBreakMode = .byCharWrapping
+            host.preferredMaxLayoutWidth = room
+            pillHeight.constant = host.intrinsicContentSize.height + 20
+        }
+        path.string = address.path
+        path.isHidden = host.stringValue != whole || place.isHidden
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { shown.count }

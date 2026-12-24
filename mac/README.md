@@ -31,5 +31,15 @@ The `mac` workflow runs the same and keeps the UI test's screenshots.
 
 ## Sign-in
 
-The hub's address and its owner token, kept as one keychain item named `Periscope hub`. The address must be `https`, except on this Mac itself. An agent's token is refused, because it can't take a tab over.
+**This version keeps the hub's owner token on the Mac. That is a stopgap for development, not what the spec asks for (4.4, a key for each device), and the app does not go on anybody's Mac before the device key is in.** The plan and the hub endpoints it needs are in [`docs/specs/2026-12-24-device-key.md`](../docs/specs/2026-12-24-device-key.md).
+
+The hub's address and its owner token are one keychain item named `Periscope hub`. The address must be `https`, except on this Mac itself. An agent's token is refused, because it can't take a tab over.
 An ad hoc signature changes with every build, so macOS asks once per build whether the new app may read that item.
+
+## What goes to the page
+
+- Input goes to a page only after you took it over in this window or clicked into it. When the window changes to another tab, or the tab closes, the next page gets nothing until you click it; that click only chooses the page.
+- The app's own shortcuts never reach a page. `Command` with a letter that means something in a text (`A`, `B`, `F`, `I`, `K`, `U`, `Y`, `Z`) goes to the page as `Control`.
+- While a page has your keys, macOS keeps other programs from reading them (secure event input). Text expanders pause for that time.
+- The address shows the scheme when it is not `https`, and always the whole registrable domain. It is empty when the hub can't say where the page is.
+- The bar's tooltip gives the link's round trip, the time from your last click or key to the next picture, and the pictures in the last second. The next picture may show something else that moved.

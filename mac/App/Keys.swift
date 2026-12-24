@@ -25,12 +25,15 @@ enum Keys {
     static func action(code: UInt16, letter: String, flags: NSEvent.ModifierFlags) -> KeyAction {
         let shift = flags.contains(.shift) ? "Shift+" : ""
         if flags.contains(.command) {
+            // Command with Control or Option is the Mac's own, such as Enter Full Screen.
+            if flags.contains(.control) || flags.contains(.option) { return .app }
             switch code {
             case 123: return .key(shift + "Home")
             case 124: return .key(shift + "End")
             case 126: return .key("Control+" + shift + "Home")
             case 125: return .key("Control+" + shift + "End")
-            case 36: return .key("Control+Enter")
+            // With Shift it is Hand Back.
+            case 36: return shift.isEmpty ? .key("Control+Enter") : .app
             default: break
             }
             switch letter {
