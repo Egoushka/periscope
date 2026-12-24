@@ -546,6 +546,11 @@ fn origin_key(u: &Url) -> String {
     format!("{scheme}://{host}:{port}")
 }
 
+fn drop_userinfo(u: &mut Url) {
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+}
+
 fn valid_token(s: &str) -> bool {
     !s.is_empty()
         && s.bytes().all(|b| {
@@ -1001,10 +1006,13 @@ impl Kernel {
                     });
                 }
             }
-            if let Some(md_url) = alternate {
+            if let Some(mut md_url) = alternate {
                 // Only forward caller headers and credentials when the alternate is the same origin;
                 // a cross-origin markdown copy is fetched unauthenticated under the same policy checks.
                 let same_origin = origin_key(&md_url) == origin_key(&raw.final_url);
+                if !same_origin {
+                    drop_userinfo(&mut md_url);
+                }
                 let alt_cred = credential.filter(|c| c.matches(&md_url));
                 let alt_headers: Vec<(String, String)> = if same_origin {
                     outgoing_headers
@@ -1190,7 +1198,7 @@ impl Kernel {
             let resp = builder.send().await.map_err(map_reqwest)?;
             for value in resp.headers().get_all(SET_COOKIE).iter() {
                 if let Ok(text) = value.to_str() {
-                    if let Some(cookie) = parse_set_cookie_header(text, &current_url) {
+                    if let Some(cookie) = parse_set_cookie_header(text, &current_url, &jar) {
                         upsert_cookie(&mut jar, &cookie);
                         upsert_cookie(&mut set_cookies, &cookie);
                     }
@@ -1226,6 +1234,15 @@ impl Kernel {
                 }
                 let mut next = next;
                 next.set_fragment(None);
+                if origin_key(&next) != origin_key(&current_url) {
+                    // The jar decides again which cookies the next origin gets; nothing else that signs in goes along.
+                    drop_userinfo(&mut next);
+                    current_headers.retain(|(n, _)| {
+                        !["authorization", "proxy-authorization", "cookie"]
+                            .iter()
+                            .any(|h| n.eq_ignore_ascii_case(h))
+                    });
+                }
                 if status.as_u16() == 303
                     || ((status.as_u16() == 301 || status.as_u16() == 302)
                         && current_method == "POST")
@@ -1347,7 +1364,11 @@ fn default_cookie_path(path: &str) -> String {
 
 /// Parse one `Set-Cookie` value in the context of the URL that answered. Values that are not
 /// valid cookies, or whose domain does not match the answer host, are ignored.
-pub fn parse_set_cookie_header(raw: &str, request_url: &Url) -> Option<Cookie> {
+///
+/// There is no public-suffix list here, so a `Domain` cannot be told from one like `co.uk`: the cookie stays with
+/// the host that set it. The exception is a domain `jar` already holds a cookie for: the browser that accepted that
+/// one has the list, and a sign-in it holds must be refreshed or removed in place, not shadowed by a second cookie.
+pub fn parse_set_cookie_header(raw: &str, request_url: &Url, jar: &[Cookie]) -> Option<Cookie> {
     let valid = |s: &str| {
         !s.bytes()
             .any(|b| b == 0 || b == b'\r' || b == b'\n' || b == b';' || b == 0x7f)
@@ -1363,6 +1384,7 @@ pub fn parse_set_cookie_header(raw: &str, request_url: &Url) -> Option<Cookie> {
     let host = request_url
         .host_str()?
         .trim_matches(['[', ']'])
+        .trim_end_matches('.')
         .to_ascii_lowercase();
     let mut domain = host.clone();
     let mut path: Option<String> = None;
@@ -1386,13 +1408,15 @@ pub fn parse_set_cookie_header(raw: &str, request_url: &Url) -> Option<Cookie> {
                     .trim_start_matches('.')
                     .trim_end_matches('.')
                     .to_ascii_lowercase();
-                if d.is_empty() || !(host == d || host.ends_with(&format!(".{d}"))) {
+                let wide = format!(".{d}");
+                let single_label = !d.contains('.') && host != d;
+                if d.is_empty() || single_label || !(host == d || host.ends_with(&wide)) {
                     return None;
                 }
-                domain = if val.starts_with('.') {
-                    format!(".{d}")
+                domain = if jar.iter().any(|c| c.domain.eq_ignore_ascii_case(&wide)) {
+                    wide
                 } else {
-                    d
+                    host.clone()
                 };
             }
             "path" if val.starts_with('/') => path = Some(val.to_string()),
@@ -3149,6 +3173,90 @@ mod tests {
             assert_eq!(dials.swap(0, std::sync::atomic::Ordering::SeqCst), dialled, "exempt {exempt:?}: {e}");
             assert_eq!(e.to_string().contains("non-public address"), dialled == 0, "{e}");
         }
+    }
+
+    /// Answers every request with `reply` and keeps each request head, in lower case.
+    async fn canned(reply: String) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = heads.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(s.read_u8().await.unwrap());
+                }
+                seen.lock().unwrap().push(String::from_utf8(head).unwrap().to_ascii_lowercase());
+                let end = "Content-Length: 0\r\nConnection: close\r\n\r\n";
+                s.write_all(format!("HTTP/1.1 {reply}{end}").as_bytes()).await.unwrap();
+            }
+        });
+        (port, heads)
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_origin_carries_no_sign_in() {
+        let guard = NetGuard::default().with_exempt("a.evil.test, b.evil.test, victim.test");
+        let k = Kernel::with_resolver(guard, loopback_dns().await);
+        let limits = RequestLimits::default();
+        let (last, got) = canned("200 OK\r\n".into()).await;
+        for next in ["victim.test", "b.evil.test"] {
+            let (first, _) = canned(format!(
+                "302 Found\r\nLocation: http://u:pw@{next}:{last}/x\r\nSet-Cookie: own=1\r\n\
+                 Set-Cookie: tld=1; Domain=test\r\nSet-Cookie: wide=1; Domain=evil.test\r\n"
+            ))
+            .await;
+            let url = Url::parse(&format!("http://a.evil.test:{first}/")).unwrap();
+            k.fetch_page(url.clone(), "t", &limits).await.unwrap();
+            let headers = [
+                ("authorization".to_string(), "Bearer secret".to_string()),
+                ("cookie".to_string(), "typed=1".to_string()),
+                ("x-kept".to_string(), "1".to_string()),
+            ];
+            let scope = RequestScope::default();
+            k.fetch_raw(url, "GET", None, &headers, &scope, None, None, &limits).await.unwrap();
+            let heads = std::mem::take(&mut *got.lock().unwrap());
+            assert_eq!(heads.len(), 2);
+            for h in &heads {
+                assert!(!h.contains("authorization:") && !h.contains("cookie:"), "{next} got {h}");
+            }
+            assert!(heads[1].contains("x-kept: 1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_inside_one_origin_keeps_the_sign_in() {
+        let k = Kernel::with_resolver(NetGuard::default().with_exempt("a.evil.test"), loopback_dns().await);
+        let (port, got) = canned("302 Found\r\nLocation: /next\r\nSet-Cookie: own=1\r\n".into()).await;
+        let url = Url::parse(&format!("http://a.evil.test:{port}/")).unwrap();
+        let headers = [("authorization".to_string(), "Bearer secret".to_string())];
+        let limits = RequestLimits { max_redirects: 1, ..Default::default() };
+        let scope = RequestScope::default();
+        let r = k.fetch_raw(url, "GET", None, &headers, &scope, None, None, &limits).await;
+        assert!(matches!(r, Err(RequestError::TooManyRedirects(1))));
+        let heads = got.lock().unwrap();
+        assert!(heads[1].contains("authorization: bearer secret") && heads[1].contains("cookie: own=1"), "{heads:?}");
+    }
+
+    #[test]
+    fn a_set_cookie_domain_never_widens_past_the_host_unless_the_browser_already_did() {
+        let url = Url::parse("https://a.shop.co.uk/x").unwrap();
+        let parse = |raw: &str, jar: &[Cookie]| parse_set_cookie_header(raw, &url, jar).map(|c| c.domain);
+        for d in ["com", "uk", ".uk", "other.co.uk", "b.shop.co.uk"] {
+            assert_eq!(parse(&format!("s=1; Domain={d}"), &[]), None, "{d}");
+        }
+        for raw in ["s=1", "s=1; Domain=co.uk", "s=1; Domain=.shop.co.uk", "s=1; Domain=a.shop.co.uk"] {
+            assert_eq!(parse(raw, &[]).as_deref(), Some("a.shop.co.uk"), "{raw}");
+        }
+        let jar = [cookie("s", "old", ".shop.co.uk")];
+        assert_eq!(parse("s=1; Domain=shop.co.uk", &jar).as_deref(), Some(".shop.co.uk"));
+        assert_eq!(parse("s=1; Domain=co.uk", &jar).as_deref(), Some("a.shop.co.uk"));
+        assert_eq!(parse("s=1", &jar).as_deref(), Some("a.shop.co.uk"));
+        let local = Url::parse("http://localhost/").unwrap();
+        let c = parse_set_cookie_header("s=1; Domain=localhost", &local, &[]).unwrap();
+        assert_eq!(c.domain, "localhost");
     }
 
     #[tokio::test]
