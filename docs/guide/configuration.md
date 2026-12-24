@@ -118,6 +118,7 @@ It exits 0 when `GET /healthz` on `PERISCOPE_LISTEN` answers 200, and 1 otherwis
 | `PERISCOPE_IMAGE` | `ghcr.io/egoushka/periscope:latest` | Control plane image. |
 | `PERISCOPE_SESSION_IMAGE` | `ghcr.io/egoushka/periscope-session:latest` | Engine image. |
 | `PERISCOPE_SHM_SIZE` | `512m` | `/dev/shm` size of each engine container, for browser IPC. It is not a memory cap. |
+| `PERISCOPE_SCRATCH_SIZE` | `1g` | Size of the `/tmp` tmpfs of each engine container. It is memory. Downloads in quarantine may take half of it, at most 1 GiB. |
 
 ## Sign in behind a proxy
 

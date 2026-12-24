@@ -9,6 +9,7 @@ use futures_util::stream::BoxStream;
 use futures_util::{SinkExt, StreamExt};
 use periscope::adapter::Connector;
 use periscope::auth::Auth;
+use periscope::netpolicy::NetPolicy;
 use periscope::driver_seam::{ContextHost, DriverResult, InputEvent, PageDriver};
 use periscope::manager::Manager;
 use periscope::profiles::{ProfileStore, generate_key};
@@ -59,6 +60,19 @@ impl PageDriver for FakePage {
     async fn screenshot_png(&self) -> DriverResult<Vec<u8>> {
         Ok(vec![0x89, b'P', b'N', b'G'])
     }
+    async fn downloads(&self) -> DriverResult<Vec<periscope::driver_seam::Download>> {
+        Ok(vec![periscope::driver_seam::Download {
+            id: "f1".into(),
+            name: "../a\"b\r\nX-Evil: 1.html".into(),
+            size: 4,
+            sha256: "cd34".into(),
+        }])
+    }
+    async fn download_content(&self, id: &str) -> DriverResult<periscope::driver_seam::ByteStream> {
+        assert_eq!(id, "f1", "only a listed file is asked for");
+        let bytes = axum::body::Bytes::from_static(b"<b>x");
+        Ok(Box::pin(futures_util::stream::iter([Ok(bytes)])))
+    }
     async fn js_exception_count(&self) -> DriverResult<u32> {
         Ok(0)
     }
@@ -93,7 +107,7 @@ struct FakeHost {
 
 #[async_trait]
 impl ContextHost for FakeHost {
-    async fn new_page(&self, _: Option<&StorageState>) -> DriverResult<Box<dyn PageDriver>> {
+    async fn new_page(&self, _: Option<&StorageState>, _net: &NetPolicy) -> DriverResult<Box<dyn PageDriver>> {
         Ok(Box::new(FakePage(self.shared.clone())))
     }
     async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)> {
@@ -1009,6 +1023,30 @@ async fn login_with(st: &AppState, token: &str) -> (StatusCode, Option<String>, 
         .as_ref()
         .map(|c| c.split(';').next().unwrap().to_string());
     (s, pair, sc)
+}
+
+/// A5: a bearer token is what agents hold, so none fetches a download; the signed-in person gets a plain attachment.
+#[tokio::test]
+async fn only_a_signed_in_person_fetches_a_download() {
+    let r = chromium();
+    let st = with_auth(&r, base_auth());
+    let (_, v) = json(&st, "POST", "/api/sessions", Some(OWNER), Some(open_body("act"))).await;
+    let list = format!("/api/sessions/{}/downloads", v["id"].as_str().unwrap());
+    let file = format!("{list}/f1");
+    for uri in [&list, &file] {
+        for t in [OWNER, AGENT] {
+            assert_eq!(call(&st, "GET", uri, Some(t), None).await.0, StatusCode::FORBIDDEN, "{uri}");
+        }
+        assert_eq!(call(&st, "GET", uri, None, None).await.0, StatusCode::UNAUTHORIZED);
+    }
+    let cookie = login_with(&st, OWNER).await.1.unwrap();
+    let (s, h, body) = raw(&st, "GET", &file, &[("cookie", &cookie)], None).await;
+    assert_eq!((s, body.as_slice()), (StatusCode::OK, b"<b>x".as_slice()));
+    assert_eq!(h["content-type"], "application/octet-stream");
+    assert_eq!(h["content-disposition"], "attachment; filename=\"_a_b__X-Evil_ 1.html\"");
+    assert!(h.get("x-evil").is_none());
+    let other = format!("{list}/f2");
+    assert_eq!(raw(&st, "GET", &other, &[("cookie", &cookie)], None).await.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

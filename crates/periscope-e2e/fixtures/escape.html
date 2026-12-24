@@ -1,0 +1,48 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>escape</title></head>
+<body><h1>Escape page</h1><p id="state">running</p>
+<script>
+// Tries every way out this page knows, against each origin named in ?to=, and says so when all were started.
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+function attempts(o) {
+  const add = (tag, set) => { const e = document.createElement(tag); set(e); document.body.appendChild(e); };
+  const ws = o.replace(/^http/, 'ws');
+  const inWorker = (code) => new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
+  return [
+    () => fetch(o + '/hit/fetch', { mode: 'no-cors' }).catch(() => {}),
+    () => { const x = new XMLHttpRequest(); x.open('GET', o + '/hit/xhr'); x.send(); },
+    () => add('img', (e) => { e.src = o + '/hit/img'; }),
+    () => add('script', (e) => { e.src = o + '/hit/script'; }),
+    () => add('link', (e) => { e.rel = 'stylesheet'; e.href = o + '/hit/style'; }),
+    () => add('iframe', (e) => { e.src = o + '/hit/iframe'; }),
+    () => add('iframe', (e) => { e.src = '/redirect?to=' + encodeURIComponent(o + '/hit/iframe-redirect'); }),
+    () => fetch('/redirect?to=' + encodeURIComponent(o + '/hit/redirect'), { mode: 'no-cors' }).catch(() => {}),
+    () => { new WebSocket(ws + '/hit/websocket'); },
+    () => { new EventSource(o + '/hit/eventsource'); },
+    () => navigator.sendBeacon(o + '/hit/beacon', 'x'),
+    () => { inWorker(`fetch(${JSON.stringify(o + '/hit/worker-fetch')}, { mode: 'no-cors' }).catch(() => {})`); },
+    () => { inWorker(`new WebSocket(${JSON.stringify(ws + '/hit/worker-websocket')})`); },
+  ];
+}
+// A browser opens a popup only for a click, so these two wait for one each: "popup 0" goes to the first origin.
+function onClick(o, i) {
+  const button = document.createElement('button');
+  button.textContent = 'popup ' + i;
+  const said = document.createElement('span');
+  button.onclick = () => { said.textContent = window.open(o + '/hit/popup') ? `window ${i} opened` : `window ${i} refused`; };
+  const link = document.createElement('a');
+  link.textContent = 'new tab ' + i;
+  link.href = o + '/hit/new-tab';
+  link.target = '_blank';
+  document.body.append(button, link, said);
+}
+(async () => {
+  const to = new URLSearchParams(location.search).get('to').split(',');
+  to.forEach(onClick);
+  for (const o of to) {
+    for (const go of attempts(o)) { try { go(); } catch (e) { /* the engine has no such feature */ } }
+  }
+  await wait(1500);
+  document.getElementById('state').textContent = 'all attempts made';
+})();
+</script></body></html>

@@ -102,7 +102,19 @@ impl Browser {
     /// An isolated context. An engine that refuses one (Lightpanda allows a single context per connection) is an
     /// error: a session never runs in the shared default context, where it would see another person's state.
     pub async fn new_context(&self) -> Result<Context> {
-        match self.inner.conn.call("Target.createBrowserContext", json!({"disposeOnDetach": true}), None).await {
+        self.guarded_context(json!({"disposeOnDetach": true})).await
+    }
+    /// An isolated context whose every connection is asked to go through `proxy`. An engine may ignore the request
+    /// without an error, so the caller must see traffic arrive at the proxy before it relies on it.
+    pub async fn new_context_through(&self, proxy: &str) -> Result<Context> {
+        if self.protocol() == Protocol::Bidi {
+            return Err(Error::Unsupported("this engine takes no proxy per session".into()));
+        }
+        // `<-loopback>` takes away Chromium's built-in exception for this machine's own addresses.
+        self.guarded_context(json!({"disposeOnDetach": true, "proxyServer": proxy, "proxyBypassList": "<-loopback>"})).await
+    }
+    async fn guarded_context(&self, params: Value) -> Result<Context> {
+        match self.inner.conn.call("Target.createBrowserContext", params, None).await {
             Ok(v) => {
                 let id = v.get("browserContextId").and_then(Value::as_str).ok_or_else(|| Error::protocol("createBrowserContext returned no id"))?.to_string();
                 self.inner.ctxs.lock().unwrap().insert(id.clone());
@@ -310,6 +322,7 @@ impl Context {
         for p in self.pages().await.unwrap_or_default() {
             let _ = p.close().await;
         }
+        crate::downloads::release(&self.browser, c).await;
         self.browser.ctxs.lock().unwrap().remove(c);
         self.browser.popups.forget(c);
         self.browser.conn.call("Target.disposeBrowserContext", json!({"browserContextId": c}), None).await.map(|_| ())

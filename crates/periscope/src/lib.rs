@@ -6,6 +6,7 @@ pub mod driver_seam;
 pub mod escalation;
 pub mod fetch;
 pub mod handoff;
+pub mod lease;
 pub mod manager;
 pub mod mcp;
 pub use periscope_net::guard as netpolicy;

@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -67,11 +68,37 @@ pub struct ToolOut {
 
 type Submissions = Arc<Mutex<Vec<HashMap<String, String>>>>;
 
+/// Every request the fixture received: the host name it was asked for and the path.
+type Hits = Arc<Mutex<Vec<(String, String)>>>;
+
+/// The body of `/report.bin`, the file the download test fetches.
+pub const REPORT: &[u8] = b"quarterly report\0\x01\x02 not a program";
+
+/// One endless download being served; it ends when the engine hangs up.
+struct Slow(Arc<AtomicUsize>);
+
+impl Slow {
+    fn new(count: Arc<AtomicUsize>) -> Slow {
+        count.fetch_add(1, Ordering::SeqCst);
+        Slow(count)
+    }
+}
+
+impl Drop for Slow {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The fixture web server the engines browse to.
 pub struct Fixture {
     pub port: u16,
     pub host: String,
+    /// A second name for this same server; the shield tests leave it off the allow-list.
+    pub blocked_host: String,
     submissions: Submissions,
+    hits: Hits,
+    slow: Arc<AtomicUsize>,
 }
 
 fn escape(s: &str) -> String {
@@ -86,6 +113,10 @@ impl Fixture {
     pub async fn start() -> Fixture {
         let submissions: Submissions = Default::default();
         let sink = submissions.clone();
+        let hits: Hits = Default::default();
+        let seen = hits.clone();
+        let slow = Arc::new(AtomicUsize::new(0));
+        let serving = slow.clone();
         let app = Router::new()
             .route("/page.html", get(|| async { Html(include_str!("../fixtures/page.html")) }))
             .route("/form.html", get(|| async { Html(include_str!("../fixtures/form.html")) }))
@@ -93,6 +124,25 @@ impl Fixture {
             .route("/handoff.html", get(|| async { Html(include_str!("../fixtures/handoff.html")) }))
             .route("/app.html", get(|| async { Html(include_str!("../fixtures/app.html")) }))
             .route("/broken.html", get(|| async { Html(include_str!("../fixtures/broken.html")) }))
+            .route("/escape.html", get(|| async { Html(include_str!("../fixtures/escape.html")) }))
+            .route("/download.html", get(|| async { Html(include_str!("../fixtures/download.html")) }))
+            .route("/slow.html", get(|| async { Html(include_str!("../fixtures/slow.html")) }))
+            .route(
+                "/slow.bin",
+                get(move || async move {
+                    let endless = futures_util::stream::unfold(Slow::new(serving), |s| async {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        Some((Ok::<_, std::io::Error>("a little more"), s))
+                    });
+                    let head = [(header::CONTENT_TYPE, "application/octet-stream"), (header::CONTENT_DISPOSITION, "attachment; filename=\"slow.bin\"")];
+                    (head, axum::body::Body::from_stream(endless))
+                }),
+            )
+            .route(
+                "/report.bin",
+                get(|| async { ([(header::CONTENT_TYPE, "application/octet-stream"), (header::CONTENT_DISPOSITION, "attachment; filename=\"report.bin\"")], REPORT) }),
+            )
+            .route("/redirect", get(|Query(q): Query<HashMap<String, String>>| async move { axum::response::Redirect::temporary(q.get("to").map(String::as_str).unwrap_or("/")) }))
             .route(
                 "/submit",
                 post(move |Form(fields): Form<HashMap<String, String>>| {
@@ -115,14 +165,39 @@ impl Fixture {
                     let seen = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()).unwrap_or("none").to_string();
                     page(format!("<h1>Who am I</h1><p>seen cookie: {}</p>", escape(&seen)))
                 }),
-            );
+            )
+            // Outermost, so a request counts whether or not the path exists.
+            .layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+                seen.lock().unwrap().push((host.split(':').next().unwrap_or("").to_string(), req.uri().path().to_string()));
+                next.run(req)
+            }));
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.expect("bind the fixture server");
         let port = listener.local_addr().expect("fixture address").port();
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
         let host = std::env::var("PERISCOPE_E2E_FIXTURE_HOST").unwrap_or_else(|_| "host.docker.internal".into());
-        Fixture { port, host, submissions }
+        let blocked_host = std::env::var("PERISCOPE_E2E_BLOCKED_HOST").unwrap_or_else(|_| "blocked.docker.internal".into());
+        Fixture { port, host, blocked_host, submissions, hits, slow }
+    }
+
+    /// The `/hit/..` paths asked for under `host`, sorted, each once.
+    pub fn hits(&self, host: &str) -> Vec<String> {
+        let mut paths: Vec<String> = self.hits.lock().unwrap().iter().filter(|(h, p)| h == host && p.starts_with("/hit/")).map(|(_, p)| p.clone()).collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    /// How many endless downloads are being served now.
+    pub fn slow_downloads(&self) -> usize {
+        self.slow.load(Ordering::SeqCst)
+    }
+
+    /// How many requests of any kind named `host`.
+    pub fn requests_to(&self, host: &str) -> usize {
+        self.hits.lock().unwrap().iter().filter(|(h, _)| h == host).count()
     }
 
     /// The URL an engine uses to reach `path` on this server.
@@ -191,7 +266,7 @@ impl Rig {
         let dir = tempfile::tempdir().expect("temp dir");
         let registry = Arc::new(Registry::from_vars(&vars));
         let profiles = ProfileStore::new(dir.path(), Some(&generate_key()));
-        let manager = Arc::new(Manager::new(registry.clone(), Arc::new(DriverConnector::new(registry)), profiles, CostBook::in_memory(), dir.path().to_path_buf()).with_private_hosts(&fixture.host));
+        let manager = Arc::new(Manager::new(registry.clone(), Arc::new(DriverConnector::new(registry)), profiles, CostBook::in_memory(), dir.path().to_path_buf()).with_private_hosts(&format!("{},{}", fixture.host, fixture.blocked_host)));
         let wwwroot = dir.path().join("www");
         std::fs::create_dir_all(&wwwroot).expect("wwwroot");
         let state = AppState { manager, auth: Arc::new(Auth::new(Some(OWNER_TOKEN.into()), Some(AGENT_TOKEN.into()))), wwwroot };
@@ -233,7 +308,18 @@ impl Rig {
 
     /// Opens a session on this rig's engine and returns its id.
     pub async fn open(&self, policy: &str) -> String {
-        let args = json!({"engine": self.engine, "purpose": "e2e check", "policy": policy});
+        let out = self.try_open(json!({"engine": self.engine, "purpose": "e2e check", "policy": policy})).await;
+        self.session_id(&out)
+    }
+
+    /// The id in the text of a successful `session_open`.
+    pub fn session_id(&self, out: &ToolOut) -> String {
+        assert!(!out.is_error, "[{}] tool session_open failed: {}", self.engine, out.text);
+        out.text.lines().find_map(|l| l.strip_prefix("session: ")).unwrap_or_else(|| panic!("[{}] no session id in: {}", self.engine, out.text)).trim().to_string()
+    }
+
+    /// `session_open` with these arguments, waiting out an engine that is still held by an earlier rig.
+    pub async fn try_open(&self, args: Value) -> ToolOut {
         // The previous rig never said goodbye (its control plane is only dropped), so Firefox is held until the
         // engine wrapper restarts it; until then the session is refused or the engine is unreachable.
         let mut out = self.call("session_open", args.clone()).await;
@@ -244,9 +330,26 @@ impl Rig {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             out = self.call("session_open", args.clone()).await;
         }
-        assert!(!out.is_error, "[{}] tool session_open failed: {}", self.engine, out.text);
-        let text = out.text;
-        text.lines().find_map(|l| l.strip_prefix("session: ")).unwrap_or_else(|| panic!("[{}] no session id in: {text}", self.engine)).trim().to_string()
+        out
+    }
+
+    /// Signs in as the person (the owner token through the login route) and returns the cookie header value.
+    pub async fn sign_in(&self) -> String {
+        let resp = self.http.post(format!("{}/api/login", self.control)).json(&json!({"token": OWNER_TOKEN})).send().await.expect("login");
+        assert!(resp.status().is_success(), "login answered {}", resp.status());
+        let cookie = resp.headers().get(header::SET_COOKIE).expect("a session cookie").to_str().expect("cookie text");
+        cookie.split(';').next().unwrap_or_default().to_string()
+    }
+
+    /// GET of a file: status and bytes, signed in with `cookie`, or with the owner bearer token when there is none.
+    pub async fn download(&self, path: &str, cookie: Option<&str>) -> (u16, Vec<u8>) {
+        let req = self.http.get(format!("{}{path}", self.control));
+        let req = match cookie {
+            Some(c) => req.header(header::COOKIE, c),
+            None => req.bearer_auth(OWNER_TOKEN),
+        };
+        let resp = req.send().await.expect("GET a download");
+        (resp.status().as_u16(), resp.bytes().await.expect("download body").to_vec())
     }
 
     pub async fn navigate(&self, session: &str, path: &str) -> String {

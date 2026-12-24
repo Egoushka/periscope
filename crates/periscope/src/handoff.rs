@@ -21,6 +21,8 @@ pub struct Handoff {
     /// In `NeedsYou`, the person has opened the session and may drive.
     taken_over: bool,
     reason: Option<String>,
+    /// A person has driven, or was asked to, at least once.
+    person_drove: bool,
 }
 
 impl Default for Handoff {
@@ -35,7 +37,12 @@ impl Handoff {
             state: State::Starting,
             taken_over: false,
             reason: None,
+            person_drove: false,
         }
+    }
+
+    pub fn person_drove(&self) -> bool {
+        self.person_drove
     }
 
     pub fn state(&self) -> State {
@@ -72,6 +79,7 @@ impl Handoff {
         match self.state {
             State::Agent => {
                 self.state = State::Human;
+                self.person_drove = true;
                 Ok(())
             }
             State::NeedsYou => {
@@ -100,6 +108,7 @@ impl Handoff {
         match self.state {
             State::Agent | State::Human => {
                 self.state = State::NeedsYou;
+                self.person_drove = true;
                 self.taken_over = false;
                 self.reason = Some(reason.to_string());
                 Ok(())

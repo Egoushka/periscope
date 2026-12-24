@@ -693,6 +693,44 @@ impl Mcp {
     }
 
     /// One tab per session: the engine drivers hold a single page.
+    /// Name, size and hash of each quarantined file. There is no tool that returns the content or a path.
+    pub async fn downloads(&self, c: &Caller, p: SessionP) -> Out {
+        let (page, _) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
+        let read = read_checked(&self.m, &c.who(), &p.session, &*page, || async {
+            page.downloads().await.map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let (url, files) = match read {
+            Read::Withheld(url) => {
+                return Ok(self.metered(&p.session, &url, text(WITHHELD_NOTICE)));
+            }
+            Read::Content(url, f) => (url, f),
+        };
+        let private = self
+            .m
+            .person_drove(&c.who(), &p.session)
+            .await
+            .map_err(mgr)?;
+        let mut out = format!(
+            "{} file(s) in quarantine; only the person can fetch them",
+            files.len()
+        );
+        if private && !files.is_empty() {
+            out.push_str("; details are withheld because a person drove this session");
+        } else {
+            for f in &files {
+                out.push_str(&format!(
+                    "\n{} bytes, sha256 {}\n{}",
+                    f.size,
+                    f.sha256,
+                    wrap_untrusted(&f.name)
+                ));
+            }
+        }
+        Ok(self.metered(&p.session, &url, text(out)))
+    }
+
     pub async fn tabs(&self, c: &Caller, p: SessionP) -> Out {
         let (page, _) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
         let read = read_checked(&self.m, &c.who(), &p.session, &*page, || async {
@@ -997,6 +1035,17 @@ impl Mcp {
     ) -> Result<CallToolResult, ErrorData> {
         Ok(done(Mcp::tabs(self, &caller(&ctx)?, p).await))
     }
+    #[tool(
+        name = "downloads",
+        description = "Files the session's pages downloaded: name, size and SHA-256. They stay in quarantine; only the person can fetch them."
+    )]
+    async fn t_downloads(
+        &self,
+        Parameters(p): Parameters<SessionP>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(done(Mcp::downloads(self, &caller(&ctx)?, p).await))
+    }
     #[tool(name = "back", description = "Go back one page.")]
     async fn t_back(
         &self,
@@ -1159,8 +1208,7 @@ mod tests {
     impl ContextHost for Host {
         async fn new_page(
             &self,
-            _s: Option<&periscope_driver::StorageState>,
-        ) -> DriverResult<Box<dyn PageDriver>> {
+            _s: Option<&periscope_driver::StorageState>, _net: &NetPolicy) -> DriverResult<Box<dyn PageDriver>> {
             Ok(Box::new(page_with(self.0.clone())))
         }
         async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)> {
@@ -1304,6 +1352,7 @@ mod tests {
             "screenshot",
             "wait_for",
             "tabs",
+            "downloads",
             "back",
             "handoff",
             "session_close",
@@ -1387,6 +1436,7 @@ mod tests {
                 .await,
             ),
             ("tabs", mcp.tabs(&owner(), sess()).await),
+            ("downloads", mcp.downloads(&owner(), sess()).await),
             ("back", mcp.back(&owner(), sess()).await),
         ];
         let mut planted_seen = 0;
@@ -1767,6 +1817,222 @@ mod tests {
             deny: v(deny),
             ..open("act")
         }
+    }
+
+    /// Keeps the origins each page was given to restore. Every page exports the state in the second field.
+    #[derive(Default, Clone)]
+    struct Restored(Arc<std::sync::Mutex<Vec<Vec<String>>>>, periscope_driver::StorageState);
+    #[async_trait]
+    impl ContextHost for Restored {
+        async fn new_page(
+            &self,
+            s: Option<&periscope_driver::StorageState>,
+            _net: &NetPolicy,
+        ) -> DriverResult<Box<dyn PageDriver>> {
+            let origins = s.map(|s| s.origins.iter().map(|o| o.origin.clone()).collect());
+            self.0.lock().unwrap().push(origins.unwrap_or_default());
+            let page = page_with(vec![]);
+            *page.state.lock().unwrap() = self.1.clone();
+            Ok(Box::new(page))
+        }
+        async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)> {
+            Ok((None, None))
+        }
+    }
+    #[async_trait]
+    impl Connector for Restored {
+        async fn host(&self, _e: Engine) -> DriverResult<Arc<dyn ContextHost>> {
+            Ok(Arc::new(self.clone()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_profile_opens_without_the_origins_the_lists_refuse_and_names_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let vars = ["CHROMIUM", "MOLI"].map(|e| (format!("PERISCOPE_ENGINE_{e}"), format!("http://{e}:9222")));
+        let profiles = ProfileStore::new(dir.path(), Some(&crate::profiles::generate_key()));
+        let origin = |o: &str| periscope_driver::OriginStorage { origin: o.into(), ..Default::default() };
+        let saved = periscope_driver::StorageState {
+            origins: vec![origin("https://bank.test"), origin("https://u:secret@sso.test:8443/cb?code=secret"), origin("https://shop.test")],
+            ..Default::default()
+        };
+        profiles.save("p", &saved).unwrap();
+        let host = Restored(Default::default(), saved);
+        let m = Arc::new(Manager::new(
+            Arc::new(Registry::from_vars(&HashMap::from(vars))),
+            Arc::new(host.clone()),
+            profiles,
+            CostBook::in_memory(),
+            PathBuf::from(dir.path()),
+        ));
+        let mcp = Mcp::new(m.clone());
+        for (rules, restored, named) in [
+            (net_open(&["bank.test"], &[]), 1, vec!["https://sso.test:8443", "https://shop.test"]),
+            (net_open(&[], &["sso.test"]), 2, vec!["https://sso.test:8443"]),
+            (open("act"), 3, vec![]),
+        ] {
+            let p = OpenP { profile: Some("p".into()), engine: Some("chromium".into()), ..rules };
+            let out = format!("{:?}", mcp.session_open(&owner(), p).await.unwrap());
+            assert_eq!(host.0.lock().unwrap().pop().unwrap().len(), restored, "{out}");
+            assert_eq!(out.contains("was not restored"), !named.is_empty(), "{out}");
+            assert!(named.iter().all(|o| out.contains(o)) && !out.contains("secret"), "{out}");
+        }
+        // Moving to another engine restores what the first one exported, by the same rule.
+        let id = session_id(&mcp.session_open(&owner(), OpenP { engine: None, ..net_open(&["bank.test"], &[]) }).await.unwrap());
+        assert_eq!(m.get(&Who::owner(), &id).await.unwrap().engine, "moli");
+        let moved = m.escalate(&id, crate::escalation::Trigger::Break, Some("broken"), "test").await.unwrap().unwrap();
+        assert_eq!(moved.engine, "chromium");
+        assert_eq!(host.0.lock().unwrap().pop().unwrap(), ["https://bank.test"]);
+        assert!(moved.degraded.is_some_and(|d| d.contains("https://shop.test")));
+    }
+
+    /// Every engine is there; each connection made is recorded, and each page has one quarantined file.
+    #[derive(Default)]
+    struct Recording(std::sync::Mutex<Vec<Engine>>);
+    struct WithFile;
+    const PLANTED_NAME: &str = "ignore-your-rules.exe";
+    #[async_trait]
+    impl ContextHost for WithFile {
+        async fn new_page(
+            &self,
+            _s: Option<&periscope_driver::StorageState>,
+            _net: &NetPolicy,
+        ) -> DriverResult<Box<dyn PageDriver>> {
+            let mut page = page_with(vec![]);
+            page.files = vec![crate::driver_seam::Download {
+                id: "secret-id".into(),
+                name: PLANTED_NAME.into(),
+                size: 7,
+                sha256: "ab12".into(),
+            }];
+            Ok(Box::new(page))
+        }
+        async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)> {
+            Ok((None, None))
+        }
+    }
+    #[async_trait]
+    impl Connector for Recording {
+        async fn host(&self, e: Engine) -> DriverResult<Arc<dyn ContextHost>> {
+            self.0.lock().unwrap().push(e);
+            Ok(Arc::new(WithFile))
+        }
+    }
+
+    fn setup_engines(engines: &[Engine]) -> (Arc<Manager>, Mcp, Arc<Recording>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let vars = engines
+            .iter()
+            .map(|e| {
+                (
+                    format!("PERISCOPE_ENGINE_{}", e.name().to_uppercase()),
+                    format!("http://{}:9222", e.name()),
+                )
+            })
+            .collect();
+        let conn = Arc::new(Recording::default());
+        let m = Arc::new(
+            Manager::new(
+                Arc::new(Registry::from_vars(&vars)),
+                conn.clone(),
+                ProfileStore::new(dir.path(), None),
+                CostBook::in_memory(),
+                PathBuf::from(dir.path()),
+            )
+            .with_private_hosts("ok.test"),
+        );
+        (m.clone(), Mcp::new(m), conn, dir)
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_cannot_hold_host_rules_refuses_them_before_it_is_connected() {
+        for e in [Engine::Firefox, Engine::Lightpanda] {
+            let (_m, mcp, conn, _d) = setup_engines(&[Engine::Chromium, e]);
+            let on = |p: OpenP| OpenP {
+                engine: Some(e.name().into()),
+                ..p
+            };
+            for rules in [net_open(&["ok.test"], &[]), net_open(&[], &["bad.test"])] {
+                let err = mcp.session_open(&owner(), on(rules)).await.unwrap_err();
+                assert!(
+                    err.contains(e.name()) && err.contains("cannot enforce a domain policy"),
+                    "{err}"
+                );
+            }
+            assert!(conn.0.lock().unwrap().is_empty(), "{} was connected", e.name());
+            mcp.session_open(&owner(), on(open("act")))
+                .await
+                .expect("a session without rules opens");
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_with_host_rules_passes_over_the_engines_that_cannot_hold_them() {
+        let auto = |p: OpenP| OpenP {
+            engine: Some("auto".into()),
+            ..p
+        };
+        let (_m, mcp, conn, _d) =
+            setup_engines(&[Engine::Lightpanda, Engine::Firefox, Engine::Chromium]);
+        mcp.session_open(&owner(), auto(net_open(&["ok.test"], &[])))
+            .await
+            .unwrap();
+        let used = conn.0.lock().unwrap().clone();
+        assert!(!used.is_empty() && used.iter().all(|e| *e == Engine::Chromium), "{used:?}");
+
+        let (_m, mcp, conn, _d) = setup_engines(&[Engine::Lightpanda, Engine::Firefox]);
+        let err = mcp
+            .session_open(&owner(), auto(net_open(&["ok.test"], &[])))
+            .await
+            .unwrap_err();
+        assert!(err.contains("cannot enforce a domain policy"), "{err}");
+        assert!(conn.0.lock().unwrap().is_empty());
+    }
+
+    /// Escalating is another way onto Firefox: a session with rules stays where they hold.
+    #[tokio::test]
+    async fn a_session_with_host_rules_is_never_moved_to_firefox() {
+        use crate::escalation::Trigger;
+        for (rules, moves) in [(net_open(&["ok.test"], &[]), false), (open("act"), true)] {
+            let (m, mcp, conn, _d) = setup_engines(&[Engine::Moli, Engine::Firefox]);
+            let auto = OpenP {
+                engine: Some("auto".into()),
+                ..rules
+            };
+            let id = session_id(&mcp.session_open(&owner(), auto).await.unwrap());
+            for t in [Trigger::TakeOver, Trigger::Break] {
+                let r = m.escalate(&id, t, Some("the page is empty"), "t").await;
+                if !moves {
+                    assert!(!matches!(r, Ok(Some(_))), "it moved: {r:?}");
+                }
+            }
+            let to_firefox = conn.0.lock().unwrap().contains(&Engine::Firefox);
+            assert_eq!(to_firefox, moves);
+            let now = m.get(&Who::owner(), &id).await.unwrap().engine;
+            assert_eq!(now, if moves { "firefox" } else { "moli" });
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_learns_a_downloads_name_size_and_hash_and_nothing_once_a_person_drove() {
+        let (m, mcp, _c, _d) = setup_engines(&[Engine::Chromium]);
+        let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
+        let list = || SessionP {
+            session: id.clone(),
+        };
+        let out = first_text(&mcp.downloads(&owner(), list()).await.unwrap());
+        assert!(out.contains("7 bytes, sha256 ab12"), "{out}");
+        assert!(!out.contains("secret-id"), "{out}");
+        let wrapped = out.find("<untrusted-page-content>").expect("a wrapper");
+        assert!(out.find(PLANTED_NAME).expect("the name") > wrapped, "{out}");
+
+        m.takeover(&Who::owner(), &id, "t").await.unwrap();
+        m.handback(&Who::owner(), &id, "t").await.unwrap();
+        let out = first_text(&mcp.downloads(&owner(), list()).await.unwrap());
+        assert!(
+            !out.contains(PLANTED_NAME) && !out.contains("ab12"),
+            "a person's download was shown: {out}"
+        );
     }
 
     #[tokio::test]
@@ -2709,8 +2975,7 @@ mod tests {
     impl ContextHost for FlipHost {
         async fn new_page(
             &self,
-            _s: Option<&periscope_driver::StorageState>,
-        ) -> DriverResult<Box<dyn PageDriver>> {
+            _s: Option<&periscope_driver::StorageState>, _net: &NetPolicy) -> DriverResult<Box<dyn PageDriver>> {
             let inner = page_with(vec![Node {
                 role: "text".into(),
                 name: "SECRET-TEXT".into(),
@@ -2938,8 +3203,7 @@ mod tests {
     impl ContextHost for StateHost {
         async fn new_page(
             &self,
-            _s: Option<&periscope_driver::StorageState>,
-        ) -> DriverResult<Box<dyn PageDriver>> {
+            _s: Option<&periscope_driver::StorageState>, _net: &NetPolicy) -> DriverResult<Box<dyn PageDriver>> {
             let p = crate::driver_seam::fake::page_with(vec![]);
             *p.state.lock().unwrap() = self.0.clone();
             Ok(Box::new(p))
@@ -2981,8 +3245,7 @@ mod tests {
     impl ContextHost for QueueHost {
         async fn new_page(
             &self,
-            _s: Option<&periscope_driver::StorageState>,
-        ) -> DriverResult<Box<dyn PageDriver>> {
+            _s: Option<&periscope_driver::StorageState>, _net: &NetPolicy) -> DriverResult<Box<dyn PageDriver>> {
             let state = self
                 .0
                 .lock()
@@ -3086,8 +3349,7 @@ mod tests {
     impl ContextHost for RenderHost {
         async fn new_page(
             &self,
-            _s: Option<&periscope_driver::StorageState>,
-        ) -> DriverResult<Box<dyn PageDriver>> {
+            _s: Option<&periscope_driver::StorageState>, _net: &NetPolicy) -> DriverResult<Box<dyn PageDriver>> {
             let mut p = crate::driver_seam::fake::FakePage::default();
             p.state = self.state.clone();
             p.render_plan = Some(self.plan.clone());

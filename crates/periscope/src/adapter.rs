@@ -7,12 +7,13 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use periscope_driver::{
-    Browser, Context, Error, MouseButton, Page, Snapshot, StorageState,
+    Browser, Context, Error, MouseButton, Page, Quarantine, Snapshot, StorageState,
 };
 use tokio::sync::Mutex;
 
-use crate::driver_seam::{ContextHost, DriverResult, InputEvent, PageDriver, RenderedPage};
+use crate::driver_seam::{ByteStream, ContextHost, Download, DriverResult, InputEvent, PageDriver, RenderedPage};
 use crate::fetch::{FetchLimits, FetchPage};
+use crate::lease::Lease;
 use crate::netpolicy::{NetGuard, NetPolicy};
 use crate::registry::{Engine, Registry};
 
@@ -93,11 +94,17 @@ impl Connector for DriverConnector {
             browser,
             stats_url: cfg.stats_url.clone(),
             token,
-            http: reqwest::Client::new(),
+            http: engine_http()?,
         });
         *held = Some(host.clone());
         Ok(host)
     }
+}
+
+/// The client for an engine's control port. It carries the engine token, so it never follows a proxy from the environment.
+fn engine_http() -> DriverResult<reqwest::Client> {
+    let made = reqwest::Client::builder().no_proxy().build();
+    made.map_err(|e| Error::Connect(e.to_string()))
 }
 
 struct DriverHost {
@@ -125,13 +132,41 @@ impl ContextHost for DriverHost {
         self.browser.is_closed()
     }
 
-    async fn new_page(&self, state: Option<&StorageState>) -> DriverResult<Box<dyn PageDriver>> {
-        let ctx = self.browser.new_context().await?;
+    async fn new_page(
+        &self,
+        state: Option<&StorageState>,
+        net: &NetPolicy,
+    ) -> DriverResult<Box<dyn PageDriver>> {
+        let ruled = !net.is_empty();
+        let lease = match Lease::open(
+            &self.http,
+            self.stats_url.as_deref(),
+            self.token.as_deref(),
+            net,
+        )
+        .await
+        {
+            Ok(l) => Some(l),
+            Err(e) if ruled => return Err(e),
+            // Without host rules the shared exit proxy still refuses internal addresses; what is lost is the
+            // quarantine, and downloads stay refused.
+            Err(e) => {
+                tracing::warn!("no session lease: {e}");
+                None
+            }
+        };
+        let ctx = match lease.as_ref().filter(|_| ruled) {
+            Some(l) => self.browser.new_context_through(&l.proxy).await?,
+            None => self.browser.new_context().await?,
+        };
         // Defence in depth: a context shared with other sessions would leak one person's state to another.
         if !ctx.isolated() {
             return Err(Error::Unsupported(periscope_driver::ONE_SESSION.into()));
         }
         let made = async {
+            if let Some(l) = lease.as_ref().filter(|_| ruled) {
+                l.prove(&ctx).await?;
+            }
             if let Some(s) = state {
                 ctx.storage_import(s).await?;
             }
@@ -142,9 +177,25 @@ impl ContextHost for DriverHost {
             Ok(p) => p,
             Err(e) => return finally(Err(e), ctx.close()).await,
         };
+        // Only Chromium reports a download's end and its file; the others keep refusing downloads.
+        let quarantine = match &lease {
+            Some(l) if self.browser.engine() == periscope_driver::Engine::Chromium && l.quarantine_limit > 0 => {
+                match ctx.quarantine_downloads(&l.quarantine, l.quarantine_limit).await {
+                    Ok(q) => Some(q),
+                    Err(e) => {
+                        tracing::warn!("downloads stay refused: {e}");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         Ok(Box::new(DriverPage {
             ctx,
             page,
+            quarantine,
+            hashed: Mutex::new(HashMap::new()),
+            lease: std::sync::Mutex::new(lease.map(Arc::new)),
         }))
     }
 
@@ -176,6 +227,18 @@ impl ContextHost for DriverHost {
 struct DriverPage {
     ctx: Context,
     page: Page,
+    quarantine: Option<Quarantine>,
+    /// Size and SHA-256 of each quarantined file that was read once.
+    hashed: Mutex<HashMap<String, (u64, String)>>,
+    /// Held for the life of the context and let go after it.
+    lease: std::sync::Mutex<Option<Arc<Lease>>>,
+}
+
+impl DriverPage {
+    fn lease(&self) -> DriverResult<Arc<Lease>> {
+        let l = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+        l.clone().ok_or(Error::Closed)
+    }
 }
 
 #[async_trait]
@@ -223,11 +286,55 @@ impl PageDriver for DriverPage {
     }
     async fn close(&self) -> DriverResult<()> {
         let closed = self.page.close().await;
-        if self.ctx.isolated() {
+        let closed = if self.ctx.isolated() {
             finally(closed, self.ctx.close()).await
         } else {
             closed
+        };
+        self.lease.lock().unwrap_or_else(|e| e.into_inner()).take();
+        closed
+    }
+    async fn downloads(&self) -> DriverResult<Vec<Download>> {
+        let Some(q) = &self.quarantine else {
+            return Ok(Vec::new());
+        };
+        let lease = self.lease()?;
+        let mut hashed = self.hashed.lock().await;
+        let mut out = Vec::new();
+        for f in q.files() {
+            let (size, sha256) = match hashed.get(&f.guid) {
+                Some(h) => h.clone(),
+                None => {
+                    let h = lease.hash(&f.guid).await?;
+                    hashed.insert(f.guid.clone(), h.clone());
+                    h
+                }
+            };
+            out.push(Download {
+                id: f.guid,
+                name: f.name,
+                size,
+                sha256,
+            });
         }
+        Ok(out)
+    }
+    async fn download_content(&self, id: &str) -> DriverResult<ByteStream> {
+        let known = self
+            .quarantine
+            .as_ref()
+            .is_some_and(|q| q.files().iter().any(|f| f.guid == id));
+        if !known {
+            return Err(Error::Unsupported("no such download".into()));
+        }
+        let res = self.lease()?.fetch(id).await?;
+        Ok(Box::pin(futures_util::stream::try_unfold(
+            res,
+            |mut r| async move {
+                let chunk = r.chunk().await.map_err(std::io::Error::other)?;
+                Ok(chunk.map(|c| (c, r)))
+            },
+        )))
     }
     async fn export_state(&self) -> DriverResult<StorageState> {
         self.ctx.storage_export().await
@@ -296,7 +403,16 @@ pub struct FetchHost(pub NetGuard);
 
 #[async_trait]
 impl ContextHost for FetchHost {
-    async fn new_page(&self, _state: Option<&StorageState>) -> DriverResult<Box<dyn PageDriver>> {
+    async fn new_page(
+        &self,
+        _state: Option<&StorageState>,
+        net: &NetPolicy,
+    ) -> DriverResult<Box<dyn PageDriver>> {
+        if !net.is_empty() {
+            return Err(Error::Unsupported(
+                "the fetch tier cannot enforce a domain policy at the network level".into(),
+            ));
+        }
         Ok(Box::new(FetchDriver(Mutex::new(FetchPage::with_config(
             self.0.clone(),
             FetchLimits::from_env(),
@@ -425,5 +541,169 @@ mod tests {
             finally(Ok(7), async { Err(Error::Connect("second".into())) }).await;
         assert!(r.unwrap_err().to_string().contains("second"));
         assert_eq!(finally(Ok(7), async { Ok(()) }).await.unwrap(), 7);
+    }
+
+    /// One address that is both an engine's CDP endpoint and its `/session` route. `lease` is what the route
+    /// streams before it stays open; `None` answers 404, as an engine image without the route does.
+    async fn engine(lease: Option<&'static str>) -> (DriverHost, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        use axum::extract::ws::{Message, WebSocketUpgrade};
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+        use futures_util::StreamExt;
+        use serde_json::{Value, json};
+
+        let calls: Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+        let seen = calls.clone();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let ws = format!("{}/ws", base.replacen("http", "ws", 1));
+        let app = axum::Router::new()
+            .route(
+                "/json/version",
+                get(move || async move {
+                    axum::Json(json!({"Browser": "HeadlessChrome/1", "webSocketDebuggerUrl": ws}))
+                }),
+            )
+            .route(
+                "/session",
+                post(move || async move {
+                    match lease {
+                        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                        Some(text) => {
+                            let first = futures_util::stream::iter([Ok::<_, std::io::Error>(text)]);
+                            let open = futures_util::stream::pending();
+                            axum::body::Body::from_stream(first.chain(open)).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/ws",
+                get(move |up: WebSocketUpgrade| async move {
+                    up.on_upgrade(move |mut ws| async move {
+                        while let Some(Ok(Message::Text(t))) = ws.recv().await {
+                            let c: Value = serde_json::from_str(&t).unwrap();
+                            let result = match c["method"].as_str().unwrap() {
+                                "Browser.getVersion" => json!({"product": "HeadlessChrome/1"}),
+                                "Target.createBrowserContext" => json!({"browserContextId": "C"}),
+                                "Target.createTarget" => json!({"targetId": "T"}),
+                                "Target.attachToTarget" => json!({"sessionId": "S"}),
+                                "Page.navigate" => json!({"frameId": "F", "errorText": "net::ERR_FAILED"}),
+                                "Runtime.evaluate" => json!({"result": {"type": "undefined"}}),
+                                _ => json!({}),
+                            };
+                            let mut reply = json!({"id": c["id"], "result": result});
+                            if let Some(s) = c.get("sessionId") {
+                                reply["sessionId"] = s.clone();
+                            }
+                            seen.lock().unwrap().push(c);
+                            let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                        }
+                    })
+                }),
+            );
+        tokio::spawn(async move { axum::serve(l, app).await });
+        let browser = periscope_driver::connect(&base, periscope_driver::Engine::Chromium)
+            .await
+            .unwrap();
+        let host = DriverHost {
+            browser,
+            stats_url: Some(base),
+            token: None,
+            http: engine_http().unwrap(),
+        };
+        (host, calls)
+    }
+
+    const LEASE: &str = "{\"proxy\":\"http://127.0.0.1:10240\",\"probe\":\"http://x.probe.invalid/\",\"quarantine\":\"/q/one\",\"quarantineLimit\":1000,\"key\":\"k\"}\n";
+    const PROVED: &str = "{\"proxy\":\"http://127.0.0.1:10240\",\"probe\":\"http://x.probe.invalid/\",\"quarantine\":\"/q/one\",\"quarantineLimit\":1000,\"key\":\"k\"}\nproved\n";
+
+    fn params_of(calls: &std::sync::Mutex<Vec<serde_json::Value>>, method: &str) -> Vec<serde_json::Value> {
+        let calls = calls.lock().unwrap();
+        calls.iter().filter(|c| c["method"] == method).map(|c| c["params"].clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_session_with_host_rules_opens_only_behind_its_own_proven_proxy() {
+        let rules = NetPolicy::new(&["ok.test".into()], &[]).unwrap();
+
+        let (host, calls) = engine(None).await;
+        assert!(host.new_page(None, &rules).await.is_err(), "opened without a lease");
+        assert!(params_of(&calls, "Target.createBrowserContext").is_empty());
+
+        // The engine takes the setting and ignores it: the proxy never sees the probe.
+        let (host, calls) = engine(Some(LEASE)).await;
+        let e = host.new_page(None, &rules).await.err().expect("opened without proof");
+        assert!(e.to_string().contains("cannot be enforced"), "{e}");
+        assert_eq!(params_of(&calls, "Target.disposeBrowserContext").len(), 1);
+
+        let (host, calls) = engine(Some(PROVED)).await;
+        host.new_page(None, &rules).await.expect("a proven proxy opens the session");
+        let made = params_of(&calls, "Target.createBrowserContext");
+        assert_eq!(made[0]["proxyServer"], "http://127.0.0.1:10240");
+        assert_eq!(params_of(&calls, "Page.navigate")[0]["url"], "http://x.probe.invalid/");
+    }
+
+    /// The engine token must not go to a proxy named in the environment. The environment belongs to the whole process,
+    /// so the check runs in a second copy of this test.
+    #[tokio::test]
+    async fn the_engine_client_ignores_a_proxy_from_the_environment() {
+        const ENGINE: &str = "PERISCOPE_TEST_ENGINE_ADDRESS";
+        if let Ok(engine) = std::env::var(ENGINE) {
+            engine_http().unwrap().get(engine).bearer_auth("t").send().await.expect("the engine itself answers");
+            return;
+        }
+        let app = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine = format!("http://{}/", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await });
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut copy = tokio::process::Command::new(std::env::current_exe().unwrap());
+        copy.args(["--exact", "adapter::tests::the_engine_client_ignores_a_proxy_from_the_environment"]);
+        copy.env(ENGINE, engine).env_remove("NO_PROXY").env_remove("no_proxy").kill_on_drop(true);
+        for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+            copy.env(name, format!("http://{}", proxy.local_addr().unwrap()));
+        }
+        tokio::select! {
+            _ = proxy.accept() => panic!("the request went to the proxy"),
+            out = copy.output() => {
+                let out = out.unwrap();
+                let said = String::from_utf8_lossy(&out.stdout);
+                assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            }
+        }
+    }
+
+    /// Without rules a missing lease costs the quarantine only, and downloads then stay refused.
+    #[tokio::test]
+    async fn without_host_rules_a_session_opens_and_downloads_are_quarantined_or_refused() {
+        let allowed = |calls: &std::sync::Mutex<Vec<serde_json::Value>>| {
+            let set = params_of(calls, "Browser.setDownloadBehavior");
+            set.into_iter().filter(|p| p["behavior"] != "deny").collect::<Vec<_>>()
+        };
+        let (host, calls) = engine(None).await;
+        host.new_page(None, &NetPolicy::default()).await.unwrap();
+        assert!(!params_of(&calls, "Browser.setDownloadBehavior").is_empty());
+        assert!(allowed(&calls).is_empty(), "{:?}", allowed(&calls));
+
+        let unsized_disk = "{\"proxy\":\"http://127.0.0.1:10240\",\"probe\":\"http://x.probe.invalid/\",\"quarantine\":\"/q/one\",\"key\":\"k\"}\n";
+        let (host, calls) = engine(Some(unsized_disk)).await;
+        host.new_page(None, &NetPolicy::default()).await.unwrap();
+        assert!(allowed(&calls).is_empty(), "downloads without a limit: {:?}", allowed(&calls));
+
+        let (host, calls) = engine(Some(LEASE)).await;
+        host.new_page(None, &NetPolicy::default()).await.unwrap();
+        let set = allowed(&calls);
+        assert_eq!(set.len(), 1, "{set:?}");
+        assert_eq!(set[0]["downloadPath"], "/q/one");
+        assert!(params_of(&calls, "Target.createBrowserContext")[0]["proxyServer"].is_null());
+    }
+
+    #[tokio::test]
+    async fn the_fetch_tier_opens_no_session_with_host_rules() {
+        let rules = NetPolicy::new(&["ok.test".into()], &[]).unwrap();
+        let host = FetchHost(NetGuard::default());
+        assert!(host.new_page(None, &rules).await.is_err());
+        assert!(host.new_page(None, &NetPolicy::default()).await.is_ok());
     }
 }

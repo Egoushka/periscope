@@ -1,10 +1,12 @@
 mod egress;
 mod engine;
+mod lease;
 mod proxy;
 mod stats;
 
 use bytes::Bytes;
-use http_body_util::Full;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -15,8 +17,13 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
 
-fn json(code: StatusCode, body: String) -> Response<Full<Bytes>> {
-    let mut r = Response::new(Full::new(Bytes::from(body)));
+type Answer = BoxBody<Bytes, hyper::Error>;
+
+/// Far above any real set of rules; a body past it is refused.
+const MAX_RULES_BYTES: usize = 256 * 1024;
+
+fn json(code: StatusCode, body: String) -> Response<Answer> {
+    let mut r = Response::new(Full::new(Bytes::from(body)).map_err(|n| match n {}).boxed());
     *r.status_mut() = code;
     r.headers_mut().insert("content-type", "application/json".parse().unwrap());
     r
@@ -27,10 +34,39 @@ async fn control(
     pid: watch::Receiver<Option<u32>>,
     token: std::sync::Arc<Option<String>>,
     egress: Option<std::sync::Arc<egress::Egress>>,
-) -> Result<Response<Full<Bytes>>, hyper::Error> {
-    Ok(match (req.method(), req.uri().path()) {
-        (&Method::GET, "/stats") if !proxy::authorized(req.headers(), token.as_deref()) => {
+    leases: std::sync::Arc<lease::Leases>,
+) -> Result<Response<Answer>, hyper::Error> {
+    let path = req.uri().path().to_string();
+    Ok(match (req.method(), path.as_str()) {
+        (_, p) if p != "/healthz" && !proxy::authorized(req.headers(), token.as_deref()) => {
             json(StatusCode::UNAUTHORIZED, r#"{"error":"missing or wrong token"}"#.into())
+        }
+        // A page never gets here: the exit proxy refuses this machine's addresses. The Origin rule covers a
+        // browser elsewhere on the network when no token is set.
+        (_, "/session") if req.headers().contains_key(hyper::header::ORIGIN) => json(StatusCode::FORBIDDEN, r#"{"error":"not for pages"}"#.into()),
+        (&Method::POST, "/session") => {
+            let rules = match Limited::new(req.into_body(), MAX_RULES_BYTES).collect().await {
+                Ok(b) => String::from_utf8(b.to_bytes().to_vec()).ok(),
+                Err(_) => None,
+            };
+            let Some(rules) = rules else { return Ok(json(StatusCode::BAD_REQUEST, r#"{"error":"the rules cannot be read"}"#.into())) };
+            match leases.open(&rules).await {
+                Ok(b) => Response::new(b.boxed()),
+                Err(egress::Refused::Request(why)) => json(StatusCode::BAD_REQUEST, format!(r#"{{"error":"{why}"}}"#)),
+                Err(egress::Refused::Failed) => json(StatusCode::SERVICE_UNAVAILABLE, r#"{"error":"no exit proxy could be started"}"#.into()),
+            }
+        }
+        (&Method::GET, p) if p.starts_with("/quarantine/") => {
+            let mut parts = p["/quarantine/".len()..].splitn(2, '/');
+            match leases.file(parts.next().unwrap_or(""), parts.next().unwrap_or("")) {
+                Some((len, body)) => {
+                    let mut r = Response::new(body.boxed());
+                    r.headers_mut().insert("content-length", len.into());
+                    r.headers_mut().insert("content-type", "application/octet-stream".parse().unwrap());
+                    r
+                }
+                None => json(StatusCode::NOT_FOUND, r#"{"error":"not found"}"#.into()),
+            }
         }
         (&Method::GET, "/stats") => {
             let rss = pid.borrow().map(|p| stats::tree_rss(Path::new("/proc"), p)).unwrap_or(0);
@@ -51,18 +87,20 @@ async fn control(
     })
 }
 
-async fn serve<F, Fut>(addr: &str, handler: F) -> std::io::Result<()>
+async fn serve<F, Fut, B>(addr: &str, handler: F) -> std::io::Result<()>
 where
     F: Fn(Request<hyper::body::Incoming>, Option<std::net::IpAddr>) -> Fut + Clone + Send + 'static,
-    Fut: std::future::Future<Output = Result<Response<Full<Bytes>>, hyper::Error>> + Send + 'static,
+    Fut: std::future::Future<Output = Result<Response<B>, hyper::Error>> + Send + 'static,
+    B: hyper::body::Body<Data = Bytes, Error: Into<Box<dyn std::error::Error + Send + Sync>>> + Send + 'static,
 {
     serve_on(TcpListener::bind(addr).await?, handler).await
 }
 
-async fn serve_on<F, Fut>(listener: TcpListener, handler: F) -> std::io::Result<()>
+async fn serve_on<F, Fut, B>(listener: TcpListener, handler: F) -> std::io::Result<()>
 where
     F: Fn(Request<hyper::body::Incoming>, Option<std::net::IpAddr>) -> Fut + Clone + Send + 'static,
-    Fut: std::future::Future<Output = Result<Response<Full<Bytes>>, hyper::Error>> + Send + 'static,
+    Fut: std::future::Future<Output = Result<Response<B>, hyper::Error>> + Send + 'static,
+    B: hyper::body::Body<Data = Bytes, Error: Into<Box<dyn std::error::Error + Send + Sync>>> + Send + 'static,
 {
     loop {
         let (sock, _) = listener.accept().await?;
@@ -151,8 +189,9 @@ async fn main() {
 
     let p = pid_rx;
     let ctl_token = token.clone();
+    let leases = std::sync::Arc::new(lease::Leases::new(egress.clone(), scratch.join("quarantine")));
     tokio::spawn(async move {
-        let r = serve("0.0.0.0:9223", move |req, _| control(req, p.clone(), ctl_token.clone(), egress.clone())).await;
+        let r = serve("0.0.0.0:9223", move |req, _| control(req, p.clone(), ctl_token.clone(), egress.clone(), leases.clone())).await;
         eprintln!("control server stopped: {r:?}");
         std::process::exit(1);
     });
@@ -205,6 +244,26 @@ mod tests {
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
         out
+    }
+
+    /// A browser elsewhere on the network can send this request when no token is set, and it names its page.
+    #[tokio::test]
+    async fn a_page_opens_no_session() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let e = std::sync::Arc::new(egress::Egress::new("", Box::new(|_, _| Box::pin(async { Ok(vec![]) }))));
+        let leases = std::sync::Arc::new(lease::Leases::new(Some(e), dir.path().join("q")));
+        let pid = watch::channel(None).1;
+        tokio::spawn(serve_on(l, move |req, _| control(req, pid.clone(), Default::default(), None, leases.clone())));
+        for (origin, want) in [("Origin: https://evil.test\r\n", "403"), ("Origin: null\r\n", "403"), ("", "200")] {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(format!("POST /session HTTP/1.1\r\nHost: x\r\n{origin}Content-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+            let mut b = [0u8; 256];
+            let n = s.read(&mut b).await.unwrap();
+            let got = String::from_utf8_lossy(&b[..n]);
+            assert!(got.starts_with(&format!("HTTP/1.1 {want}")), "{origin:?}: {got}");
+        }
     }
 
     /// Issue 24, through real sockets: the control plane dials the engine container by address and sends that

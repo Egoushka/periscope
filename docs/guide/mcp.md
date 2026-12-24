@@ -31,7 +31,7 @@ Opens a browser session and returns its id.
 | `allow` | no | Hosts the session may reach: `bank.example`, or `*.example` for subdomains only (not the apex). |
 | `deny` | no | Hosts the session never reaches. Deny beats allow. |
 
-The agent token may open only `read` sessions and may not use profiles. `allow` and `deny` are enforced on every request including redirects and subresources, and need a browser engine, not `fetch`. Firefox has no request filter, so opening a session with a host policy on Firefox fails closed.
+The agent token may open only `read` sessions and may not use profiles. `allow` and `deny` hold for every connection a page makes, WebSockets, workers and popups included, on `chromium` and `moli`. On `firefox`, `lightpanda` and `fetch` a session with either list is refused; `auto` picks an engine that holds them. An entry that cannot be read refuses the session and is named by its position. Saved origins of a profile that the lists refuse are not restored; the answer carries a warning that names them.
 
 ### navigate
 

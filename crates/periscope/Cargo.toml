@@ -47,5 +47,5 @@ ed25519-dalek = { version = "2", optional = true }
 periscope-http = { path = "../periscope-http", features = ["test-support"] }
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
-tokio = { version = "1", features = ["test-util"] }
+tokio = { version = "1", features = ["test-util", "process"] }
 tokio-tungstenite = "0.28"

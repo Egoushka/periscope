@@ -15,7 +15,7 @@ No address an agent supplies, and no request a page makes, may reach a non-publi
 - On a browser engine, `navigate` refuses `file`, `chrome`, `data`, `javascript`, `view-source` and `about` (except `about:blank`) before the driver is called.
 - Each engine's exit proxy checks every connection again, from inside the container.
 
-**Gaps the contract states.** Firefox has no request filter, so only the check at `navigate` time applies to it. An engine resolves names itself, so a name that points to a private address only on a later lookup is not caught by the page filter. The proxy catches it for TCP.
+**Gaps the contract states.** Firefox has no request filter, so only the check at `navigate` time and the exit proxy's address check apply to it, and a session with `allow` or `deny` lists is refused there (on Lightpanda too: it sends WebSockets past a session's own proxy). An engine resolves names itself, so a name that points to a private address only on a later lookup is not caught by the page filter. The proxy catches it for TCP.
 
 For local development, `PERISCOPE_ALLOW_PRIVATE_HOSTS` exempts hosts. Leave it empty in any shared setup.
 
@@ -37,7 +37,7 @@ The audit trail records the tool, a short summary and the outcome. Typed text is
 
 ## Browser permissions
 
-New browser contexts deny geolocation, camera, microphone, notifications, clipboard access and downloads.
+New browser contexts deny geolocation, camera, microphone, notifications and clipboard access. On Chromium a download lands in a quarantine folder of its session: the agent learns its name, size and hash, only a person signed in from a browser can fetch it, and it is deleted when the session closes. At most 5 downloads run at once per engine, and all of them together may fill half of the engine's scratch disk. Other engines refuse downloads.
 
 ## Not verified
 

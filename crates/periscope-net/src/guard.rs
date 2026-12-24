@@ -3,7 +3,7 @@ use hickory_resolver::TokioResolver;
 use std::net::IpAddr;
 use url::{Host, Url};
 
-use crate::rules::{Exemptions, ip_forbidden, name_forbidden};
+use crate::rules::{Exemptions, host_matches, ip_forbidden, list_entry, list_name, name_forbidden};
 
 /// Exact hosts (`bank.example`) or subdomain patterns (`*.cdn.example`, which does not match `cdn.example` itself).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -14,35 +14,23 @@ pub struct NetPolicy {
     pub guard: NetGuard,
 }
 
+/// Every entry as a URL parser spells the host (punycode, dotted addresses), since that is what it is compared with.
+/// One that has no such spelling refuses the lists, by its position: the text may be a pasted URL with a secret in it.
 fn clean(list: &[String], what: &str) -> Result<Vec<String>, String> {
+    let read = |raw: &str| {
+        let raw = raw.trim();
+        let (star, host) = raw.strip_prefix("*.").map_or(("", raw), |h| ("*.", h));
+        let e = format!("{star}{}", Host::parse(host).ok()?);
+        list_entry(&e).then_some(e)
+    };
     list.iter()
-        .map(|raw| {
-            let p = raw.trim().to_ascii_lowercase();
-            let host = p.strip_prefix("*.").unwrap_or(&p);
-            let ok = !host.is_empty()
-                && !host.contains(['*', '/', ':', ' ', '?', '#', '@'])
-                && !host.starts_with('.')
-                && !host.ends_with('.');
-            if ok {
-                Ok(p)
-            } else {
-                Err(format!(
-                    "{what} entry {raw:?} must be a host like bank.example or *.example"
-                ))
-            }
+        .enumerate()
+        .map(|(i, raw)| {
+            read(raw).ok_or_else(|| {
+                format!("{what} entry #{} cannot be read; write a host like bank.example or *.example", i + 1)
+            })
         })
         .collect()
-}
-
-fn matches(pattern: &str, host: &str) -> bool {
-    match pattern.strip_prefix("*.") {
-        Some(suffix) => {
-            host.len() > suffix.len() + 1
-                && host.ends_with(suffix)
-                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
-        }
-        None => pattern == host,
-    }
 }
 
 impl NetPolicy {
@@ -58,9 +46,22 @@ impl NetPolicy {
         self.allow.is_empty() && self.deny.is_empty()
     }
 
+    /// The lists as the exit proxy reads them: one `allow HOST` or `deny HOST` per line.
+    pub fn rule_lines(&self) -> String {
+        let line = |verb: &str, l: &[String]| -> String {
+            l.iter().map(|h| format!("{verb} {h}\n")).collect()
+        };
+        line("allow", &self.allow) + &line("deny", &self.deny)
+    }
+
     /// `Err(why)` when the request must be refused. Deny wins over allow; with an allow list, anything not on it is refused.
     /// URLs without a host (about:blank, data:) reach no site, so they pass.
     pub fn check(&self, url: &str) -> Result<(), String> {
+        const PAGE_SCHEMES: [&str; 7] = ["http", "https", "ws", "wss", "about", "data", "blob"];
+        let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
+        if !PAGE_SCHEMES.contains(&scheme.as_str()) {
+            return Err("an address that opens another program is not followed".into());
+        }
         self.guard.check_request(url)?;
         self.check_lists(url)
     }
@@ -69,15 +70,14 @@ impl NetPolicy {
     /// boundary, so a caller using the request kernel cannot satisfy the list while skipping DNS/address checks.
     pub fn check_lists(&self, url: &str) -> Result<(), String> {
         let Some(host) = Url::parse(url).ok().and_then(|u| {
-            u.host_str()
-                .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+            u.host_str().map(list_name)
         }) else {
             return Ok(());
         };
-        if let Some(p) = self.deny.iter().find(|p| matches(p, &host)) {
+        if let Some(p) = self.deny.iter().find(|p| host_matches(p, &host)) {
             return Err(format!("{host} is denied by {p}"));
         }
-        if !self.allow.is_empty() && !self.allow.iter().any(|p| matches(p, &host)) {
+        if !self.allow.is_empty() && !self.allow.iter().any(|p| host_matches(p, &host)) {
             return Err(format!("{host} is not on the allow list"));
         }
         Ok(())
@@ -189,7 +189,7 @@ impl NetGuard {
 
     pub fn with_services(mut self, hosts: impl IntoIterator<Item = String>) -> Self {
         self.services
-            .extend(hosts.into_iter().map(|h| h.to_ascii_lowercase()));
+            .extend(hosts.into_iter().map(|h| h.trim_end_matches('.').to_ascii_lowercase()));
         self
     }
 
@@ -270,6 +270,28 @@ impl NetGuard {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_exit_proxy_reads_the_lists_as_they_were_given() {
+        use crate::rules::HostLists;
+        let p = pol(&["bank.test", "*.cdn.test"], &["ads.cdn.test"]);
+        let l = HostLists::parse_lines(&p.rule_lines()).unwrap();
+        for h in ["bank.test", "a.cdn.test", "cdn.test", "ads.cdn.test", "evilbank.test", "x.bank.test"] {
+            assert_eq!(l.permits(h), p.check_lists(&format!("https://{h}/")).is_ok(), "{h}");
+        }
+        assert!(l.permits("a.cdn.test") && !l.permits("ads.cdn.test") && !l.permits("cdn.test"));
+    }
+
+    #[test]
+    fn an_address_for_another_program_is_refused() {
+        let p = NetPolicy::default();
+        for u in ["mailto:a@b.test", "tel:1", "zoommtg://x.test/j", "file:///etc/passwd", "MAILTO:a@b.test"] {
+            assert!(p.check(u).is_err(), "{u}");
+        }
+        for u in ["https://a.test/", "wss://a.test/", "about:blank", "data:text/html,x", "blob:https://a.test/1"] {
+            assert!(p.check(u).is_ok(), "{u}");
+        }
+    }
+
     fn pol(a: &[&str], d: &[&str]) -> NetPolicy {
         NetPolicy::new(
             &a.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
@@ -308,6 +330,40 @@ mod tests {
         assert!(NetPolicy::new(&["https://x.test".into()], &[]).is_err());
         assert!(NetPolicy::new(&[], &["".into()]).is_err());
         assert!(NetPolicy::new(&["a*b.test".into()], &[]).is_err());
+    }
+
+    /// A deny entry either matches the host the browser will ask for or is refused; it never passes and does nothing.
+    #[test]
+    fn an_entry_is_compared_the_way_a_url_spells_the_host() {
+        use crate::rules::HostLists;
+        for (entry, url) in [
+            ("bücher.example", "http://bücher.example/"),
+            ("BÜCHER.example", "https://xn--bcher-kva.example/"),
+            ("*.bücher.example", "https://www.bücher.example/"),
+            ("банк.укр", "https://xn--80ab2al.xn--j1amh/"),
+            ("203.1", "https://203.0.0.1/"),
+            ("0x08080808", "https://8.8.8.8/"),
+            ("8.8.8.8", "https://134744072/"),
+            ("8.8.8.8", "https://[::ffff:8.8.8.8]/"),
+        ] {
+            let p = pol(&[], &[entry]);
+            assert!(p.check_lists(url).is_err(), "deny {entry} lets {url} through");
+            assert!(pol(&[entry], &[]).check_lists(url).is_ok(), "allow {entry} refuses {url}");
+            let l = HostLists::parse_lines(&p.rule_lines()).unwrap();
+            let host = Url::parse(url).unwrap().host_str().unwrap().to_string();
+            assert!(!l.permits(&host), "the exit proxy lets {host} through deny {entry}");
+        }
+        for raw in ["134744072", "0x8080808", "::ffff:808:808", "8.8.8.8."] {
+            assert!(!HostLists::parse_lines("deny 8.8.8.8\n").unwrap().permits(raw), "{raw}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_entry_is_named_by_its_position_only() {
+        for bad in ["https://u:secret@bank.test/x", "a.test,secret.test", "secret..test", "*.127.1", "xn--secret-\u{e9}.test", "[::1]", "secret.test."] {
+            let e = NetPolicy::new(&[], &["ok.test".into(), bad.into()]).expect_err(bad);
+            assert!(e.contains("deny entry #2") && !e.contains("secret") && !e.contains("127"), "{e}");
+        }
     }
 
     #[test]

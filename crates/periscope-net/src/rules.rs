@@ -194,9 +194,86 @@ fn exempt_name_or_v4(h: &str) -> bool {
     h.parse::<Ipv4Addr>().is_ok() || (h.split('.').all(label) && !h.rsplit('.').next().is_some_and(is_number))
 }
 
+/// A host as the session lists compare it: lower case, no trailing dot or brackets, and one spelling per address, so
+/// that `2130706433` or `[::ffff:7f00:1]` meets an entry for `127.0.0.1`.
+pub fn list_name(host: &str) -> String {
+    let h = host.trim_end_matches('.').trim_matches(['[', ']']).to_ascii_lowercase();
+    match parse_ip_literal(&h) {
+        Some(ip) => ip.to_canonical().to_string(),
+        None => h,
+    }
+}
+
+/// Whether a list entry is written the way [`list_name`] writes hosts. Any other spelling (non-ASCII, upper case,
+/// `127.1`, two hosts in one entry) would match nothing, and a deny entry that matches nothing is a hole.
+pub fn list_entry(e: &str) -> bool {
+    let (wild, host) = match e.strip_prefix("*.") {
+        Some(h) => (true, h),
+        None => (false, e),
+    };
+    exempt_name_or_v4(host) && !host.bytes().any(|b| b.is_ascii_uppercase()) && !(wild && host.parse::<Ipv4Addr>().is_ok())
+}
+
+/// Whether `host` (lower case, no trailing dot) is named by `pattern`: `bank.example`, or `*.bank.example` for its
+/// subdomains only.
+pub fn host_matches(pattern: &str, host: &str) -> bool {
+    match pattern.strip_prefix("*.") {
+        Some(suffix) => host
+            .strip_suffix(suffix)
+            .is_some_and(|sub| sub.len() > 1 && sub.ends_with('.')),
+        None => pattern == host,
+    }
+}
+
+const MAX_HOST_RULES: usize = 1024;
+
+/// One session's site lists as its exit proxy holds them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HostLists {
+    allow: Vec<String>,
+    deny: Vec<String>,
+}
+
+impl HostLists {
+    /// Lines of `allow HOST` and `deny HOST`. A line that cannot be read refuses the whole text.
+    pub fn parse_lines(body: &str) -> Result<HostLists, &'static str> {
+        let mut s = HostLists::default();
+        for line in body.lines().filter(|l| !l.is_empty()) {
+            let (list, host) = match line.split_once(' ') {
+                Some(("allow", h)) => (&mut s.allow, h),
+                Some(("deny", h)) => (&mut s.deny, h),
+                _ => return Err("a rule is `allow HOST` or `deny HOST`"),
+            };
+            if !list_entry(host) {
+                return Err("a rule names a host");
+            }
+            list.push(host.to_string());
+        }
+        if s.allow.len() + s.deny.len() > MAX_HOST_RULES {
+            return Err("too many rules");
+        }
+        Ok(s)
+    }
+
+    /// Deny wins over allow; with an allow list, a host not on it is refused.
+    pub fn permits(&self, host: &str) -> bool {
+        let host = &list_name(host);
+        let on = |l: &[String]| l.iter().any(|p| host_matches(p, host));
+        !on(&self.deny) && (self.allow.is_empty() || on(&self.allow))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rule_that_could_match_nothing_refuses_the_lists() {
+        for h in ["bücher.example", "Bank.test", "127.1", "*.8.8.8.8", "a.test,b.test", "a..test", "a.test.", "[::1]", "*", ""] {
+            assert!(HostLists::parse_lines(&format!("deny {h}\n")).is_err(), "{h}");
+        }
+        assert!(HostLists::parse_lines("deny xn--bcher-kva.example\ndeny *.a_b.test\ndeny 8.8.8.8\n").is_ok());
+    }
 
     // Before this crate existed the control plane and the exit proxy each had a copy of these rules. The comment on
     // a row says which side let it through; rows without one were already refused, or already passed, on both.

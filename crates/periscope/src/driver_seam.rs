@@ -52,10 +52,33 @@ pub trait PageDriver: Send + Sync {
     async fn input(&self, _event: &InputEvent) -> DriverResult<()> {
         Err(Error::Unsupported("this engine takes no raw input".into()))
     }
+    /// Files this session's pages downloaded, held in quarantine; none on an engine that downloads nothing.
+    async fn downloads(&self) -> DriverResult<Vec<Download>> {
+        Ok(Vec::new())
+    }
+    /// The content of one quarantined file, for the person only.
+    async fn download_content(&self, _id: &str) -> DriverResult<ByteStream> {
+        Err(Error::Unsupported("this engine downloads nothing".into()))
+    }
     /// The page's pictures (jpeg) for one viewer: the current one first, then newer ones. Ends with the connection.
     fn frames(&self) -> DriverResult<BoxStream<'static, Vec<u8>>> {
         Err(Error::Unsupported("this engine has no screencast".into()))
     }
+}
+
+/// Bytes on their way to the person.
+pub type ByteStream = std::pin::Pin<
+    Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send>,
+>;
+
+/// A quarantined file. This is all an agent is ever told about it; there is no path.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Download {
+    pub id: String,
+    /// Chosen by the page, so untrusted.
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
 }
 
 pub use periscope_http::request::RenderedPage;
@@ -65,8 +88,13 @@ pub use periscope_core::wire::InputEvent;
 /// One engine connection that can hold several isolated contexts.
 #[async_trait]
 pub trait ContextHost: Send + Sync {
-    /// New isolated context with one page, seeded from `state` when given.
-    async fn new_page(&self, state: Option<&StorageState>) -> DriverResult<Box<dyn PageDriver>>;
+    /// New isolated context with one page, seeded from `state` when given. With host rules in `net`, the context's
+    /// only way out must already hold them when this returns, or it is an error.
+    async fn new_page(
+        &self,
+        state: Option<&StorageState>,
+        net: &NetPolicy,
+    ) -> DriverResult<Box<dyn PageDriver>>;
     /// Engine process memory (rss, limit) as reported by its stats port.
     async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)>;
     /// Says goodbye to the engine so it frees whatever this connection held (a BiDi session).
@@ -211,6 +239,7 @@ pub mod fake {
         pub state: Arc<Mutex<StorageState>>,
         /// Scripted rendered responses; `None` keeps the no-renderer refusal.
         pub render_plan: Option<Arc<Mutex<RenderPlan>>>,
+        pub files: Vec<Download>,
     }
 
     #[async_trait]
@@ -231,6 +260,9 @@ pub mod fake {
         }
         async fn back(&self) -> DriverResult<()> {
             Ok(())
+        }
+        async fn downloads(&self) -> DriverResult<Vec<Download>> {
+            Ok(self.files.clone())
         }
         async fn url(&self) -> DriverResult<String> {
             Ok(self.snapshot.lock().unwrap().url.clone())
