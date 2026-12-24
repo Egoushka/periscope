@@ -26,6 +26,37 @@ struct Need {
 const READ: Need = Need { visible: false, stable: false, enabled: false, editable: false, hit: false, scroll: false };
 const POINTER: Need = Need { visible: true, stable: true, enabled: true, editable: false, hit: true, scroll: true };
 
+/// The options of `click_with`, `hover_with` and `tap_with`. Any of them can be left at its default.
+#[derive(Debug, Clone)]
+pub struct ClickOptions {
+    pub button: MouseButton,
+    /// 2 makes a double click.
+    pub click_count: u32,
+    /// How long the button is held down.
+    pub delay: Duration,
+    /// Where to press, from the top-left corner inside the element's border. The centre when not given.
+    pub position: Option<(f64, f64)>,
+    /// Modifier names held for the events, such as `Shift`.
+    pub modifiers: Vec<String>,
+    /// Skips the checks for visible, stable, enabled and not covered.
+    pub force: bool,
+    /// Does every check but does not press.
+    pub trial: bool,
+}
+
+impl Default for ClickOptions {
+    fn default() -> ClickOptions {
+        ClickOptions { button: MouseButton::Left, click_count: 1, delay: Duration::ZERO, position: None, modifiers: Vec::new(), force: false, trial: false }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Gesture {
+    Hover,
+    Press,
+    Tap,
+}
+
 struct Acted {
     point: Option<(f64, f64)>,
     value: Value,
@@ -115,7 +146,14 @@ impl Locator {
 
     /// Waits until the locator names one element that meets `need`, then runs `op` on it in the same instant.
     async fn act_until(&self, what: &str, deadline: Instant, limit: Duration, need: Need, op: Value) -> Result<Acted> {
+        self.act_at(what, deadline, limit, need, op, Value::Null, false).await
+    }
+
+    /// `act_until` that also answers the point to press: `position` inside the element, or its centre.
+    #[allow(clippy::too_many_arguments)]
+    async fn act_at(&self, what: &str, deadline: Instant, limit: Duration, need: Need, op: Value, position: Value, point: bool) -> Result<Acted> {
         let req = json!({
+            "position": position, "point": point,
             "visible": need.visible, "stable": need.stable, "enabled": need.enabled,
             "editable": need.editable, "hit": need.hit, "scroll": need.scroll, "op": op,
         });
@@ -136,28 +174,42 @@ impl Locator {
     }
 
     /// Moves the pointer onto the element and checks again that nothing covers the spot, because moving can itself
-    /// uncover or cover things. Returns the point once it holds; `press` then clicks there.
-    async fn aim(&self, what: &str, need: Need, press: bool) -> Result<()> {
+    /// uncover or cover things. Makes the gesture once the point holds.
+    async fn aim(&self, what: &str, need: Need, gesture: Gesture, o: &ClickOptions) -> Result<()> {
+        let need = if o.force { Need { scroll: true, ..READ } } else { need };
+        let position = o.position.map_or(Value::Null, |(x, y)| json!({"x": x, "y": y}));
         let limit = self.limit();
         let deadline = Instant::now() + limit;
         loop {
-            let a = self.act_until(what, deadline, limit, need, Value::Null).await?;
+            let a = self.act_at(what, deadline, limit, need, Value::Null, position.clone(), true).await?;
             let Some((x, y)) = a.point else { return Err(Error::invalid(format!("locator.{what}: the element has no clickable point"))) };
             let page = &self.page.inner.page;
-            page.mouse_move(x, y).await?;
-            let seen = self.page.peek(&self.steps, json!({"name": "hit", "x": x, "y": y}), &self.describe()).await?;
-            let reason = match (seen["status"].as_str(), &seen["value"]) {
-                (Some("ok"), v) if v["ok"] == true => None,
-                (Some("ok"), v) => Some(v["reason"].as_str().unwrap_or("the click point is covered").to_string()),
-                _ => Some("element is gone".to_string()),
+            // A finger has no hover, so a tap must not send mouse events first.
+            if gesture != Gesture::Tap {
+                page.mouse_move_with(x, y, &o.modifiers).await?;
+            }
+            let reason = if o.force {
+                None
+            } else {
+                let seen = self.page.peek(&self.steps, json!({"name": "hit", "x": x, "y": y}), &self.describe()).await?;
+                match (seen["status"].as_str(), &seen["value"]) {
+                    (Some("ok"), v) if v["ok"] == true => None,
+                    (Some("ok"), v) => Some(v["reason"].as_str().unwrap_or("the click point is covered").to_string()),
+                    _ => Some("element is gone".to_string()),
+                }
             };
             match reason {
-                None if press => {
-                    page.mouse_down(x, y, MouseButton::Left).await?;
-                    page.mouse_up(x, y, MouseButton::Left).await?;
+                None => {
+                    match gesture {
+                        _ if o.trial => {}
+                        Gesture::Hover => {}
+                        Gesture::Tap => page.touch_tap_with(x, y, &o.modifiers).await?,
+                        Gesture::Press => {
+                            page.mouse_click_with_options(x, y, o.button, o.click_count, o.delay.as_millis() as u64, &o.modifiers).await?
+                        }
+                    }
                     return Ok(());
                 }
-                None => return Ok(()),
                 Some(r) if Instant::now() >= deadline => return Err(self.timed_out(what, limit, &Value::String(r))),
                 Some(_) => {}
             }
@@ -166,12 +218,41 @@ impl Locator {
 
     /// Waits until the element is attached, visible, stable, enabled and not covered, then clicks its centre.
     pub async fn click(&self) -> Result<()> {
-        self.aim("click", POINTER, true).await
+        self.click_with(&ClickOptions::default()).await
+    }
+
+    /// Like `click`, with modifiers held for the mouse events (`Shift` makes a shift-click).
+    pub async fn click_with_modifiers(&self, modifiers: &[String]) -> Result<()> {
+        self.click_with(&ClickOptions { modifiers: modifiers.to_vec(), ..Default::default() }).await
+    }
+
+    pub async fn click_with(&self, options: &ClickOptions) -> Result<()> {
+        self.aim("click", POINTER, Gesture::Press, options).await
+    }
+
+    pub async fn dblclick(&self) -> Result<()> {
+        self.click_with(&ClickOptions { click_count: 2, ..Default::default() }).await
+    }
+
+    /// A touch on the element's centre. The context must have touch turned on (`hasTouch`).
+    pub async fn tap(&self) -> Result<()> {
+        self.tap_with(&ClickOptions::default()).await
+    }
+
+    pub async fn tap_with(&self, options: &ClickOptions) -> Result<()> {
+        if !self.page.has_touch() {
+            return Err(self.prefixed("tap", Error::invalid("The page does not support tap. Use hasTouch context option to enable touch support.")));
+        }
+        self.aim("tap", POINTER, Gesture::Tap, options).await
     }
 
     /// Like `click` without the press, and without needing the element to be enabled.
     pub async fn hover(&self) -> Result<()> {
-        self.aim("hover", Need { enabled: false, ..POINTER }, false).await
+        self.hover_with(&ClickOptions::default()).await
+    }
+
+    pub async fn hover_with(&self, options: &ClickOptions) -> Result<()> {
+        self.aim("hover", Need { enabled: false, ..POINTER }, Gesture::Hover, options).await
     }
 
     /// Waits until the element is visible, enabled and editable, then replaces its content with `text`.
@@ -233,6 +314,12 @@ impl Locator {
     /// Picks the options whose value or label equals each of `values` (one, unless the list allows several) and
     /// returns the values now selected. Waits for the options to exist.
     pub async fn select_option(&self, values: &[&str]) -> Result<Vec<String>> {
+        let list: Vec<Value> = values.iter().map(|v| json!(v)).collect();
+        self.select_option_values(&list).await
+    }
+
+    /// Picks options by string value/label, or by an object with `value`, `label` or `index`.
+    pub async fn select_option_values(&self, values: &[Value]) -> Result<Vec<String>> {
         let need = Need { visible: true, enabled: true, ..READ };
         let a = self.act("select_option", need, json!({"name": "select", "values": values})).await?;
         Ok(a.value.as_array().map(|v| v.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default())
@@ -248,6 +335,37 @@ impl Locator {
     pub async fn inner_text(&self) -> Result<String> {
         let a = self.act("inner_text", READ, json!({"name": "innerText"})).await?;
         Ok(a.value.as_str().unwrap_or_default().to_string())
+    }
+
+    pub async fn inner_html(&self) -> Result<String> {
+        let a = self.act("inner_html", READ, json!({"name": "innerHTML"})).await?;
+        Ok(a.value.as_str().unwrap_or_default().to_string())
+    }
+
+    pub async fn is_enabled(&self) -> Result<bool> {
+        Ok(self.act("is_enabled", READ, json!({"name": "isEnabled"})).await?.value == true)
+    }
+
+    pub async fn is_disabled(&self) -> Result<bool> {
+        Ok(self.act("is_disabled", READ, json!({"name": "isDisabled"})).await?.value == true)
+    }
+
+    pub async fn is_editable(&self) -> Result<bool> {
+        Ok(self.act("is_editable", READ, json!({"name": "isEditable"})).await?.value == true)
+    }
+
+    pub async fn blur(&self) -> Result<()> {
+        self.act("blur", READ, json!({"name": "blur"})).await.map(|_| ())
+    }
+
+    /// Waits until the element is visible, then selects all its text and focuses it.
+    pub async fn select_text(&self) -> Result<()> {
+        self.act("select_text", Need { visible: true, ..READ }, json!({"name": "selectText"})).await.map(|_| ())
+    }
+
+    /// Fires a synthetic event on the element without any check but that it is attached.
+    pub async fn dispatch_event(&self, event: &str, init: Value) -> Result<()> {
+        self.act("dispatch_event", READ, json!({"name": "dispatch", "type": event, "init": init})).await.map(|_| ())
     }
 
     pub async fn get_attribute(&self, name: &str) -> Result<Option<String>> {
@@ -312,6 +430,11 @@ impl Locator {
     /// Either this locator's matches or `other`'s, both read from the document.
     pub fn or(&self, other: &Locator) -> Locator {
         Locator::new(self.page.clone(), vec![Step::Or { left: self.steps.clone(), right: other.steps.clone() }])
+    }
+
+    /// The elements that both this locator and `other` match.
+    pub fn and(&self, other: &Locator) -> Locator {
+        self.chain(Step::And { right: other.steps.clone() })
     }
 
     /// Keeps the elements that contain a match of `inner`.

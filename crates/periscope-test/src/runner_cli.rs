@@ -3,13 +3,17 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use regex::Regex;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as AsyncMutex;
+
+use periscope_test::procgroup::{self, GroupChild};
+use periscope_test::resources;
 
 struct Options {
     config: Option<PathBuf>,
@@ -81,6 +85,16 @@ fn find_config(base: &Path, explicit: Option<&PathBuf>) -> Result<PathBuf, Strin
     Err(format!("no playwright.config.* in {}", base.display()))
 }
 
+static CONFIG_ENV: OnceLock<Vec<(String, String)>> = OnceLock::new();
+
+fn config_env() -> &'static [(String, String)] {
+    CONFIG_ENV.get().map(Vec::as_slice).unwrap_or(&[])
+}
+
+fn with_config_env(cmd: &mut Command) {
+    cmd.envs(config_env().iter().map(|(k, v)| (k.as_str(), v.as_str())));
+}
+
 fn load_config(pkg: &Path, config_path: &Path, base: &Path) -> Result<Value, String> {
     let worker = pkg.join("src/worker.ts");
     let out = std::process::Command::new(node_bin())
@@ -95,7 +109,68 @@ fn load_config(pkg: &Path, config_path: &Path, base: &Path) -> Result<Value, Str
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let line = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
-    serde_json::from_str(line).map_err(|e| format!("bad config JSON: {e}\n{text}"))
+    let mut value: Value = serde_json::from_str(line).map_err(|e| format!("bad config JSON: {e}\n{text}"))?;
+    if let Some(obj) = value.as_object_mut() {
+        if let Some(env) = obj.remove("__periscopeEnv") {
+            let pairs: Vec<(String, String)> = env
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let _ = CONFIG_ENV.set(pairs);
+        }
+    }
+    Ok(value)
+}
+
+/// Compiles `testIgnore` entries from the config JSON: glob strings and `{__periscopeRegex, flags}` markers
+/// (the worker serializes RegExp values that way).
+fn compile_spec_patterns(cfg: &Value, key: &str) -> Vec<Regex> {
+    let Some(v) = cfg.get(key).filter(|v| !v.is_null()) else { return Vec::new() };
+    let entries: Vec<&Value> = match v {
+        Value::Array(a) => a.iter().collect(),
+        other => vec![other],
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let (source, flags) = match entry {
+            Value::String(s) => (glob_to_regex(s), ""),
+            Value::Object(o) => match o.get("__periscopeRegex").and_then(Value::as_str) {
+                Some(src) => (src.to_string(), o.get("flags").and_then(Value::as_str).unwrap_or("")),
+                None => (glob_to_regex(o.get("source").and_then(Value::as_str).unwrap_or("")), ""),
+            },
+            _ => continue,
+        };
+        let prefix = if flags.contains('i') { "(?i)" } else { "" };
+        if let Ok(re) = Regex::new(&format!("{prefix}{source}")) {
+            out.push(re);
+        }
+    }
+    out
+}
+
+fn glob_to_regex(glob: &str) -> String {
+    let mut re = String::from("^");
+    let mut chars = glob.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => {
+                if chars.peek() == Some(&'*') {
+                    chars.next();
+                    re.push_str(".*");
+                } else {
+                    re.push_str("[^/]*");
+                }
+            }
+            '?' => re.push_str("[^/]"),
+            other => re.push_str(&regex::escape(&other.to_string())),
+        }
+    }
+    re.push('$');
+    re
 }
 
 fn discover_specs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -129,7 +204,7 @@ fn discover_specs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 
 struct Worker {
     id: String,
-    child: Child,
+    group: GroupChild,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
 }
@@ -146,24 +221,35 @@ impl Worker {
         let worker_script = pkg.join("src/worker.ts");
         let config_text = serde_json::to_string(config).unwrap_or_else(|_| "{}".into());
         let specs_text = serde_json::to_string(&specs.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>()).unwrap_or_else(|_| "[]".into());
-        let mut child = Command::new(node_bin())
-            .arg(&worker_script)
+        let mut cmd = Command::new(node_bin());
+        cmd.arg(&worker_script)
             .current_dir(base)
             .env("PERISCOPE_CONFIG", config_text)
             .env("PERISCOPE_SPECS", specs_text)
             .env("PERISCOPE_TEST_BIN", bin)
             .env("PERISCOPE_WORKER_ID", id.to_string())
+            .envs(config_env().iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("cannot start node worker: {e}"))?;
-        let stdin = child.stdin.take().ok_or_else(|| "worker has no stdin".to_string())?;
-        let stdout = child.stdout.take().ok_or_else(|| "worker has no stdout".to_string())?;
+            .stderr(Stdio::inherit());
+        let mut group = GroupChild::spawn(&mut cmd).map_err(|e| format!("cannot start node worker: {e}"))?;
+        let stdin = match group.child.stdin.take() {
+            Some(s) => s,
+            None => {
+                group.terminate(Duration::from_millis(500)).await;
+                return Err("worker has no stdin".to_string());
+            }
+        };
+        let stdout = match group.child.stdout.take() {
+            Some(s) => s,
+            None => {
+                group.terminate(Duration::from_millis(500)).await;
+                return Err("worker has no stdout".to_string());
+            }
+        };
         let mut w = Worker {
             id: id.to_string(),
-            child,
+            group,
             stdin,
             lines: BufReader::new(stdout).lines(),
         };
@@ -172,10 +258,17 @@ impl Worker {
             match w.read().await {
                 Some(msg) => match msg.get("type").and_then(Value::as_str) {
                     Some("ready") => return Ok(w),
-                    Some("fatal") => return Err(format!("worker {id} failed: {}", msg.get("error").and_then(Value::as_str).unwrap_or("unknown"))),
+                    Some("fatal") => {
+                        let error = format!("worker {id} failed: {}", msg.get("error").and_then(Value::as_str).unwrap_or("unknown"));
+                        w.shutdown().await;
+                        return Err(error);
+                    }
                     _ => {}
                 },
-                None => return Err(format!("worker {id} exited before ready")),
+                None => {
+                    w.shutdown().await;
+                    return Err(format!("worker {id} exited before ready"));
+                }
             }
         }
     }
@@ -212,29 +305,101 @@ impl Worker {
 
     async fn shutdown(mut self) {
         let _ = self.send(json!({"cmd": "exit"})).await;
-        let _ = tokio::time::timeout(Duration::from_secs(4), self.child.wait()).await;
-        let _ = self.child.kill().await;
+        let exited = self.group.wait_child(Duration::from_secs(4)).await;
+        // Even after the worker exits, its `serve` child or browser may still be in the group.
+        self.group.terminate(if exited { Duration::from_millis(500) } else { Duration::from_millis(2000) }).await;
     }
 }
 
 struct WebServer {
-    child: Option<Child>,
-    pid: Option<u32>,
+    group: Option<GroupChild>,
 }
 
 impl WebServer {
     async fn stop(&mut self) {
-        if let Some(pid) = self.pid.take() {
-            let group = format!("-{pid}");
-            let _ = std::process::Command::new("kill").args(["-TERM", "--", &group]).status();
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let _ = std::process::Command::new("kill").args(["-KILL", "--", &group]).status();
+        if let Some(mut group) = self.group.take() {
+            group.terminate(Duration::from_secs(2)).await;
         }
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+    }
+}
+
+/// The config's `globalSetup`, kept alive until the run ends so its returned teardown runs.
+struct GlobalSetup {
+    group: GroupChild,
+    stdin: Option<ChildStdin>,
+    lines: Lines<BufReader<ChildStdout>>,
+}
+
+impl GlobalSetup {
+    async fn start(pkg: &Path, base: &Path, config_path: &Path, workers: usize, bin: &Path) -> Result<Option<GlobalSetup>, String> {
+        let worker_script = pkg.join("src/worker.ts");
+        let mut cmd = Command::new(node_bin());
+        cmd.arg(&worker_script)
+            .arg("global-setup")
+            .arg(config_path)
+            .arg(workers.to_string())
+            .current_dir(base)
+            .env("PERISCOPE_TEST_BIN", bin)
+            .envs(config_env().iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let mut group = GroupChild::spawn(&mut cmd).map_err(|e| format!("cannot start node for globalSetup: {e}"))?;
+        let stdin = match group.child.stdin.take() {
+            Some(s) => s,
+            None => {
+                group.terminate(Duration::from_secs(1)).await;
+                return Err("globalSetup has no stdin".to_string());
+            }
+        };
+        let stdout = match group.child.stdout.take() {
+            Some(s) => s,
+            None => {
+                group.terminate(Duration::from_secs(1)).await;
+                return Err("globalSetup has no stdout".to_string());
+            }
+        };
+        let mut gs = GlobalSetup { group, stdin: Some(stdin), lines: BufReader::new(stdout).lines() };
+        let line = tokio::time::timeout(Duration::from_secs(120), gs.lines.next_line()).await;
+        match line {
+            Ok(Ok(Some(text))) => {
+                if text.contains("\"fatal\"") {
+                    gs.abort().await;
+                    return Err(format!("globalSetup failed: {text}"));
+                }
+                Ok(Some(gs))
+            }
+            Ok(Ok(None)) => {
+                gs.abort().await;
+                Err("globalSetup exited before it was ready".to_string())
+            }
+            Ok(Err(e)) => {
+                gs.abort().await;
+                Err(format!("globalSetup read failed: {e}"))
+            }
+            Err(_) => {
+                gs.abort().await;
+                Err("globalSetup timed out".to_string())
+            }
         }
-        self.child = None;
+    }
+
+    /// Stops globalSetup without asking it to run its teardown (startup failed).
+    async fn abort(mut self) {
+        self.stdin.take();
+        self.group.terminate(Duration::from_secs(1)).await;
+    }
+
+    async fn stop(mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b"teardown\n").await;
+            let _ = stdin.flush().await;
+            drop(stdin);
+            let exited = self.group.wait_child(Duration::from_secs(15)).await;
+            self.group.terminate(if exited { Duration::from_millis(500) } else { Duration::from_secs(2) }).await;
+        } else {
+            self.group.terminate(Duration::from_secs(1)).await;
+        }
     }
 }
 
@@ -289,22 +454,19 @@ async fn start_web_server(cfg: &Value, base: &Path) -> Result<Option<WebServer>,
         cmd.current_dir(base)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .kill_on_drop(true);
-        let child = cmd.spawn().map_err(|e| format!("cannot start webServer: {e}"))?;
-        let pid = child.id();
-        let mut ws = WebServer { child: Some(child), pid };
+            .stderr(Stdio::null());
+        with_config_env(&mut cmd);
+        let group = GroupChild::spawn(&mut cmd).map_err(|e| format!("cannot start webServer: {e}"))?;
+        let mut ws = WebServer { group: Some(group) };
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
             if http_reachable(&url).await {
                 break;
             }
-            if let Some(child) = ws.child.as_mut() {
-                if let Ok(Some(status)) = child.try_wait() {
-                    let _ = ws.stop().await;
-                    return Err(format!("webServer `{command}` exited early ({status}) before {url} was ready"));
-                }
+            let exited = ws.group.as_mut().and_then(|g| g.try_wait());
+            if let Some(status) = exited {
+                let _ = ws.stop().await;
+                return Err(format!("webServer `{command}` exited early ({status}) before {url} was ready"));
             }
             if Instant::now() >= deadline {
                 let _ = ws.stop().await;
@@ -341,7 +503,18 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
 
     let test_dir = cfg.get("testDir").and_then(Value::as_str).map(|d| base.join(d)).unwrap_or_else(|| base.clone());
     let mut specs = Vec::new();
-    discover_specs(&test_dir, &mut specs)?;
+    if let Err(e) = discover_specs(&test_dir, &mut specs) {
+        if let Some(mut ws) = webserver.take() { ws.stop().await; }
+        return Err(e);
+    }
+    let ignore = compile_spec_patterns(&cfg, "testIgnore");
+    if !ignore.is_empty() {
+        specs.retain(|p| {
+            let rel = p.strip_prefix(&test_dir).unwrap_or(p).to_string_lossy().replace('\\', "/");
+            let abs = p.to_string_lossy().replace('\\', "/");
+            !ignore.iter().any(|re| re.is_match(&rel) || re.is_match(&abs))
+        });
+    }
     if specs.is_empty() {
         if let Some(mut ws) = webserver.take() { ws.stop().await; }
         return Err(format!("no spec files under {}", test_dir.display()));
@@ -369,25 +542,46 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
         .or_else(|| std::env::var("PERISCOPE_WORKERS").ok().and_then(|s| s.parse().ok()))
         .unwrap_or_else(|| {
             let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-            // Playwright-style scaling: half the box, capped so one suite does not take the machine.
-            (cores / 2).clamp(1, 12)
+            resources::default_worker_count(cores, resources::available_memory_bytes())
         });
     let worker_count = requested_workers.max(1);
 
+    let global_setup = match GlobalSetup::start(&pkg, &base, &config_path, worker_count, &exe).await {
+        Ok(gs) => gs,
+        Err(e) => {
+            if let Some(mut ws) = webserver.take() { ws.stop().await; }
+            return Err(e);
+        }
+    };
+
     // One worker lists the tests; it becomes worker 1 of the pool.
-    let mut first = Worker::spawn(1, &pkg, &base, &cfg, &specs, &exe).await?;
-    first.send(json!({"cmd": "list"})).await?;
+    let mut first = match Worker::spawn(1, &pkg, &base, &cfg, &specs, &exe).await {
+        Ok(w) => w,
+        Err(e) => {
+            if let Some(gs) = global_setup { gs.stop().await; }
+            if let Some(mut ws) = webserver.take() { ws.stop().await; }
+            return Err(e);
+        }
+    };
+    if let Err(e) = first.send(json!({"cmd": "list"})).await {
+        first.shutdown().await;
+        if let Some(gs) = global_setup { gs.stop().await; }
+        if let Some(mut ws) = webserver.take() { ws.stop().await; }
+        return Err(e);
+    }
     let tests_msg = loop {
         match first.read().await {
             Some(m) if m.get("type").and_then(Value::as_str) == Some("tests") => break m,
             Some(m) if m.get("type").and_then(Value::as_str) == Some("fatal") => {
                 first.shutdown().await;
+                if let Some(gs) = global_setup { gs.stop().await; }
                 if let Some(mut ws) = webserver.take() { ws.stop().await; }
                 return Err(format!("list failed: {}", m.get("error").and_then(Value::as_str).unwrap_or("unknown")));
             }
             Some(_) => continue,
             None => {
                 first.shutdown().await;
+                if let Some(gs) = global_setup { gs.stop().await; }
                 if let Some(mut ws) = webserver.take() { ws.stop().await; }
                 return Err("worker exited while listing tests".to_string());
             }
@@ -428,6 +622,7 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
     let total = queue.len();
     if total == 0 {
         first.shutdown().await;
+        if let Some(gs) = global_setup { gs.stop().await; }
         if let Some(mut ws) = webserver.take() { ws.stop().await; }
         for (name, _) in &skipped {
             println!("-  {name}");
@@ -445,10 +640,12 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
         }
     }
     if !spawn_errors.is_empty() && workers.is_empty() {
+        if let Some(gs) = global_setup { gs.stop().await; }
         if let Some(mut ws) = webserver.take() { ws.stop().await; }
         return Err(spawn_errors.join("\n"));
     }
 
+    let fully_parallel = cfg.get("fullyParallel").and_then(Value::as_bool).unwrap_or(false);
     let queue = Arc::new(AsyncMutex::new(queue));
     let started = Instant::now();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
@@ -459,41 +656,63 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
         let tx = tx.clone();
         let max_retries = retries;
         handles.push(tokio::spawn(async move {
-            loop {
-                let task = { queue.lock().await.pop_front() };
-                let Some(task) = task else { break };
-                if let Err(e) = worker.send(json!({"cmd": "run", "test": task.test.get("id"), "use": task.project_use})).await {
-                    let _ = tx.send(json!({"type": "result", "worker": worker.id, "key": task.key, "task": task.test, "project": task.project_name, "status": "failed", "error": e, "durationMs": 0, "attempt": task.attempt}));
-                    break;
-                }
-                let msg = loop {
-                    match worker.read().await {
-                        Some(m) if m.get("type").and_then(Value::as_str) == Some("result") => break Some(m),
-                        Some(m) if m.get("type").and_then(Value::as_str) == Some("fatal") => break Some(m),
-                        Some(_) => continue,
-                        None => break None,
-                    }
-                };
-                match msg {
-                    Some(m) => {
-                        let mut out = m;
-                        out["key"] = json!(task.key);
-                        out["task"] = task.test.clone();
-                        out["project"] = json!(task.project_name);
-                        out["worker"] = json!(worker.id);
-                        out["attempt"] = json!(task.attempt);
-                        let failed = out.get("status").and_then(Value::as_str) == Some("failed");
-                        if failed && task.attempt < max_retries {
-                            let mut retry = task.clone();
-                            retry.attempt += 1;
-                            queue.lock().await.push_back(retry);
-                            let _ = tx.send(json!({"type": "retry", "key": task.key}));
-                        } else {
-                            let _ = tx.send(out);
+            'worker: loop {
+                // With fullyParallel off, a file's tests stay together on one worker so serial suites and
+                // per-file beforeAll/afterAll keep their order and run once.
+                let batch: Vec<Task> = {
+                    let mut q = queue.lock().await;
+                    let Some(first) = q.pop_front() else { break };
+                    let mut batch = vec![first];
+                    if !fully_parallel {
+                        let project = batch[0].project_name.clone();
+                        let file = batch[0].test.get("file").cloned();
+                        loop {
+                            let same = q.front()
+                                .map(|n| n.project_name == project && n.test.get("file") == file.as_ref())
+                                .unwrap_or(false);
+                            if !same {
+                                break;
+                            }
+                            batch.push(q.pop_front().unwrap());
                         }
                     }
-                    None => {
-                        let _ = tx.send(json!({"type": "result", "worker": worker.id, "key": task.key, "task": task.test, "project": task.project_name, "status": "failed", "error": "worker exited before the test finished", "durationMs": 0, "attempt": task.attempt}));
+                    batch
+                };
+                for mut task in batch {
+                    loop {
+                        if let Err(e) = worker.send(json!({"cmd": "run", "test": task.test.get("id"), "use": task.project_use, "project": task.project_name})).await {
+                            let _ = tx.send(json!({"type": "result", "worker": worker.id, "key": task.key, "task": task.test, "project": task.project_name, "status": "failed", "error": e, "durationMs": 0, "attempt": task.attempt}));
+                            break 'worker;
+                        }
+                        let msg = loop {
+                            match worker.read().await {
+                                Some(m) if m.get("type").and_then(Value::as_str) == Some("result") => break Some(m),
+                                Some(m) if m.get("type").and_then(Value::as_str) == Some("fatal") => break Some(m),
+                                Some(_) => continue,
+                                None => break None,
+                            }
+                        };
+                        match msg {
+                            Some(m) => {
+                                let mut out = m;
+                                out["key"] = json!(task.key);
+                                out["task"] = task.test.clone();
+                                out["project"] = json!(task.project_name);
+                                out["worker"] = json!(worker.id);
+                                out["attempt"] = json!(task.attempt);
+                                let failed = out.get("status").and_then(Value::as_str) == Some("failed");
+                                if failed && task.attempt < max_retries {
+                                    task.attempt += 1;
+                                    let _ = tx.send(json!({"type": "retry", "key": task.key}));
+                                    continue;
+                                }
+                                let _ = tx.send(out);
+                            }
+                            None => {
+                                let _ = tx.send(json!({"type": "result", "worker": worker.id, "key": task.key, "task": task.test, "project": task.project_name, "status": "failed", "error": "worker exited before the test finished", "durationMs": 0, "attempt": task.attempt}));
+                                break 'worker;
+                            }
+                        }
                         break;
                     }
                 }
@@ -568,6 +787,7 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
     for h in handles {
         let _ = h.await;
     }
+    if let Some(gs) = global_setup { gs.stop().await; }
     if let Some(mut ws) = webserver.take() { ws.stop().await; }
     let elapsed = started.elapsed();
 
@@ -771,10 +991,10 @@ fn tree_rss_kb(root: u32) -> u64 {
 async fn measure_command(mut cmd: Command) -> Result<Measured, String> {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let started = Instant::now();
-    let mut child = cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
-    let pid = child.id().unwrap_or(0);
-    let mut stdout = child.stdout.take().ok_or_else(|| "child has no stdout".to_string())?;
-    let mut stderr = child.stderr.take().ok_or_else(|| "child has no stderr".to_string())?;
+    let mut group = GroupChild::spawn(&mut cmd).map_err(|e| format!("spawn: {e}"))?;
+    let pid = group.pid();
+    let mut stdout = group.child.stdout.take().ok_or_else(|| "child has no stdout".to_string())?;
+    let mut stderr = group.child.stderr.take().ok_or_else(|| "child has no stderr".to_string())?;
     let out_task = tokio::spawn(async move {
         let mut buf = Vec::new();
         let _ = stdout.read_to_end(&mut buf).await;
@@ -788,7 +1008,7 @@ async fn measure_command(mut cmd: Command) -> Result<Measured, String> {
     let mut peak = if pid > 0 { tree_rss_kb(pid) } else { 0 };
     let status = loop {
         tokio::select! {
-            s = child.wait() => break s.map_err(|e| format!("wait: {e}"))?,
+            s = group.wait() => break s.map_err(|e| format!("wait: {e}"))?,
             _ = tokio::time::sleep(Duration::from_millis(100)) => {
                 if pid > 0 {
                     peak = peak.max(tree_rss_kb(pid));
@@ -797,6 +1017,9 @@ async fn measure_command(mut cmd: Command) -> Result<Measured, String> {
         }
     };
     let wall_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    // The measured tool is the group leader; if it exited with anything still in its group, stop it so
+    // the output readers see EOF.
+    group.terminate(Duration::from_millis(100)).await;
     let stdout = out_task.await.unwrap_or_default();
     let stderr = err_task.await.unwrap_or_default();
     let exit = status.code().map(|c| format!("exit {c}")).unwrap_or_else(|| "signal".to_string());
@@ -955,6 +1178,7 @@ fn build_tool_command(
         cmd.arg("--workers").arg(w.to_string());
     }
     cmd.current_dir(suite);
+    with_config_env(&mut cmd);
     Ok(cmd)
 }
 
@@ -1254,20 +1478,36 @@ async fn run_bench(raw: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+async fn with_termination<F>(future: F, grace: Duration) -> Result<i32, String>
+where
+    F: std::future::Future<Output = Result<i32, String>>,
+{
+    tokio::pin!(future);
+    tokio::select! {
+        result = &mut future => result,
+        code = procgroup::wait_for_termination() => {
+            // TERM first so workers/RPC servers/webservers can close browsers and clean up, then KILL
+            // anything still alive after the grace period.
+            procgroup::terminate_all_registered(grace, procgroup::KILL_WAIT).await;
+            Ok(code)
+        }
+    }
+}
+
 pub async fn main(args: Vec<String>) -> i32 {
     let Some(cmd) = args.first().map(String::as_str) else {
         eprintln!("usage: periscope-test <serve|run|bench|trace> ...");
         return 2;
     };
     match cmd {
-        "run" => match run_suite(parse_run_args(&args[1..])).await {
+        "run" => match with_termination(run_suite(parse_run_args(&args[1..])), procgroup::TERM_GRACE).await {
             Ok(code) => code,
             Err(e) => {
                 eprintln!("periscope-test run: {e}");
                 2
             }
         },
-        "bench" => match run_bench(&args[1..]).await {
+        "bench" => match with_termination(run_bench(&args[1..]), procgroup::NESTED_TERM_GRACE).await {
             Ok(code) => code,
             Err(e) => {
                 eprintln!("periscope-test bench: {e}");

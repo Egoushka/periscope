@@ -2001,9 +2001,11 @@ name = "periscope-test"
 version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
+ "libc",
  "periscope",
  "periscope-driver",
  "periscope-engines",
+ "regex",
  "serde",
  "serde_json",
  "tokio",

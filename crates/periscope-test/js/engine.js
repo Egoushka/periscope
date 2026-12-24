@@ -74,6 +74,20 @@
     return r.width > 0 && r.height > 0;
   }
 
+  // Whether the element's box overlaps the viewport by at least `ratio` of its area.
+  function inViewport(el, ratio) {
+    if (!el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    const w = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+    const h = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+    if (w <= 0 || h <= 0) return false;
+    const area = r.width * r.height;
+    const seen = area > 0 ? (w * h) / area : 0;
+    return seen >= (ratio || 0);
+  }
+
   // Hidden from the accessibility tree: what getByRole leaves out unless asked.
   function inaccessible(el) {
     if (getComputedStyle(el).visibility === 'hidden') return true;
@@ -236,6 +250,10 @@
       const both = new Set([...resolve(st.left), ...resolve(st.right)]);
       return Array.from(both).sort((a, b) => (a === b ? 0 : a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
     }
+    if (st.kind === 'and') {
+      const set = new Set(resolve(st.right));
+      return cur.filter((el) => set.has(el));
+    }
     const found = [];
     for (const root of cur) for (const el of searchStep(root, st)) found.push(el);
     const unique = Array.from(new Set(found));
@@ -373,8 +391,14 @@
     if (el.tagName !== 'SELECT') throw new Fail('invalid', 'element is not a <select>: ' + describeEl(el));
     const chosen = [];
     for (const v of values) {
-      const opt = Array.from(el.options).find((o) => o.value === v || o.label === v);
-      if (!opt) throw new Retry('option "' + v + '" is not in the list yet');
+      // A plain string is a value or a label; an object must match in every field it gives.
+      const plain = v === null || typeof v !== 'object';
+      const opt = Array.from(el.options).find((o, i) => plain
+        ? o.value === String(v) || o.label === String(v)
+        : (v.value === undefined || o.value === String(v.value)) &&
+          (v.label === undefined || o.label === String(v.label)) &&
+          (v.index === undefined || i === Number(v.index)));
+      if (!opt) throw new Retry('option "' + (plain ? v : v.value ?? v.label ?? v.index) + '" is not in the list yet');
       chosen.push(opt);
     }
     const picked = el.multiple ? chosen : chosen.slice(0, 1);
@@ -389,6 +413,32 @@
     switch (op.name) {
       case 'textContent': return el.textContent;
       case 'innerText': return el.innerText;
+      case 'innerHTML': return el.innerHTML;
+      case 'blur': if (typeof el.blur === 'function') el.blur(); return null;
+      case 'isDisabled': return isDisabled(el);
+      case 'isEnabled': return !isDisabled(el);
+      case 'isEditable': return !isDisabled(el) && !isReadonly(el);
+      case 'selectText': {
+        const tag = el.nodeName.toLowerCase();
+        if (tag === 'input') { el.select(); el.focus(); return null; }
+        if (tag === 'textarea') {
+          el.selectionStart = 0;
+          el.selectionEnd = el.value.length;
+          el.focus();
+          return null;
+        }
+        let focusTarget = el;
+        while (focusTarget.isContentEditable && focusTarget.parentElement && focusTarget.parentElement.isContentEditable) focusTarget = focusTarget.parentElement;
+        focusTarget.focus();
+        const range = el.ownerDocument.createRange();
+        range.selectNodeContents(el);
+        const selection = el.ownerDocument.defaultView.getSelection();
+        if (selection) {
+          selection.removeAllRanges();
+          selection.addRange(range);
+        }
+        return null;
+      }
       case 'attr': return el.getAttribute(op.arg);
       case 'inputValue':
         if (!/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) throw new Fail('invalid', 'element is not an <input>, <textarea> or <select>: ' + describeEl(el));
@@ -411,6 +461,19 @@
       case 'hit': {
         const why = hitBlocker(el, { x: op.x, y: op.y });
         return why ? { ok: false, reason: why } : { ok: true };
+      }
+      case 'dispatch': {
+        const type = String(op.type);
+        const init = Object.assign({ bubbles: true, cancelable: true, composed: true }, op.init || {});
+        let ev;
+        if (/^pointer/.test(type) && typeof PointerEvent === 'function') ev = new PointerEvent(type, init);
+        else if (/^(click|dblclick|contextmenu|mouse|auxclick)/.test(type) || 'detail' in init || 'button' in init || 'buttons' in init || 'clientX' in init) ev = new MouseEvent(type, init);
+        else if (/^(key)/.test(type)) ev = new KeyboardEvent(type, init);
+        else if (/^(focus|blur)$/.test(type)) ev = new FocusEvent(type, init);
+        else if (/^input$/.test(type)) ev = new InputEvent(type, init);
+        else ev = new Event(type, init);
+        el.dispatchEvent(ev);
+        return null;
       }
       default: throw new Fail('invalid', 'unknown operation "' + op.name + '"');
     }
@@ -510,21 +573,28 @@
       if (req.enabled && isDisabled(el)) { w.last = 'element is not enabled'; return undefined; }
       if (req.editable && isReadonly(el)) { w.last = 'element is read-only'; return undefined; }
       let point = null;
-      if (req.hit) {
-        point = clickPoint(el);
+      if (req.point || req.hit || req.position) {
+        if (req.position) {
+          const r = el.getBoundingClientRect();
+          point = { x: r.left + el.clientLeft + Number(req.position.x || 0), y: r.top + el.clientTop + Number(req.position.y || 0) };
+        } else {
+          point = clickPoint(el);
+        }
         if (!point) { w.last = 'element is outside of the viewport'; return undefined; }
-        const why = hitBlocker(el, point);
-        if (why) {
-          // Something fixed covers the spot (a sticky footer or bar): bring the element to the middle of the
-          // viewport once so the point is free, as a person would scroll the page.
-          if (req.scroll && !w.scrolled) {
-            w.scrolled = true;
-            el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        if (req.hit) {
+          const why = hitBlocker(el, point);
+          if (why) {
+            // Something fixed covers the spot (a sticky footer or bar): bring the element to the middle of the
+            // viewport once so the point is free, as a person would scroll the page.
+            if (req.scroll && !w.scrolled) {
+              w.scrolled = true;
+              el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+              w.last = why;
+              return undefined;
+            }
             w.last = why;
             return undefined;
           }
-          w.last = why;
-          return undefined;
         }
       }
       return { status: 'ready', point, value: runOp(el, req.op) };
@@ -560,6 +630,7 @@
       case 'detached': return { pass: !el, received: el ? 'attached' : 'detached' };
       case 'visible': return { pass: !!el && isVisible(el), received: el && isVisible(el) ? 'visible' : 'hidden' };
       case 'hidden': return { pass: !el || !isVisible(el), received: el && isVisible(el) ? 'visible' : 'hidden' };
+      case 'inViewport': { const on = !!el && inViewport(el, spec.ratio || 0); return { pass: on, received: on ? 'in viewport' : 'outside viewport' }; }
     }
     if (!el) return { pass: false, missing: true };
     switch (spec.kind) {
@@ -577,6 +648,19 @@
       case 'attribute': {
         const v = el.getAttribute(spec.name);
         return { pass: v !== null && matcher(spec.expected, false)(v), received: v };
+      }
+      case 'empty': {
+        const isField = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
+        const v = isField ? el.value : String(el.textContent || '').trim();
+        return { pass: !v, received: v ? 'not empty' : 'empty' };
+      }
+      case 'css': {
+        const v = getComputedStyle(el, spec.pseudo ? '::' + spec.pseudo : undefined).getPropertyValue(spec.name);
+        return { pass: matcher(spec.expected, false)(v), received: v };
+      }
+      case 'accessibleName': {
+        const name = W.nameOf(el, W.roleOf(el)) || '';
+        return { pass: matcher(spec.expected, true)(name), received: name };
       }
       default: throw new Fail('invalid', 'unknown assertion "' + spec.kind + '"');
     }

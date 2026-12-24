@@ -36,7 +36,7 @@ fn received(kind: &str, last: &Value) -> String {
     let got = &last["received"];
     match (kind, got) {
         (_, Value::Null) => "<not set>".to_string(),
-        ("text" | "value" | "attribute" | "class" | "url" | "title", Value::String(s)) => format!("{s:?}"),
+        ("text" | "value" | "attribute" | "class" | "url" | "title" | "css" | "accessibleName", Value::String(s)) => format!("{s:?}"),
         (_, Value::String(s)) => s.clone(),
         (_, other) => other.to_string(),
     }
@@ -117,6 +117,17 @@ impl Expect {
         self.check("to_be_hidden", "hidden", json!({}), "hidden".into()).await
     }
 
+    /// The element is in the document, whether or not it is visible.
+    pub async fn to_be_attached(&self) -> Result<()> {
+        self.check("to_be_attached", "attached", json!({}), "attached".into()).await
+    }
+
+    /// The element intersects the viewport, by at least `ratio` of its box when given.
+    pub async fn to_be_in_viewport(&self, ratio: Option<f64>) -> Result<()> {
+        let ratio = ratio.unwrap_or(0.0);
+        self.check("to_be_in_viewport", "inViewport", json!({"ratio": ratio}), "in viewport".into()).await
+    }
+
     pub async fn to_be_enabled(&self) -> Result<()> {
         self.check("to_be_enabled", "enabled", json!({}), "enabled".into()).await
     }
@@ -174,6 +185,23 @@ impl Expect {
     pub async fn to_have_attribute(&self, name: &str, expected: impl Into<TextMatch>) -> Result<()> {
         let m: TextMatch = expected.into();
         self.check(&format!("to_have_attribute({name:?})"), "attribute", json!({"expected": m, "name": name}), m.expected()).await
+    }
+
+    /// Computed style of the element, e.g. `to_have_css("opacity", "0")`.
+    pub async fn to_have_css(&self, name: &str, expected: impl Into<TextMatch>) -> Result<()> {
+        let m: TextMatch = expected.into();
+        self.check(&format!("to_have_css({name:?})"), "css", json!({"expected": m, "name": name}), format!("{name}: {}", m.expected())).await
+    }
+
+    /// The accessible name the page exposes for the element.
+    pub async fn to_have_accessible_name(&self, expected: impl Into<TextMatch>) -> Result<()> {
+        let m: TextMatch = expected.into();
+        self.check("to_have_accessible_name", "accessibleName", json!({"expected": m}), m.expected()).await
+    }
+
+    /// No text content (or no value for an input/textarea).
+    pub async fn to_be_empty(&self) -> Result<()> {
+        self.check("to_be_empty", "empty", json!({}), "empty".into()).await
     }
 }
 

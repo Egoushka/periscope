@@ -14,7 +14,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use crate::browser::{Browser, Context};
 use crate::error::{Error, ErrorKind, Result};
 use crate::expect::{expect, expect_page};
-use crate::locator::Locator;
+use crate::locator::{ClickOptions, Locator};
 use crate::options::{LaunchOptions, Timeouts};
 use crate::page::Page;
 use crate::session::{LoadState, RouteAnswer};
@@ -90,6 +90,26 @@ fn limit(p: &Value) -> Option<Duration> {
     p.get("timeoutMs").and_then(Value::as_u64).map(Duration::from_millis)
 }
 
+fn click_options(p: &Value) -> Result<ClickOptions> {
+    let mut o = ClickOptions { force: flag(p, "force"), trial: flag(p, "trial"), ..Default::default() };
+    if p.get("modifiers").is_some() {
+        o.modifiers = typed(p, "modifiers")?;
+    }
+    if p.get("button").is_some() {
+        o.button = Page::mouse_button(text(p, "button")?)?;
+    }
+    if p.get("clickCount").is_some() {
+        o.click_count = typed(p, "clickCount")?;
+    }
+    if p.get("delayMs").is_some() {
+        o.delay = Duration::from_millis(typed(p, "delayMs")?);
+    }
+    if let Some(at) = p.get("position") {
+        o.position = Some((typed(at, "x")?, typed(at, "y")?));
+    }
+    Ok(o)
+}
+
 /// A bare string means an exact match; an object is a full `TextMatch`.
 fn matching(p: &Value, key: &str) -> Result<TextMatch> {
     match field(p, key)? {
@@ -118,8 +138,25 @@ fn error_message(details: &Value) -> String {
     }
 }
 
-fn request_event(r: &Value) -> Value {
-    json!({"url": r["url"], "method": r["method"], "headers": r["headers"], "postData": r["postData"]})
+fn request_event(r: &Value, resource_type: Option<&Value>) -> Value {
+    json!({
+        "url": r["url"],
+        "method": r["method"],
+        "headers": r["headers"],
+        "postData": r["postData"],
+        "resourceType": resource_type.cloned().unwrap_or(Value::Null),
+    })
+}
+
+/// Approximate response header bytes from CDP's header map: status line plus `name: value\r\n` per header.
+fn response_headers_size(response: &Value) -> u64 {
+    let body = response["headers"].as_object().map(|headers| {
+        headers
+            .iter()
+            .map(|(name, value)| name.len() + 2 + value.as_str().unwrap_or("").len() + 2)
+            .sum::<usize>()
+    });
+    body.map(|n| n as u64 + 15).unwrap_or(0)
 }
 
 fn headers_from_value(v: Option<&Value>) -> Result<BTreeMap<String, String>> {
@@ -210,16 +247,167 @@ impl Server {
         let out = self.out.clone();
         let mut events = page.events();
         tokio::spawn(async move {
+            let main_frame = page.main_frame_id().await.unwrap_or_default();
+            let mut workers_by_session: HashMap<String, String> = HashMap::new();
+            let mut requests: HashMap<String, (Value, Value)> = HashMap::new();
             while let Some(e) = events.next().await {
                 let (kind, mut body) = match e.method.as_str() {
-                    "Runtime.consoleAPICalled" => ("console", json!({"type": e.params["type"], "text": console_text(&e.params["args"])})),
+                    "Runtime.consoleAPICalled" => {
+                        let frame = e.params["stackTrace"]["callFrames"].get(0);
+                        let line = frame.and_then(|f| f["lineNumber"].as_u64()).unwrap_or(0);
+                        let column = frame.and_then(|f| f["columnNumber"].as_u64()).unwrap_or(0);
+                        (
+                            "console",
+                            json!({
+                                "type": e.params["type"],
+                                "text": console_text(&e.params["args"]),
+                                "url": frame.and_then(|f| f["url"].as_str()).unwrap_or(""),
+                                "lineNumber": line,
+                                "columnNumber": column,
+                            }),
+                        )
+                    }
+                    // Browser-level messages (failed requests, CSP reports) arrive as Log entries, not console API calls.
+                    "Log.entryAdded" => {
+                        let entry = &e.params["entry"];
+                        (
+                            "console",
+                            json!({
+                                "type": entry["level"].clone(),
+                                "text": entry["text"].clone(),
+                                "url": entry["url"].clone(),
+                                "lineNumber": entry["lineNumber"].as_u64().unwrap_or(0),
+                                "columnNumber": entry["columnNumber"].as_u64().unwrap_or(0),
+                            }),
+                        )
+                    }
                     "Runtime.exceptionThrown" => ("pageerror", json!({"message": error_message(&e.params["exceptionDetails"])})),
-                    "Network.requestWillBeSent" => ("request", request_event(&e.params["request"])),
+                    "Network.requestWillBeSent" => {
+                        let info = request_event(&e.params["request"], e.params.get("type"));
+                        if let Some(id) = e.params["requestId"].as_str() {
+                            requests.insert(id.to_string(), (info.clone(), Value::Null));
+                        }
+                        ("request", info)
+                    }
+                    "Network.responseReceived" => {
+                        let response = &e.params["response"];
+                        if let Some(id) = e.params["requestId"].as_str() {
+                            if let Some((_, stored)) = requests.get_mut(id) {
+                                *stored = response.clone();
+                            }
+                        }
+                        (
+                            "response",
+                            json!({
+                                "url": response["url"].clone(),
+                                "status": response["status"].clone(),
+                                "headers": response["headers"].clone(),
+                                "requestId": e.params["requestId"].clone(),
+                            }),
+                        )
+                    }
+                    "Network.loadingFinished" => {
+                        let id = e.params["requestId"].as_str().unwrap_or("").to_string();
+                        let total = e.params["encodedDataLength"].as_u64().unwrap_or(0);
+                        let mut b = match requests.remove(&id) {
+                            Some((mut info, response)) => {
+                                let headers_size = response_headers_size(&response);
+                                if response["url"].is_string() {
+                                    info["url"] = response["url"].clone();
+                                }
+                                info["sizes"] = json!({
+                                    "requestBodySize": 0,
+                                    "requestHeadersSize": 0,
+                                    "responseBodySize": total.saturating_sub(headers_size),
+                                    "responseHeadersSize": headers_size,
+                                });
+                                info
+                            }
+                            None => json!({
+                                "url": "",
+                                "sizes": {"requestBodySize": 0, "requestHeadersSize": 0, "responseBodySize": total, "responseHeadersSize": 0},
+                            }),
+                        };
+                        b["requestId"] = json!(id);
+                        ("requestfinished", b)
+                    }
+                    "Network.loadingFailed" => {
+                        let id = e.params["requestId"].as_str().unwrap_or("").to_string();
+                        let mut b = requests.remove(&id).map(|(info, _)| info).unwrap_or_else(|| json!({"url": ""}));
+                        b["requestId"] = json!(id);
+                        b["failure"] = e.params["errorText"].clone();
+                        ("requestfailed", b)
+                    }
                     "Fetch.requestPaused" => {
-                        let mut b = request_event(&e.params["request"]);
+                        let mut b = request_event(&e.params["request"], None);
                         b["requestId"] = e.params["requestId"].clone();
                         b["resourceType"] = e.params["resourceType"].clone();
                         ("route", b)
+                    }
+                    "Network.webSocketCreated" => (
+                        "websocket",
+                        json!({"action": "created", "requestId": e.params["requestId"], "url": e.params["url"]}),
+                    ),
+                    "Network.webSocketFrameSent" => (
+                        "websocket",
+                        json!({
+                            "action": "framesent",
+                            "requestId": e.params["requestId"],
+                            "payload": e.params["response"]["payloadData"],
+                            "opcode": e.params["response"]["opcode"],
+                        }),
+                    ),
+                    "Network.webSocketFrameReceived" => (
+                        "websocket",
+                        json!({
+                            "action": "framereceived",
+                            "requestId": e.params["requestId"],
+                            "payload": e.params["response"]["payloadData"],
+                            "opcode": e.params["response"]["opcode"],
+                        }),
+                    ),
+                    "Network.webSocketClosed" => ("websocket", json!({"action": "close", "requestId": e.params["requestId"]})),
+                    "Network.webSocketFrameError" => (
+                        "websocket",
+                        json!({"action": "socketerror", "requestId": e.params["requestId"], "error": e.params["errorMessage"]}),
+                    ),
+                    // Page-side routeWebSocket shim calls the binding; the payload is a JSON string it built.
+                    "Runtime.bindingCalled" if e.params["name"] == "__periscopeWsSend" => {
+                        ("wsroute", json!({"payload": e.params["payload"]}))
+                    }
+                    "Page.frameNavigated" => {
+                        let f = &e.params["frame"];
+                        ("navigation", json!({"frameId": f["id"], "url": f["url"], "main": f.get("parentId").is_none()}))
+                    }
+                    "Page.navigatedWithinDocument" => (
+                        "navigation",
+                        json!({
+                            "frameId": e.params["frameId"],
+                            "url": e.params["url"],
+                            "main": e.params["frameId"].as_str().is_some_and(|f| f == main_frame),
+                        }),
+                    ),
+                    "Page.frameDetached" => (
+                        "navigation",
+                        json!({"frameId": e.params["frameId"], "url": "", "main": false, "detached": true}),
+                    ),
+                    "Target.attachedToTarget" => {
+                        let t = &e.params["targetInfo"];
+                        let ty = t["type"].as_str().unwrap_or("");
+                        if matches!(ty, "worker" | "service_worker" | "shared_worker") {
+                            if let Some(sess) = e.params["sessionId"].as_str() {
+                                workers_by_session.insert(sess.to_string(), t["targetId"].as_str().unwrap_or("").to_string());
+                            }
+                            ("worker", json!({"action": "created", "workerId": t["targetId"], "url": t["url"], "type": ty}))
+                        } else {
+                            continue;
+                        }
+                    }
+                    "Target.detachedFromTarget" => {
+                        match workers_by_session.remove(e.params["sessionId"].as_str().unwrap_or("")) {
+                            Some(worker_id) => ("worker", json!({"action": "destroyed", "workerId": worker_id})),
+                            None => continue,
+                        }
                     }
                     _ => continue,
                 };
@@ -332,6 +520,15 @@ impl Server {
                 Ok(json!({}))
             }
             "context.cookies" => Ok(json!({"cookies": self.context(p)?.cookies().await?})),
+            "context.storageState" => Ok(json!({"state": self.context(p)?.storage_export().await?})),
+            "context.storageImport" => {
+                let state: periscope_driver::StorageState = typed(p, "state")?;
+                self.context(p)?.storage_import(&state).await.map(|_| json!({}))
+            }
+            "context.grantPermissions" => {
+                let permissions: Vec<String> = typed(p, "permissions")?;
+                self.context(p)?.grant_permissions(&permissions).await.map(|_| json!({}))
+            }
             "request.new" => {
                 let context = p.get("context").and_then(Value::as_str).map(|s| s.to_string());
                 if let Some(cid) = &context {
@@ -381,11 +578,17 @@ impl Server {
             "page.listen" => {
                 let page = self.page(p)?;
                 let kind = text(p, "kind")?;
-                if !matches!(kind, "console" | "pageerror" | "request" | "route") {
+                if !matches!(
+                    kind,
+                    "console" | "pageerror" | "request" | "route" | "response" | "requestfinished" | "requestfailed" | "websocket" | "wsroute" | "navigation" | "worker"
+                ) {
                     return Err(Error::invalid(format!("unknown page event \"{kind}\"")));
                 }
                 if matches!(kind, "console" | "pageerror") {
                     page.enable_runtime_events().await?;
+                }
+                if kind == "websocket" {
+                    page.protocol_call("Network.enable", json!({})).await?;
                 }
                 let set = self.reg.lock().unwrap().listening.get(text(p, "page")?).cloned();
                 if let Some(set) = set {
@@ -393,13 +596,68 @@ impl Server {
                 }
                 Ok(json!({}))
             }
-            "page.reload" => self.page(p)?.reload().await.map(|_| json!({})),
-            "page.waitForLoadState" => self.page(p)?.wait_for_load_state(typed::<LoadState>(p, "state")?).await.map(|_| json!({})),
-            "page.setViewport" => self.page(p)?.set_viewport(typed(p, "width")?, typed(p, "height")?).await.map(|_| json!({})),
+            "page.reload" => {
+                let url = self.page(p)?.reload_with_url().await?;
+                Ok(json!({"url": url}))
+            }
+            "page.goBack" => Ok(json!({"url": self.page(p)?.go_back().await?})),
+            "page.goForward" => Ok(json!({"url": self.page(p)?.go_forward().await?})),
+            "page.workers" => {
+                let workers: Vec<Value> = self.page(p)?.workers().into_iter().map(|(id, url)| json!({"id": id, "url": url})).collect();
+                Ok(json!({"workers": workers}))
+            }
+            "page.frameEvaluate" => {
+                let page = self.page(p)?;
+                let frame_id = p.get("frameId").and_then(Value::as_str).map(str::to_string);
+                let value = page.evaluate_in_frame(frame_id.as_deref(), text(p, "function")?, p.get("arg").cloned(), flag(p, "expression")).await?;
+                Ok(json!({"value": value}))
+            }
+            "page.waitForLoadState" => self
+                .page(p)?
+                .wait_for_load_state(typed::<LoadState>(p, "state")?, limit(p))
+                .await
+                .map(|_| json!({})),
+            "page.setViewport" => self
+                .page(p)?
+                .set_viewport(
+                    typed(p, "width")?,
+                    typed(p, "height")?,
+                    p.get("deviceScaleFactor").and_then(Value::as_f64).unwrap_or(1.0),
+                    p.get("mobile").and_then(Value::as_bool).unwrap_or(false),
+                    p.get("screenWidth").and_then(Value::as_u64).map(|v| v as u32),
+                    p.get("screenHeight").and_then(Value::as_u64).map(|v| v as u32),
+                )
+                .await
+                .map(|_| json!({})),
+            "page.setUserAgent" => self.page(p)?.set_user_agent(text(p, "userAgent")?).await.map(|_| json!({})),
+            "page.setTouch" => self.page(p)?.set_touch(flag(p, "enabled")).await.map(|_| json!({})),
             "page.setColorScheme" => self.page(p)?.set_color_scheme(text(p, "scheme")?).await.map(|_| json!({})),
+            "page.setReducedMotion" => self.page(p)?.set_reduced_motion(text(p, "value")?).await.map(|_| json!({})),
+            "page.setJavaScriptEnabled" => self.page(p)?.set_java_script_enabled(flag(p, "enabled")).await.map(|_| json!({})),
             "page.addInitScript" => self.page(p)?.add_init_script(text(p, "source")?).await.map(|_| json!({})),
             "page.press" => self.page(p)?.press_key(text(p, "key")?).await.map(|_| json!({})),
+            "page.keyDown" => self.page(p)?.key_down(text(p, "key")?).await.map(|_| json!({})),
+            "page.keyUp" => self.page(p)?.key_up(text(p, "key")?).await.map(|_| json!({})),
+            "page.keyboardType" => self.page(p)?.keyboard_type(text(p, "text")?).await.map(|_| json!({})),
+            "page.insertText" => self.page(p)?.insert_text(text(p, "text")?).await.map(|_| json!({})),
+            "page.cdp" => {
+                let method = text(p, "method")?;
+                let params = p.get("params").cloned().unwrap_or_else(|| json!({}));
+                let v = self.page(p)?.protocol_call(method, params).await?;
+                Ok(json!({"value": v}))
+            }
             "page.mouseMove" => self.page(p)?.mouse_move(typed(p, "x")?, typed(p, "y")?).await.map(|_| json!({})),
+            "page.mouseDown" => self
+                .page(p)?
+                .mouse_down(typed(p, "x")?, typed(p, "y")?, p.get("button").and_then(Value::as_str).unwrap_or("left"))
+                .await
+                .map(|_| json!({})),
+            "page.mouseUp" => self
+                .page(p)?
+                .mouse_up(typed(p, "x")?, typed(p, "y")?, p.get("button").and_then(Value::as_str).unwrap_or("left"))
+                .await
+                .map(|_| json!({})),
+            "page.mouseWheel" => self.page(p)?.mouse_wheel(typed(p, "deltaX")?, typed(p, "deltaY")?).await.map(|_| json!({})),
             "page.routePatterns" => {
                 let patterns: Vec<String> = typed(p, "patterns")?;
                 self.page(p)?.route_patterns(&patterns).await.map(|_| json!({}))
@@ -427,7 +685,8 @@ impl Server {
             }
             "page.goto" => {
                 let r = self.page(p)?.goto_response(text(p, "url")?).await?;
-                Ok(json!({"response": match r {
+                let url = self.page(p)?.url().await?;
+                Ok(json!({"url": url, "response": match r {
                     Some(r) => {
                         let headers: serde_json::Map<String, Value> = r.headers.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
                         json!({"url": r.url, "status": r.status, "headers": headers})
@@ -439,6 +698,12 @@ impl Server {
             "page.title" => Ok(json!({"title": self.page(p)?.title().await?})),
             "page.evaluate" if flag(p, "expression") => Ok(json!({"value": self.page(p)?.evaluate_expression(text(p, "function")?).await?})),
             "page.evaluate" => Ok(json!({"value": self.page(p)?.evaluate(text(p, "function")?, p.get("arg").cloned()).await?})),
+            "page.responseBody" => self.page(p)?.response_body(text(p, "requestId")?).await,
+            "page.setExtraHeaders" => {
+                let headers = p.get("headers").cloned().unwrap_or_else(|| json!({}));
+                self.page(p)?.set_extra_headers(&headers).await.map(|_| json!({}))
+            }
+            "page.setOffline" => self.page(p)?.set_offline(flag(p, "offline")).await.map(|_| json!({})),
             "page.screenshot" => {
                 let page = self.page(p)?;
                 let png = if flag(p, "fullPage") { page.screenshot_full().await? } else { page.screenshot().await? };
@@ -578,8 +843,16 @@ impl Server {
         let l = self.locator(p)?;
         let nothing = |r: Result<()>| r.map(|_| json!({}));
         match name {
-            "click" => nothing(l.click().await),
-            "hover" => nothing(l.hover().await),
+            "click" => nothing(l.click_with(&click_options(p)?).await),
+            "hover" => nothing(l.hover_with(&click_options(p)?).await),
+            "tap" => nothing(l.tap_with(&click_options(p)?).await),
+            "blur" => nothing(l.blur().await),
+            "selectText" => nothing(l.select_text().await),
+            "dispatchEvent" => nothing(l.dispatch_event(text(p, "type")?, p.get("init").cloned().unwrap_or(Value::Null)).await),
+            "innerHTML" => Ok(json!({"value": l.inner_html().await?})),
+            "isEnabled" => Ok(json!({"value": l.is_enabled().await?})),
+            "isDisabled" => Ok(json!({"value": l.is_disabled().await?})),
+            "isEditable" => Ok(json!({"value": l.is_editable().await?})),
             "fill" => nothing(l.fill(text(p, "text")?).await),
             "type" => nothing(l.type_text(text(p, "text")?).await),
             "press" => nothing(l.press(text(p, "key")?).await),
@@ -587,9 +860,8 @@ impl Server {
             "uncheck" => nothing(l.uncheck().await),
             "setChecked" => nothing(l.set_checked(flag(p, "checked")).await),
             "selectOption" => {
-                let values: Vec<String> = typed(p, "values")?;
-                let refs: Vec<&str> = values.iter().map(String::as_str).collect();
-                Ok(json!({"values": l.select_option(&refs).await?}))
+                let values: Vec<Value> = typed(p, "values")?;
+                Ok(json!({"values": l.select_option_values(&values).await?}))
             }
             "textContent" => Ok(json!({"value": l.text_content().await?})),
             "innerText" => Ok(json!({"value": l.inner_text().await?})),
@@ -632,6 +904,8 @@ impl Server {
         let done = match name {
             "toBeVisible" => e.to_be_visible().await,
             "toBeHidden" => e.to_be_hidden().await,
+            "toBeAttached" => e.to_be_attached().await,
+            "toBeInViewport" => e.to_be_in_viewport(p.get("ratio").and_then(Value::as_f64)).await,
             "toBeEnabled" => e.to_be_enabled().await,
             "toBeDisabled" => e.to_be_disabled().await,
             "toBeEditable" => e.to_be_editable().await,
@@ -657,6 +931,9 @@ impl Server {
             "toHaveValue" => e.to_have_value(matching(p, "expected")?).await,
             "toHaveCount" => e.to_have_count(typed(p, "expected")?).await,
             "toHaveAttribute" => e.to_have_attribute(text(p, "name")?, matching(p, "expected")?).await,
+            "toHaveCSS" => e.to_have_css(text(p, "name")?, matching(p, "expected")?).await,
+            "toHaveAccessibleName" => e.to_have_accessible_name(matching(p, "expected")?).await,
+            "toBeEmpty" => e.to_be_empty().await,
             other => return Err(Error::invalid(format!("unknown method \"expect.{other}\""))),
         };
         done.map(|_| json!({}))

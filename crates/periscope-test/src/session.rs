@@ -5,7 +5,7 @@ use base64::Engine as _;
 use periscope_driver::PageEvents;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::time::{timeout_at, Instant};
+use tokio::time::{timeout_at, Duration, Instant};
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::page::Page;
@@ -58,8 +58,8 @@ impl Page {
         self.until_event(events, "Page.loadEventFired", "page.reload").await
     }
 
-    pub async fn wait_for_load_state(&self, state: LoadState) -> Result<()> {
-        let limit = self.inner.cfg.timeouts.navigation;
+    pub async fn wait_for_load_state(&self, state: LoadState, timeout: Option<Duration>) -> Result<()> {
+        let limit = timeout.unwrap_or(self.inner.cfg.timeouts.navigation);
         let wanted: &[&str] = if state == LoadState::DomContentLoaded { &["interactive", "complete"] } else { &["complete"] };
         let event = if state == LoadState::DomContentLoaded { "Page.domContentEventFired" } else { "Page.loadEventFired" };
         let events = self.events();
@@ -73,17 +73,69 @@ impl Page {
         Ok(())
     }
 
-    pub async fn set_viewport(&self, width: u32, height: u32) -> Result<()> {
-        let p = json!({"width": width, "height": height, "deviceScaleFactor": 1, "mobile": false});
+    pub async fn set_viewport(
+        &self,
+        width: u32,
+        height: u32,
+        device_scale_factor: f64,
+        mobile: bool,
+        screen_width: Option<u32>,
+        screen_height: Option<u32>,
+    ) -> Result<()> {
+        let mut p = json!({"width": width, "height": height, "deviceScaleFactor": device_scale_factor, "mobile": mobile});
+        if let (Some(sw), Some(sh)) = (screen_width, screen_height) {
+            p["screenWidth"] = json!(sw);
+            p["screenHeight"] = json!(sh);
+        }
         self.inner.page.protocol_call("Emulation.setDeviceMetricsOverride", p).await?;
+        Ok(())
+    }
+
+    pub async fn set_user_agent(&self, user_agent: &str) -> Result<()> {
+        self.inner.page.protocol_call("Network.setUserAgentOverride", json!({"userAgent": user_agent})).await?;
+        Ok(())
+    }
+
+    pub async fn set_touch(&self, enabled: bool) -> Result<()> {
+        let p = if enabled {
+            json!({"enabled": true, "maxTouchPoints": 5})
+        } else {
+            json!({"enabled": false})
+        };
+        self.inner.page.protocol_call("Emulation.setTouchEmulationEnabled", p).await?;
+        self.inner.touch.store(enabled, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn apply_media(&self) -> Result<()> {
+        let features: Vec<Value> = {
+            let media = self.inner.media.lock().unwrap();
+            media.iter().map(|(name, value)| json!({"name": name, "value": value})).collect()
+        };
+        self.inner.page.protocol_call("Emulation.setEmulatedMedia", json!({"features": features})).await?;
         Ok(())
     }
 
     /// `light`, `dark` or `no-preference`.
     pub async fn set_color_scheme(&self, scheme: &str) -> Result<()> {
-        let p = json!({"features": [{"name": "prefers-color-scheme", "value": scheme}]});
-        self.inner.page.protocol_call("Emulation.setEmulatedMedia", p).await?;
+        self.inner.media.lock().unwrap().insert("prefers-color-scheme".into(), scheme.to_string());
+        self.apply_media().await
+    }
+
+    /// `reduce` or `no-preference`.
+    pub async fn set_reduced_motion(&self, value: &str) -> Result<()> {
+        self.inner.media.lock().unwrap().insert("prefers-reduced-motion".into(), value.to_string());
+        self.apply_media().await
+    }
+
+    /// With scripts disabled, the document is parsed and styled but none of its scripts run.
+    pub async fn set_java_script_enabled(&self, enabled: bool) -> Result<()> {
+        self.inner.page.protocol_call("Emulation.setScriptExecutionDisabled", json!({"value": !enabled})).await?;
         Ok(())
+    }
+
+    pub async fn mouse_wheel(&self, delta_x: f64, delta_y: f64) -> Result<()> {
+        Ok(self.inner.page.wheel(delta_x, delta_y).await?)
     }
 
     /// Runs `source` in every document this page loads from now on, before the page's own scripts.
@@ -96,12 +148,79 @@ impl Page {
         Ok(self.inner.page.evaluate_trusted(expression, self.inner.cfg.timeouts.action).await?)
     }
 
+    /// The body of a response, waiting briefly for the resource to finish loading so the protocol has it.
+    pub async fn response_body(&self, request_id: &str) -> Result<Value> {
+        let deadline = Instant::now() + self.inner.cfg.timeouts.action;
+        loop {
+            match self.inner.page.protocol_call("Network.getResponseBody", json!({"requestId": request_id})).await {
+                Ok(r) => return Ok(json!({"body": r["body"], "base64Encoded": r["base64Encoded"].as_bool().unwrap_or(false)})),
+                Err(e) if Instant::now() < deadline => {
+                    let _ = e;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    pub async fn set_extra_headers(&self, headers: &Value) -> Result<()> {
+        self.inner.page.protocol_call("Network.setExtraHTTPHeaders", json!({"headers": headers})).await?;
+        Ok(())
+    }
+
+    pub async fn set_offline(&self, offline: bool) -> Result<()> {
+        let p = json!({"offline": offline, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1});
+        self.inner.page.protocol_call("Network.emulateNetworkConditions", p).await?;
+        Ok(())
+    }
+
     pub async fn press_key(&self, key: &str) -> Result<()> {
         Ok(self.inner.page.key(key).await?)
     }
 
+    pub async fn key_down(&self, key: &str) -> Result<()> {
+        Ok(self.inner.page.key_down(key).await?)
+    }
+
+    pub async fn key_up(&self, key: &str) -> Result<()> {
+        Ok(self.inner.page.key_up(key).await?)
+    }
+
+    pub async fn keyboard_type(&self, text: &str) -> Result<()> {
+        Ok(self.inner.page.keyboard_type(text).await?)
+    }
+
+    pub async fn insert_text(&self, text: &str) -> Result<()> {
+        Ok(self.inner.page.insert_text(text).await?)
+    }
+
+    pub async fn mouse_click_with(&self, x: f64, y: f64, modifiers: &[String]) -> Result<()> {
+        Ok(self.inner.page.mouse_click_with(x, y, modifiers).await?)
+    }
+
+    pub async fn protocol_call(&self, method: &str, params: Value) -> Result<Value> {
+        Ok(self.inner.page.protocol_call(method, params).await?)
+    }
+
     pub async fn mouse_move(&self, x: f64, y: f64) -> Result<()> {
         Ok(self.inner.page.mouse_move(x, y).await?)
+    }
+
+    pub(crate) fn mouse_button(name: &str) -> Result<periscope_driver::MouseButton> {
+        match name.to_ascii_lowercase().as_str() {
+            "left" => Ok(periscope_driver::MouseButton::Left),
+            "middle" => Ok(periscope_driver::MouseButton::Middle),
+            "right" => Ok(periscope_driver::MouseButton::Right),
+            other => Err(Error::invalid(format!("unknown mouse button \"{other}\""))),
+        }
+    }
+
+    pub async fn mouse_down(&self, x: f64, y: f64, button: &str) -> Result<()> {
+        Ok(self.inner.page.mouse_down(x, y, Self::mouse_button(button)?).await?)
+    }
+
+    pub async fn mouse_up(&self, x: f64, y: f64, button: &str) -> Result<()> {
+        Ok(self.inner.page.mouse_up(x, y, Self::mouse_button(button)?).await?)
     }
 
     /// A PNG of the whole document, not only the viewport.

@@ -1,12 +1,80 @@
 // The @playwright/test surface his suites use, over the JSON-line RPC to periscope-test.
 
 import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { PeriscopeError, SkipSignal, requireRpc, state } from './state.ts';
 
 const pagesById = new Map<string, Page>();
 let routerInstalled = new WeakSet<object>();
+
+function cookieDomainMatches(domain: string, host: string) {
+  const d = domain.startsWith('.') ? domain.slice(1) : domain;
+  return host === d || host.endsWith('.' + d);
+}
+
+function normalizeCookieOut(c: any) {
+  const out = { ...c };
+  if (out.expires === null || out.expires === undefined) out.expires = -1;
+  return out;
+}
+
+function filterCookies(cookies: any[], urls: string[]) {
+  const now = Date.now() / 1000;
+  return cookies.filter((c) => {
+    if (!(c.expires === undefined || c.expires === null || c.expires < 0 || c.expires > now)) return false;
+    return urls.some((u) => {
+      try {
+        const url = new URL(u);
+        if (c.secure && url.protocol !== 'https:') return false;
+        if (!cookieDomainMatches(String(c.domain ?? ''), url.hostname)) return false;
+        const path = String(c.path || '/');
+        if (!(url.pathname === path || url.pathname.startsWith(path.endsWith('/') ? path : path + '/'))) return false;
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  });
+}
+
+async function resolveStorageState(input: any): Promise<{ cookies: any[]; origins: any[] }> {
+  if (!input) return { cookies: [], origins: [] };
+  if (typeof input === 'string') {
+    const { readFile } = await import('node:fs/promises');
+    const raw = await readFile(resolve(input), 'utf8');
+    const parsed = JSON.parse(raw);
+    return { cookies: parsed.cookies ?? [], origins: parsed.origins ?? [] };
+  }
+  return { cookies: input.cookies ?? [], origins: input.origins ?? [] };
+}
+
+function toDriverStorageState(state: any) {
+  return {
+    cookies: (state.cookies ?? []).map((c: any) => ({
+      ...c,
+      expires: typeof c.expires === 'number' && c.expires > 0 ? c.expires : null,
+    })),
+    origins: (state.origins ?? []).map((o: any) => ({
+      origin: String(o.origin ?? ''),
+      localStorage: Array.isArray(o.localStorage)
+        ? o.localStorage.map((e: any) => (Array.isArray(e) ? [String(e[0]), String(e[1])] : [String(e.name), String(e.value)]))
+        : [],
+      ...(o.indexedDB !== undefined ? { indexedDb: o.indexedDB } : o.indexedDb !== undefined ? { indexedDb: o.indexedDb } : {}),
+    })),
+  };
+}
+
+function toPlaywrightStorageState(state: any) {
+  return {
+    cookies: (state.cookies ?? []).map(normalizeCookieOut),
+    origins: (state.origins ?? []).map((o: any) => ({
+      origin: String(o.origin ?? ''),
+      localStorage: (Array.isArray(o.localStorage) ? o.localStorage : []).map((e: any) =>
+        Array.isArray(e) ? { name: String(e[0]), value: String(e[1]) } : { name: String(e.name), value: String(e.value) }),
+    })),
+  };
+}
 
 export function installEventRouter(rpc: any) {
   if (routerInstalled.has(rpc)) return;
@@ -68,34 +136,63 @@ export class Request {
   _method: string;
   _headers: Record<string, string>;
   _postData: string | null;
+  _resourceType: string;
+  _raw: any;
   constructor(raw: any) {
     this._url = raw.url ?? '';
     this._method = raw.method ?? 'GET';
     this._headers = {};
     for (const [k, v] of Object.entries(raw.headers ?? {})) this._headers[k.toLowerCase()] = String(v);
     this._postData = raw.postData ?? null;
+    this._resourceType = String(raw.resourceType ?? '');
+    this._raw = raw;
   }
   url() { return this._url; }
   method() { return this._method; }
   headers() { return this._headers; }
   postData() { return this._postData; }
   postDataJSON() { return this._postData ? JSON.parse(this._postData) : null; }
+  resourceType() { return this._resourceType; }
+  async sizes() {
+    const s = this._raw?.sizes ?? {};
+    return {
+      requestBodySize: Number(s.requestBodySize ?? 0),
+      requestHeadersSize: Number(s.requestHeadersSize ?? 0),
+      responseBodySize: Number(s.responseBodySize ?? 0),
+      responseHeadersSize: Number(s.responseHeadersSize ?? 0),
+    };
+  }
 }
 
 export class Response {
   _url: string;
   _status: number;
   _headers: Record<string, string>;
-  constructor(raw: any) {
+  _requestId: string;
+  _page: Page | null;
+  constructor(raw: any, page: Page | null = null) {
     this._url = raw.url ?? '';
     this._status = raw.status ?? 0;
     this._headers = {};
     for (const [k, v] of Object.entries(raw.headers ?? {})) this._headers[k.toLowerCase()] = String(v);
+    this._requestId = String(raw.requestId ?? '');
+    this._page = page;
   }
   url() { return this._url; }
   status() { return this._status; }
   headers() { return this._headers; }
   ok() { return this._status >= 200 && this._status < 300; }
+  async body(): Promise<Buffer> {
+    if (!this._page || !this._requestId) throw new Error('response.body: response has no page or request id');
+    const r = await this._page._rpc().call('page.responseBody', { page: this._page.pageId, requestId: this._requestId });
+    return Buffer.from(String(r.body ?? ''), r.base64Encoded ? 'base64' : 'utf8');
+  }
+  async text(): Promise<string> {
+    return (await this.body()).toString('utf8');
+  }
+  async json(): Promise<any> {
+    return JSON.parse(await this.text());
+  }
 }
 
 function headerRecord(headers: any): Record<string, string> {
@@ -462,30 +559,181 @@ function headerPairs(headers: any): Array<[string, string]> {
 }
 
 export class Context {
-  page: Page;
+  page?: Page;
   contextId: string;
+  _rpcClient: any;
+  _defaults: any;
+  _pages: Set<Page>;
+  _initScripts: Array<{ script: any; arg: any }>;
+  _routes: Array<{ pattern: any; handler: Function }>;
   _apiRequest?: APIRequestContext;
-  constructor(page: Page, contextId: string) {
-    this.page = page;
+  _browser?: Browser;
+  _closed = false;
+  constructor(source: Page | any, contextId: string, defaults: any = {}) {
+    if (source && typeof source._rpc === 'function' && source.pageId) {
+      this.page = source;
+      this._rpcClient = source._rpc();
+      this._pages = new Set([source]);
+    } else {
+      this._rpcClient = source;
+      this._pages = new Set();
+    }
     this.contextId = contextId;
+    this._defaults = defaults ?? {};
+    this._initScripts = [];
+    this._routes = [];
+  }
+  _rpc() {
+    return this._rpcClient ?? this.page?._rpc();
   }
   get request(): APIRequestContext {
     if (!this._apiRequest) {
-      this._apiRequest = new APIRequestContext(this.page._rpc(), { contextId: this.contextId });
+      this._apiRequest = new APIRequestContext(this._rpc(), { contextId: this.contextId, baseURL: this._defaults?.baseURL });
     }
     return this._apiRequest;
   }
-  async cookies() {
-    const r = await this.page._rpc().call('context.cookies', { context: this.contextId });
-    return r.cookies ?? [];
+  async cookies(urls?: string | string[]) {
+    const r = await this._rpc().call('context.cookies', { context: this.contextId });
+    let list = (r.cookies ?? []).map(normalizeCookieOut);
+    const listUrls = urls === undefined ? [] : (Array.isArray(urls) ? urls : [urls]).map(String);
+    if (listUrls.length) list = filterCookies(list, listUrls);
+    return list;
+  }
+  async storageState(options: any = {}) {
+    const r = await this._rpc().call('context.storageState', { context: this.contextId });
+    const state = toPlaywrightStorageState(r.state ?? { cookies: [], origins: [] });
+    if (options?.path) {
+      await mkdir(dirname(String(options.path)), { recursive: true });
+      await writeFile(String(options.path), JSON.stringify(state, null, 2));
+    }
+    return state;
+  }
+  async newCDPSession(page?: Page) {
+    const target = page ?? this.page ?? [...this._pages][0];
+    if (!target) throw new Error('context.newCDPSession: no page');
+    return new CDPSession(target);
   }
   async newPage(): Promise<Page> {
-    const r = await this.page._rpc().call('page.new', { context: this.contextId });
-    return Page._create(this.page._rpc(), r.page, this.contextId);
+    if (this._closed) throw new Error('context.newPage: context is closed');
+    const r = await this._rpc().call('page.new', { context: this.contextId });
+    const page = await Page._create(this._rpc(), r.page, this.contextId);
+    page._context = this;
+    page._baseURL = this._defaults?.baseURL ?? state.baseURL;
+    this._pages.add(page);
+    if (this._defaults && Object.keys(this._defaults).length) await applyPageDefaults(page, this._defaults);
+    for (const s of this._initScripts) await page.addInitScript(s.script, s.arg);
+    for (const rt of this._routes) await page.route(rt.pattern, rt.handler);
+    return page;
   }
   async close() {
-    await this.page._rpc().call('context.close', { context: this.contextId });
+    if (this._closed) return;
+    this._closed = true;
+    for (const page of [...this._pages]) {
+      page._closed = true;
+      pagesById.delete(page.pageId);
+    }
+    this._pages.clear();
+    this._browser?._contexts?.delete(this);
+    await this._rpc().call('context.close', { context: this.contextId });
   }
+  async addInitScript(script: any, arg?: any) {
+    this._initScripts.push({ script, arg });
+    for (const page of this._pages) if (!page._closed) await page.addInitScript(script, arg);
+  }
+  async route(pattern: any, handler: Function) {
+    this._routes.push({ pattern, handler });
+    for (const page of this._pages) if (!page._closed) await page.route(pattern, handler);
+  }
+  async unroute(pattern?: any, handler?: Function) {
+    this._routes = this._routes.filter((r) => !(pattern === undefined || (r.pattern === pattern && (handler === undefined || r.handler === handler))));
+    for (const page of this._pages) if (!page._closed) await page.unroute(pattern);
+  }
+  async setOffline(offline: boolean) {
+    this._defaults = { ...this._defaults, offline };
+    for (const page of this._pages) if (!page._closed) await page._setOffline(offline);
+  }
+  async emulateMedia(options: any = {}) {
+    this._defaults = { ...this._defaults, ...options };
+    for (const page of this._pages) {
+      if (page._closed) continue;
+      if (options.colorScheme) await page._setColorScheme(options.colorScheme);
+      if (options.reducedMotion) await page._setReducedMotion(options.reducedMotion);
+    }
+  }
+  async setExtraHTTPHeaders(headers: Record<string, string>) {
+    this._defaults = { ...this._defaults, extraHTTPHeaders: { ...(this._defaults?.extraHTTPHeaders ?? {}), ...headers } };
+    for (const page of this._pages) if (!page._closed) await page.setExtraHTTPHeaders(headers);
+  }
+  async setDefaultTimeout(timeout: number) { state.defaultTimeoutMs = timeout; }
+  async setDefaultNavigationTimeout(timeout: number) { state.defaultTimeoutMs = timeout; }
+}
+
+export class Browser {
+  _rpcClient: any;
+  _contexts: Set<Context> = new Set();
+  _testContexts: Set<Context> | null = null;
+  _closed = false;
+  _version = '';
+  constructor(rpc: any) {
+    this._rpcClient = rpc;
+  }
+  _rpc() { return this._rpcClient; }
+  isConnected() { return !this._closed; }
+  version() { return this._version; }
+  contexts() { return [...this._contexts]; }
+  async newContext(options: any = {}): Promise<Context> {
+    const rpc = this._rpc();
+    const r = await rpc.call('context.new', {});
+    const ctx = new Context(rpc, r.context, { ...(options ?? {}) });
+    ctx._browser = this;
+    this._contexts.add(ctx);
+    this._testContexts?.add(ctx);
+    if (Array.isArray(options?.permissions) && options.permissions.length) {
+      await rpc.call('context.grantPermissions', { context: r.context, permissions: options.permissions });
+    }
+    if (options?.storageState) {
+      const storage = await resolveStorageState(options.storageState);
+      if ((storage.cookies?.length ?? 0) > 0 || (storage.origins?.length ?? 0) > 0) {
+        await rpc.call('context.storageImport', { context: r.context, state: toDriverStorageState(storage) });
+      }
+    }
+    return ctx;
+  }
+  async newPage(options?: any): Promise<Page> {
+    const ctx = await this.newContext(options ?? {});
+    return ctx.newPage();
+  }
+  async close() {
+    if (this._closed) return;
+    this._closed = true;
+    for (const ctx of [...this._contexts]) {
+      try { await ctx.close(); } catch {}
+    }
+    this._contexts.clear();
+    try { await this._rpc().call('browser.close', {}); } catch {}
+    try { await this._rpc().close?.(); } catch {}
+  }
+}
+
+export async function applyPageDefaults(page: Page, opts: any = {}) {
+  if (opts.viewport || opts.deviceScaleFactor !== undefined || opts.isMobile !== undefined || opts.screen) {
+    const vp = opts.viewport ?? { width: 1280, height: 720 };
+    await page._setViewport({
+      ...page._viewport,
+      width: vp.width,
+      height: vp.height,
+      deviceScaleFactor: opts.deviceScaleFactor ?? 1,
+      mobile: opts.isMobile ?? false,
+      screen: opts.screen ?? page._viewport.screen,
+    });
+  }
+  if (opts.userAgent) await page._setUserAgent(opts.userAgent);
+  if (opts.hasTouch !== undefined) await page._setTouch(!!opts.hasTouch);
+  if (opts.colorScheme) await page._setColorScheme(opts.colorScheme);
+  if (opts.reducedMotion) await page._setReducedMotion(opts.reducedMotion);
+  if (opts.javaScriptEnabled === false) await page._setJavaScriptEnabled(false);
+  if (opts.extraHTTPHeaders) await page.setExtraHTTPHeaders(opts.extraHTTPHeaders);
+  if (opts.offline) await page._setOffline(true);
 }
 
 class Keyboard {
@@ -494,22 +742,139 @@ class Keyboard {
   async press(key: string) {
     await this.page._rpc().call('page.press', { page: this.page.pageId, key });
   }
+  async down(key: string) {
+    await this.page._rpc().call('page.keyDown', { page: this.page.pageId, key });
+  }
+  async up(key: string) {
+    await this.page._rpc().call('page.keyUp', { page: this.page.pageId, key });
+  }
+  async type(text: string) {
+    await this.page._rpc().call('page.keyboardType', { page: this.page.pageId, text });
+  }
+  async insertText(text: string) {
+    await this.page._rpc().call('page.insertText', { page: this.page.pageId, text });
+  }
+}
+
+export class CDPSession {
+  page: Page;
+  constructor(page: Page) { this.page = page; }
+  async send(method: string, params: any = {}) {
+    const r = await this.page._rpc().call('page.cdp', { page: this.page.pageId, method, params });
+    return r.value;
+  }
+  async detach() {}
+  on(_event: string, _handler: Function) {}
+  off(_event: string, _handler: Function) {}
+  once(_event: string, _handler: Function) {}
+}
+
+export class WebSocket {
+  _page: Page;
+  _requestId: string;
+  _url: string;
+  _closed = false;
+  _handlers: Map<string, Function[]>;
+  constructor(page: Page, requestId: string, url: string) {
+    this._page = page;
+    this._requestId = requestId;
+    this._url = url;
+    this._handlers = new Map();
+  }
+  url() { return this._url; }
+  isClosed() { return this._closed; }
+  on(event: string, handler: Function) {
+    const list = this._handlers.get(event) ?? [];
+    list.push(handler);
+    this._handlers.set(event, list);
+  }
+  once(event: string, handler: Function) {
+    const wrapped = (...args: any[]) => {
+      this.off(event, wrapped);
+      return handler(...args);
+    };
+    this.on(event, wrapped);
+  }
+  off(event: string, handler: Function) {
+    const list = this._handlers.get(event);
+    if (!list) return;
+    const i = list.indexOf(handler);
+    if (i >= 0) list.splice(i, 1);
+  }
+  _emit(event: string, arg?: any) {
+    const list = this._handlers.get(event);
+    if (list) for (const h of [...list]) h(arg);
+  }
 }
 
 class Mouse {
   page: Page;
+  x = 0;
+  y = 0;
   constructor(page: Page) { this.page = page; }
-  async move(x: number, y: number) {
-    await this.page._rpc().call('page.mouseMove', { page: this.page.pageId, x, y });
+  async move(x: number, y: number, opts?: any) {
+    const steps = Math.max(1, Math.floor(opts?.steps ?? 1));
+    const sx = this.x;
+    const sy = this.y;
+    for (let i = 1; i <= steps; i++) {
+      const nx = sx + ((x - sx) * i) / steps;
+      const ny = sy + ((y - sy) * i) / steps;
+      await this.page._rpc().call('page.mouseMove', { page: this.page.pageId, x: nx, y: ny });
+    }
+    this.x = x;
+    this.y = y;
+  }
+  async down(opts?: any) {
+    await this.page._rpc().call('page.mouseDown', { page: this.page.pageId, x: this.x, y: this.y, button: opts?.button ?? 'left' });
+  }
+  async up(opts?: any) {
+    await this.page._rpc().call('page.mouseUp', { page: this.page.pageId, x: this.x, y: this.y, button: opts?.button ?? 'left' });
+  }
+  async wheel(deltaX: number, deltaY: number) {
+    await this.page._rpc().call('page.mouseWheel', { page: this.page.pageId, deltaX, deltaY });
   }
 }
 
 class Frame {
   page: Page;
-  constructor(page: Page) { this.page = page; }
-  async evaluate(fn: any, arg?: any) { return this.page.evaluate(fn, arg); }
-  async evaluateHandle(fn: any, arg?: any) { return this.page.evaluateHandle(fn, arg); }
-  url() { return this.page.url(); }
+  _frameId: string | null;
+  _url: string;
+  _main: boolean;
+  _detached = false;
+  constructor(page: Page, frameId: string | null = null, url = '', main = false) {
+    this.page = page;
+    this._frameId = frameId;
+    this._url = url;
+    this._main = main;
+  }
+  async evaluate(fn: any, arg?: any) {
+    if (this._main) return this.page.evaluate(fn, arg);
+    return this.page._evaluateInFrame(this._frameId ?? '', fn, arg);
+  }
+  async evaluateHandle(fn: any, arg?: any) {
+    const value = await this.evaluate(fn, arg);
+    return { asElement: () => null, jsonValue: async () => value, dispose: async () => {} };
+  }
+  url() { return this._main ? this.page._url : this._url; }
+  isDetached() { return this._detached; }
+}
+
+export class Worker {
+  _page: Page;
+  _id: string;
+  _url: string;
+  constructor(page: Page, id: string, url: string) {
+    this._page = page;
+    this._id = id;
+    this._url = url;
+  }
+  url() { return this._url; }
+  async evaluate(fn: any, arg?: any) { return this._page.evaluate(fn, arg); }
+  async evaluateHandle(fn: any, arg?: any) { return this._page.evaluateHandle(fn, arg); }
+  async close() {}
+  on() {}
+  once() {}
+  off() {}
 }
 
 // ---- Page and Locator --------------------------------------------------------------------------------------------
@@ -525,6 +890,16 @@ export class Page {
   _routeListening: boolean;
   _waiters: Array<{ predicate: Function; resolve: Function; reject: Function; timer: any }>;
   _rpcClient: any;
+  _listened: Set<string>;
+  _pendingListens: Promise<void>[];
+  _websockets: Map<string, WebSocket>;
+  _viewport: any;
+  _baseURL: string | undefined;
+  _closed = false;
+  _url = '';
+  _mainFrame: Frame;
+  _childFrames: Map<string, Frame>;
+  _workers: Map<string, Worker>;
 
   constructor(rpc: any, pageId: string, contextId: string) {
     installEventRouter(rpc);
@@ -538,14 +913,33 @@ export class Page {
     this._routeHandlers = [];
     this._routeListening = false;
     this._waiters = [];
+    this._listened = new Set();
+    this._pendingListens = [];
+    this._websockets = new Map();
+    this._viewport = { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false };
+    this._childFrames = new Map();
+    this._workers = new Map();
+    this._mainFrame = new Frame(this, null, '', true);
     pagesById.set(pageId, this);
   }
 
   static async _create(rpc: any, pageId: string, contextId: string): Promise<Page> {
     const page = new Page(rpc, pageId, contextId);
-    for (const kind of ['console', 'pageerror', 'request']) {
+    for (const kind of ['console', 'pageerror', 'request', 'navigation', 'worker']) {
       await rpc.call('page.listen', { page: pageId, kind });
+      page._listened.add(kind);
     }
+    try {
+      const u = await rpc.call('page.url', { page: pageId });
+      page._url = String(u.url ?? '');
+    } catch {}
+    try {
+      const w = await rpc.call('page.workers', { page: pageId });
+      for (const item of w.workers ?? []) {
+        const id = String(item.id ?? item.url ?? '');
+        page._workers.set(id, new Worker(page, id, String(item.url ?? '')));
+      }
+    } catch {}
     return page;
   }
 
@@ -554,13 +948,26 @@ export class Page {
   get request() { return this._context.request; }
   get keyboard() { return this._keyboard; }
   get mouse() { return this._mouse; }
-  mainFrame() { return new Frame(this); }
-  frames() { return [new Frame(this)]; }
+  mainFrame() { return this._mainFrame; }
+  frames() { return [this._mainFrame, ...this._childFrames.values()]; }
+  workers() { return [...this._workers.values()]; }
+  viewportSize() {
+    return { width: Number(this._viewport.width), height: Number(this._viewport.height) };
+  }
+
+  _ensureListen(kind: string) {
+    if (this._listened.has(kind)) return;
+    this._listened.add(kind);
+    const pending = this._rpc().call('page.listen', { page: this.pageId, kind }).then(() => {});
+    this._pendingListens.push(pending);
+    void pending.catch(() => {});
+  }
 
   on(event: string, handler: Function) {
     const list = this._handlers.get(event) ?? [];
     list.push(handler);
     this._handlers.set(event, list);
+    if (['response', 'requestfinished', 'requestfailed', 'websocket'].includes(event)) this._ensureListen(event);
   }
 
   once(event: string, handler: Function) {
@@ -589,8 +996,47 @@ export class Page {
       void this._onRoute(msg);
       return;
     }
+    if (kind === 'navigation') {
+      const main = msg.main !== false;
+      const frameId = msg.frameId ? String(msg.frameId) : null;
+      let frame: Frame;
+      if (main || !frameId) {
+        frame = this._mainFrame;
+        if (frameId) this._mainFrame._frameId = frameId;
+        if (msg.url !== undefined) this._url = String(msg.url ?? '');
+      } else {
+        let found = this._childFrames.get(frameId);
+        if (!found) {
+          found = new Frame(this, frameId, String(msg.url ?? ''));
+          this._childFrames.set(frameId, found);
+        }
+        if (msg.url !== undefined) found._url = String(msg.url ?? '');
+        frame = found;
+      }
+      if (msg.detached) {
+        frame._detached = true;
+        if (frameId) this._childFrames.delete(frameId);
+      }
+      this._emit('framenavigated', frame);
+      return;
+    }
+    if (kind === 'worker') {
+      const id = String(msg.workerId ?? msg.id ?? msg.url ?? '');
+      if (msg.action === 'destroyed') this._workers.delete(id);
+      else {
+        const existing = this._workers.get(id);
+        if (existing) existing._url = String(msg.url ?? existing._url);
+        else this._workers.set(id, new Worker(this, id, String(msg.url ?? '')));
+      }
+      return;
+    }
     if (kind === 'console') {
-      const m = { type: () => msg.type, text: () => msg.text };
+      const location = {
+        url: msg.url ?? '',
+        lineNumber: Number(msg.lineNumber ?? 0),
+        columnNumber: Number(msg.columnNumber ?? 0),
+      };
+      const m = { type: () => msg.type, text: () => msg.text, location: () => location };
       this._emit('console', m);
     } else if (kind === 'pageerror') {
       this._emit('pageerror', { message: msg.message });
@@ -608,6 +1054,27 @@ export class Page {
           w.resolve(req);
         }
       }
+    } else if (kind === 'response') {
+      this._emit('response', new Response(msg, this));
+    } else if (kind === 'requestfinished' || kind === 'requestfailed') {
+      this._emit(kind, new Request(msg));
+    } else if (kind === 'websocket') {
+      const id = String(msg.requestId ?? '');
+      if (msg.action === 'created') {
+        const ws = new WebSocket(this, id, String(msg.url ?? ''));
+        this._websockets.set(id, ws);
+        this._emit('websocket', ws);
+        return;
+      }
+      const ws = this._websockets.get(id);
+      if (!ws) return;
+      if (msg.action === 'framesent') ws._emit('framesent', { payload: msg.payload ?? '' });
+      else if (msg.action === 'framereceived') ws._emit('framereceived', { payload: msg.payload ?? '' });
+      else if (msg.action === 'close') {
+        ws._closed = true;
+        ws._emit('close');
+        this._websockets.delete(id);
+      } else if (msg.action === 'socketerror') ws._emit('socketerror', String(msg.error ?? ''));
     }
   }
 
@@ -641,7 +1108,7 @@ export class Page {
   }
 
   async unroute(pattern?: any) {
-    this._routeHandlers = this._routeHandlers.filter((h) => pattern !== undefined && h.pattern !== pattern);
+    this._routeHandlers = pattern === undefined ? [] : this._routeHandlers.filter((h) => h.pattern !== pattern);
     const patterns: string[] = [];
     for (const h of this._routeHandlers) {
       const p = cdpPattern(h.pattern);
@@ -651,21 +1118,48 @@ export class Page {
   }
 
   async goto(url: string, _opts?: any): Promise<Response | null> {
+    if (this._pendingListens.length) await Promise.all(this._pendingListens);
     let target = url;
-    if (state.baseURL && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url)) {
-      target = new URL(url, state.baseURL).href;
+    const baseURL = this._baseURL ?? state.baseURL;
+    if (baseURL && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url)) {
+      target = new URL(url, baseURL).href;
     }
     const r = await this._rpc().call('page.goto', { page: this.pageId, url: target });
-    return r.response ? new Response(r.response) : null;
+    if (typeof r.url === 'string') this._url = r.url;
+    return r.response ? new Response(r.response, this) : null;
   }
 
   async reload(_opts?: any) {
-    await this._rpc().call('page.reload', { page: this.pageId });
+    if (this._pendingListens.length) await Promise.all(this._pendingListens);
+    const r = await this._rpc().call('page.reload', { page: this.pageId });
+    if (typeof r.url === 'string') this._url = r.url;
   }
 
-  async url() {
-    const r = await this._rpc().call('page.url', { page: this.pageId });
-    return r.url;
+  async goBack(_opts?: any) {
+    const r = await this._rpc().call('page.goBack', { page: this.pageId });
+    if (typeof r.url === 'string') this._url = r.url;
+    return r.response ? new Response(r.response, this) : null;
+  }
+
+  async goForward(_opts?: any) {
+    const r = await this._rpc().call('page.goForward', { page: this.pageId });
+    if (typeof r.url === 'string') this._url = r.url;
+    return r.response ? new Response(r.response, this) : null;
+  }
+
+  url() {
+    return this._url;
+  }
+
+  async _evaluateInFrame(frameId: string, fn: any, arg?: any) {
+    if (typeof fn === 'string') {
+      const r = await this._rpc().call('page.frameEvaluate', { page: this.pageId, frameId, function: fn, expression: true });
+      return r.value;
+    }
+    const params: any = { page: this.pageId, frameId, function: String(fn) };
+    if (arg !== undefined) params.arg = arg;
+    const r = await this._rpc().call('page.frameEvaluate', params);
+    return r.value;
   }
 
   async title() {
@@ -697,8 +1191,42 @@ export class Page {
     return new Promise<void>((r) => setTimeout(r, ms));
   }
 
-  async waitForLoadState(stateName = 'load', _opts?: any) {
-    await this._rpc().call('page.waitForLoadState', { page: this.pageId, state: stateName });
+  async waitForFunction(pageFunction: any, arg?: any, options: any = {}) {
+    const timeoutMs = typeof options === 'number' ? options : options?.timeout ?? 30000;
+    const deadline = Date.now() + timeoutMs;
+    let lastError: any;
+    for (;;) {
+      try {
+        const value = await this.evaluate(pageFunction, arg);
+        if (value) return value;
+        lastError = undefined;
+      } catch (e) {
+        lastError = e;
+      }
+      if (Date.now() >= deadline) {
+        if (lastError) throw lastError;
+        throw new Error(`page.waitForFunction: Timeout ${timeoutMs}ms exceeded.`);
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+
+  async waitForURL(url: any, options: any = {}) {
+    const timeoutMs = typeof options === 'number' ? options : options?.timeout ?? 30000;
+    const deadline = Date.now() + timeoutMs;
+    const match = typeof url === 'string' ? globMatcher(url) : url instanceof RegExp ? (u: string) => url.test(u) : typeof url === 'function' ? (u: string) => !!url(new URL(u)) : () => false;
+    for (;;) {
+      const current = await this.url();
+      if (match(current)) return;
+      if (Date.now() >= deadline) throw new Error(`page.waitForURL: Timeout ${timeoutMs}ms exceeded.\nURL: ${current}`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+
+  async waitForLoadState(stateName = 'load', opts?: any) {
+    const params: any = { page: this.pageId, state: stateName };
+    if (opts?.timeout !== undefined) params.timeoutMs = opts.timeout;
+    await this._rpc().call('page.waitForLoadState', params);
   }
 
   async addInitScript(script: any, arg?: any) {
@@ -722,34 +1250,134 @@ export class Page {
     return buf;
   }
 
-  waitForRequest(predicate: any): Promise<Request> {
+  waitForRequest(predicate: any, options: any = {}): Promise<Request> {
     const pred = typeof predicate === 'function'
       ? predicate
       : predicate instanceof RegExp
         ? (r: Request) => predicate.test(r.url())
         : (r: Request) => r.url() === predicate;
+    const timeoutMs = options?.timeout ?? Math.max(state.defaultTimeoutMs, 30000);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         const i = this._waiters.findIndex((w) => w.resolve === resolve);
         if (i >= 0) this._waiters.splice(i, 1);
         reject(new Error('page.waitForRequest: timeout'));
-      }, Math.max(state.defaultTimeoutMs, 30000));
+      }, timeoutMs);
       this._waiters.push({ predicate: pred, resolve, reject, timer });
     });
   }
 
+  waitForResponse(predicate: any, options: any = {}): Promise<Response> {
+    const pred = typeof predicate === 'function'
+      ? predicate
+      : predicate instanceof RegExp
+        ? (r: Response) => predicate.test(r.url())
+        : (r: Response) => r.url() === predicate;
+    this._ensureListen('response');
+    const timeoutMs = options?.timeout ?? Math.max(state.defaultTimeoutMs, 30000);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.off('response', handler);
+        reject(new Error('page.waitForResponse: timeout'));
+      }, timeoutMs);
+      const handler = (r: Response) => {
+        let ok = false;
+        try {
+          ok = !!pred(r);
+        } catch {}
+        if (!ok) return;
+        clearTimeout(timer);
+        this.off('response', handler);
+        resolve(r);
+      };
+      this.on('response', handler);
+    });
+  }
+
   async close() {
+    this._closed = true;
     pagesById.delete(this.pageId);
+    this._context?._pages?.delete(this);
     await this._rpc().call('page.close', { page: this.pageId });
   }
 
   async setViewportSize(viewport: { width: number; height: number }) {
-    await this._rpc().call('page.setViewport', { page: this.pageId, width: viewport.width, height: viewport.height });
+    await this._setViewport({ ...this._viewport, width: viewport.width, height: viewport.height });
+  }
+
+  async _setViewport(opts: any) {
+    this._viewport = { ...this._viewport, ...opts };
+    const v = this._viewport;
+    const params: any = {
+      page: this.pageId,
+      width: v.width,
+      height: v.height,
+      deviceScaleFactor: v.deviceScaleFactor ?? 1,
+      mobile: !!v.mobile,
+    };
+    if (v.screen?.width && v.screen?.height) {
+      params.screenWidth = v.screen.width;
+      params.screenHeight = v.screen.height;
+    }
+    await this._rpc().call('page.setViewport', params);
+  }
+
+  async _setUserAgent(userAgent: string) {
+    await this._rpc().call('page.setUserAgent', { page: this.pageId, userAgent });
+  }
+
+  async _setTouch(enabled: boolean) {
+    await this._rpc().call('page.setTouch', { page: this.pageId, enabled });
   }
 
   async _setColorScheme(scheme: string) {
     await this._rpc().call('page.setColorScheme', { page: this.pageId, scheme });
   }
+
+  async _setReducedMotion(value: string) {
+    await this._rpc().call('page.setReducedMotion', { page: this.pageId, value });
+  }
+
+  async _setJavaScriptEnabled(enabled: boolean) {
+    await this._rpc().call('page.setJavaScriptEnabled', { page: this.pageId, enabled });
+  }
+
+  async _setOffline(offline: boolean) {
+    await this._rpc().call('page.setOffline', { page: this.pageId, offline });
+  }
+
+  async setExtraHTTPHeaders(headers: Record<string, string>) {
+    await this._rpc().call('page.setExtraHeaders', { page: this.pageId, headers });
+  }
+
+  async emulateMedia(options: any = {}) {
+    if (options.colorScheme) await this._setColorScheme(options.colorScheme);
+    if (options.reducedMotion) await this._setReducedMotion(options.reducedMotion);
+  }
+
+  async click(selector: string, opts?: any) { await this.locator(selector).click(opts); }
+  async dblclick(selector: string, opts?: any) { await this.locator(selector).dblclick(opts); }
+  async hover(selector: string, opts?: any) { await this.locator(selector).hover(opts); }
+  async tap(selector: string, opts?: any) { await this.locator(selector).tap(opts); }
+  async dispatchEvent(selector: string, type: string, eventInit?: any, opts?: any) {
+    await this.locator(selector).dispatchEvent(type, eventInit, opts);
+  }
+  async innerHTML(selector: string, opts?: any) { return this.locator(selector).innerHTML(opts); }
+  async isHidden(selector: string) { return this.locator(selector).isHidden(); }
+  async isEnabled(selector: string, opts?: any) { return this.locator(selector).isEnabled(opts); }
+  async isDisabled(selector: string, opts?: any) { return this.locator(selector).isDisabled(opts); }
+  async isEditable(selector: string, opts?: any) { return this.locator(selector).isEditable(opts); }
+  async fill(selector: string, value: string, opts?: any) { await this.locator(selector).fill(value, opts); }
+  async check(selector: string, opts?: any) { await this.locator(selector).check(opts); }
+  async uncheck(selector: string, opts?: any) { await this.locator(selector).uncheck(opts); }
+  async inputValue(selector: string, opts?: any) { return this.locator(selector).inputValue(opts); }
+  async textContent(selector: string, opts?: any) { return this.locator(selector).textContent(opts); }
+  async innerText(selector: string, opts?: any) { return this.locator(selector).innerText(opts); }
+  async getAttribute(selector: string, name: string, opts?: any) { return this.locator(selector).getAttribute(name, opts); }
+  async isVisible(selector: string, opts?: any) { return this.locator(selector).isVisible(opts); }
+  async isChecked(selector: string, opts?: any) { return this.locator(selector).isChecked(opts); }
+  async selectOption(selector: string, values: any, opts?: any) { return this.locator(selector).selectOption(values, opts); }
+  async waitForSelector(selector: string, opts?: any) { await this.locator(selector).waitFor(opts); return this.locator(selector); }
 
   locator(selector: string, opts?: any): Locator {
     const steps: any[] = [{ kind: 'css', selector }];
@@ -779,6 +1407,18 @@ export class Page {
   }
 }
 
+// Playwright reads `timeout: 0` as no limit; a day is longer than any test.
+const NO_LIMIT_MS = 86_400_000;
+
+function pointerParams(opts?: any): any {
+  const params: any = {};
+  for (const key of ['modifiers', 'button', 'clickCount', 'position', 'force', 'trial']) {
+    if (opts?.[key] !== undefined) params[key] = opts[key];
+  }
+  if (opts?.delay !== undefined) params.delayMs = opts.delay;
+  return params;
+}
+
 export class Locator {
   page: Page;
   steps: any[];
@@ -791,7 +1431,8 @@ export class Locator {
     return { page: this.page.pageId, steps: this.steps };
   }
 
-  private async _act(method: string, params: any = {}) {
+  private async _act(method: string, params: any = {}, opts?: any) {
+    if (opts?.timeout !== undefined) params = { ...params, timeoutMs: opts.timeout === 0 ? NO_LIMIT_MS : opts.timeout };
     return this.page._rpc().call(`locator.${method}`, { locator: this._loc, ...params });
   }
 
@@ -827,42 +1468,67 @@ export class Locator {
     return new Locator(this.page, [{ kind: 'or', left: this.steps, right: other.steps }]);
   }
 
-  async click(_opts?: any) { await this._act('click'); }
-  async hover(_opts?: any) { await this._act('hover'); }
-  async fill(text: string, _opts?: any) { await this._act('fill', { text }); }
-  async type(text: string, _opts?: any) { await this._act('type', { text }); }
-  async press(key: string, _opts?: any) { await this._act('press', { key }); }
-  async check(_opts?: any) { await this._act('check'); }
-  async uncheck(_opts?: any) { await this._act('uncheck'); }
-  async setChecked(checked: boolean, _opts?: any) { await this._act('setChecked', { checked }); }
-  async selectOption(values: any, _opts?: any) {
-    const list = Array.isArray(values) ? values : [values];
-    const flat = list.map((v) => (typeof v === 'object' && v !== null ? String(v.value ?? v.label ?? '') : String(v)));
-    const r = await this._act('selectOption', { values: flat });
-    return r.values ?? flat;
+  and(other: Locator): Locator {
+    return new Locator(this.page, [...this.steps, { kind: 'and', right: other.steps }]);
   }
-  async textContent(_opts?: any) {
-    const r = await this._act('textContent');
+
+  async click(opts?: any) { await this._act('click', pointerParams(opts), opts); }
+  async dblclick(opts?: any) { await this._act('click', { ...pointerParams(opts), clickCount: 2 }, opts); }
+  async hover(opts?: any) { await this._act('hover', pointerParams(opts), opts); }
+  async tap(opts?: any) { await this._act('tap', pointerParams(opts), opts); }
+  async blur(opts?: any) { await this._act('blur', {}, opts); }
+  async selectText(opts?: any) { await this._act('selectText', {}, opts); }
+  async dispatchEvent(type: string, eventInit?: any, opts?: any) {
+    await this._act('dispatchEvent', { type, init: eventInit ?? null }, opts);
+  }
+  async innerHTML(opts?: any): Promise<string> { return (await this._act('innerHTML', {}, opts)).value ?? ''; }
+  async isEnabled(opts?: any): Promise<boolean> { return !!(await this._act('isEnabled', {}, opts)).value; }
+  async isDisabled(opts?: any): Promise<boolean> { return !!(await this._act('isDisabled', {}, opts)).value; }
+  async isEditable(opts?: any): Promise<boolean> { return !!(await this._act('isEditable', {}, opts)).value; }
+  async isHidden(): Promise<boolean> { return !(await this.isVisible()); }
+  async fill(text: string, opts?: any) { await this._act('fill', { text }, opts); }
+  async type(text: string, opts?: any) { await this._act('type', { text }, opts); }
+  async press(key: string, opts?: any) { await this._act('press', { key }, opts); }
+  async check(opts?: any) { await this._act('check', {}, opts); }
+  async uncheck(opts?: any) { await this._act('uncheck', {}, opts); }
+  async setChecked(checked: boolean, opts?: any) { await this._act('setChecked', { checked }, opts); }
+  async selectOption(values: any, opts?: any) {
+    const list = Array.isArray(values) ? values : [values];
+    const passed = list.map((v) => {
+      if (v !== null && typeof v === 'object') {
+        const out: any = {};
+        if (v.value !== undefined) out.value = String(v.value);
+        if (v.label !== undefined) out.label = String(v.label);
+        if (v.index !== undefined) out.index = Number(v.index);
+        return out;
+      }
+      return String(v);
+    });
+    const r = await this._act('selectOption', { values: passed }, opts);
+    return r.values ?? [];
+  }
+  async textContent(opts?: any) {
+    const r = await this._act('textContent', {}, opts);
     return r.value ?? null;
   }
-  async innerText(_opts?: any) {
-    const r = await this._act('innerText');
+  async innerText(opts?: any) {
+    const r = await this._act('innerText', {}, opts);
     return r.value ?? '';
   }
-  async getAttribute(name: string, _opts?: any) {
-    const r = await this._act('getAttribute', { name });
+  async getAttribute(name: string, opts?: any) {
+    const r = await this._act('getAttribute', { name }, opts);
     return r.value ?? null;
   }
-  async inputValue(_opts?: any) {
-    const r = await this._act('inputValue');
+  async inputValue(opts?: any) {
+    const r = await this._act('inputValue', {}, opts);
     return r.value ?? '';
   }
   async isVisible(_opts?: any) {
     const r = await this._act('isVisible');
     return !!r.value;
   }
-  async isChecked(_opts?: any) {
-    const r = await this._act('isChecked');
+  async isChecked(opts?: any) {
+    const r = await this._act('isChecked', {}, opts);
     return !!r.value;
   }
   async count() {
@@ -874,6 +1540,14 @@ export class Locator {
     const out: Locator[] = [];
     for (let i = 0; i < n; i++) out.push(this.nth(i));
     return out;
+  }
+  async allTextContents(): Promise<string[]> {
+    const r = await this.evaluateAll((els: Element[]) => els.map((e) => e.textContent ?? ''));
+    return (r ?? []).map(String);
+  }
+  async allInnerTexts(): Promise<string[]> {
+    const r = await this.evaluateAll((els: Element[]) => els.map((e) => (e as HTMLElement).innerText ?? ''));
+    return (r ?? []).map(String);
   }
   async evaluate(fn: any, arg?: any) {
     const params: any = { function: String(fn) };
@@ -887,20 +1561,20 @@ export class Locator {
     const r = await this._act('evaluateAll', params);
     return r.value;
   }
-  async boundingBox(_opts?: any) {
-    const r = await this._act('boundingBox');
+  async boundingBox(opts?: any) {
+    const r = await this._act('boundingBox', {}, opts);
     return r.value ?? null;
   }
-  async scrollIntoViewIfNeeded(_opts?: any) { await this._act('scrollIntoViewIfNeeded'); }
-  async focus() { await this._act('focus'); }
+  async scrollIntoViewIfNeeded(opts?: any) { await this._act('scrollIntoViewIfNeeded', {}, opts); }
+  async focus(opts?: any) { await this._act('focus', {}, opts); }
   async waitFor(opts?: any) {
     const stateName = typeof opts === 'string' ? opts : opts?.state ?? 'visible';
     const params: any = { state: stateName };
     if (opts?.timeout !== undefined) params.timeoutMs = opts.timeout;
     await this._act('waitFor', params);
   }
-  async screenshot(_opts?: any) {
-    const r = await this._act('screenshot');
+  async screenshot(opts?: any) {
+    const r = await this._act('screenshot', {}, opts);
     return Buffer.from(r.base64 ?? '', 'base64');
   }
 }
@@ -915,6 +1589,7 @@ class AssertionError extends Error {
 }
 
 function show(v: any): string {
+  if (isAsymmetric(v)) return v.description;
   if (typeof v === 'string') return JSON.stringify(v);
   try {
     return JSON.stringify(v);
@@ -923,7 +1598,52 @@ function show(v: any): string {
   }
 }
 
+const ASYMMETRIC = Symbol('periscope.asymmetric');
+
+class AsymmetricMatcher {
+  [ASYMMETRIC] = true;
+  description: string;
+  matches: (actual: any) => boolean;
+  constructor(description: string, matches: (actual: any) => boolean) {
+    this.description = description;
+    this.matches = matches;
+  }
+}
+
+function isAsymmetric(v: any): v is AsymmetricMatcher {
+  return v !== null && typeof v === 'object' && v[ASYMMETRIC] === true;
+}
+
+function hasAsymmetric(v: any, seen = new Set<any>()): boolean {
+  if (isAsymmetric(v)) return true;
+  if (!v || typeof v !== 'object' || v instanceof RegExp || v instanceof Date || seen.has(v)) return false;
+  seen.add(v);
+  if (Array.isArray(v)) return v.some((e) => hasAsymmetric(e, seen));
+  return Object.values(v).some((e) => hasAsymmetric(e, seen));
+}
+
+function deepEqual(actual: any, expected: any): boolean {
+  if (isAsymmetric(expected)) return expected.matches(actual);
+  if (Array.isArray(expected)) {
+    if (!Array.isArray(actual) || actual.length !== expected.length) return false;
+    return expected.every((e, i) => deepEqual(actual[i], e));
+  }
+  if (expected instanceof RegExp) {
+    return actual instanceof RegExp && actual.source === expected.source && actual.flags === expected.flags;
+  }
+  if (expected instanceof Date) return actual instanceof Date && actual.getTime() === expected.getTime();
+  if (expected && typeof expected === 'object') {
+    if (!actual || typeof actual !== 'object' || Array.isArray(actual) !== Array.isArray(expected)) return false;
+    const actualKeys = Object.keys(actual);
+    const expectedKeys = Object.keys(expected);
+    if (actualKeys.length !== expectedKeys.length) return false;
+    return expectedKeys.every((k) => Object.prototype.hasOwnProperty.call(actual, k) && deepEqual(actual[k], expected[k]));
+  }
+  return Object.is(actual, expected);
+}
+
 function partialMatch(actual: any, expected: any): boolean {
+  if (isAsymmetric(expected)) return expected.matches(actual);
   if (expected instanceof RegExp) return typeof actual === 'string' && expected.test(actual);
   if (Array.isArray(expected)) {
     if (!Array.isArray(actual) || actual.length !== expected.length) return false;
@@ -949,10 +1669,12 @@ function genericMatchers(actual: any, negated: boolean) {
       assertValue(actual, negated, Object.is(actual, expected), `Expected: ${show(expected)}\nReceived: ${show(actual)}`);
     },
     toEqual(expected: any) {
-      assertValue(actual, negated, isDeepStrictEqual(actual, expected), `Expected: ${show(expected)}\nReceived: ${show(actual)}`);
+      const pass = hasAsymmetric(expected) ? deepEqual(actual, expected) : isDeepStrictEqual(actual, expected);
+      assertValue(actual, negated, pass, `Expected: ${show(expected)}\nReceived: ${show(actual)}`);
     },
     toStrictEqual(expected: any) {
-      assertValue(actual, negated, isDeepStrictEqual(actual, expected), `Expected: ${show(expected)}\nReceived: ${show(actual)}`);
+      const pass = hasAsymmetric(expected) ? deepEqual(actual, expected) : isDeepStrictEqual(actual, expected);
+      assertValue(actual, negated, pass, `Expected: ${show(expected)}\nReceived: ${show(actual)}`);
     },
     toMatchObject(expected: any) {
       assertValue(actual, negated, partialMatch(actual, expected), `Expected object to match: ${show(expected)}\nReceived: ${show(actual)}`);
@@ -960,7 +1682,11 @@ function genericMatchers(actual: any, negated: boolean) {
     toContain(expected: any) {
       let pass = false;
       if (typeof actual === 'string') pass = actual.includes(String(expected));
-      else if (Array.isArray(actual)) pass = actual.some((v) => isDeepStrictEqual(v, expected) || v === expected);
+      else if (Array.isArray(actual)) pass = actual.some((v) => {
+        if (isAsymmetric(expected)) return expected.matches(v);
+        if (hasAsymmetric(expected)) return deepEqual(v, expected);
+        return isDeepStrictEqual(v, expected) || v === expected;
+      });
       else if (actual instanceof Set) pass = actual.has(expected);
       assertValue(actual, negated, pass, `Expected: ${show(actual)}\nto contain: ${show(expected)}`);
     },
@@ -1008,6 +1734,19 @@ function genericMatchers(actual: any, negated: boolean) {
       const pass = Math.abs(actual - expected) < Math.pow(10, -precision) / 2;
       assertValue(actual, negated, pass, `Expected ${expected} within ${precision} digits, received ${actual}`);
     },
+    toBeNaN() {
+      const pass = typeof actual === 'number' && Number.isNaN(actual);
+      assertValue(actual, negated, pass, `Expected: NaN\nReceived: ${show(actual)}`);
+    },
+    toContainEqual(expected: any) {
+      let pass = false;
+      if (Array.isArray(actual)) {
+        pass = actual.some((v) => (hasAsymmetric(expected) ? deepEqual(v, expected) : isDeepStrictEqual(v, expected) || Object.is(v, expected)));
+      } else if (actual instanceof Set) {
+        pass = [...actual].some((v) => (hasAsymmetric(expected) ? deepEqual(v, expected) : isDeepStrictEqual(v, expected) || Object.is(v, expected)));
+      }
+      assertValue(actual, negated, pass, `Expected: ${show(actual)}\nto contain equal: ${show(expected)}`);
+    },
   };
 }
 
@@ -1029,6 +1768,12 @@ function locatorExpect(locator: Locator, negated: boolean) {
   return {
     toBeVisible(options?: any) { return call('toBeVisible', {}, options); },
     toBeHidden(options?: any) { return call('toBeHidden', {}, options); },
+    toBeAttached(options?: any) { return call('toBeAttached', {}, options); },
+    toBeInViewport(options?: any) {
+      const params: any = {};
+      if (options?.ratio !== undefined) params.ratio = options.ratio;
+      return call('toBeInViewport', params, options);
+    },
     toBeEnabled(options?: any) { return call('toBeEnabled', {}, options); },
     toBeDisabled(options?: any) { return call('toBeDisabled', {}, options); },
     toBeEditable(options?: any) { return call('toBeEditable', {}, options); },
@@ -1040,6 +1785,9 @@ function locatorExpect(locator: Locator, negated: boolean) {
     toHaveCount(expected: number, options?: any) { return call('toHaveCount', { expected }, options); },
     toHaveAttribute(name: string, expected: any, options?: any) { return call('toHaveAttribute', { name, expected: assertText(expected) }, options); },
     toHaveClass(expected: any, options?: any) { return call('toHaveClass', { expected: assertText(expected) }, options); },
+    toHaveCSS(name: string, expected: any, options?: any) { return call('toHaveCSS', { name, expected: assertText(expected) }, options); },
+    toHaveAccessibleName(expected: any, options?: any) { return call('toHaveAccessibleName', { expected: assertText(expected) }, options); },
+    toBeEmpty(options?: any) { return call('toBeEmpty', {}, options); },
   };
 }
 
@@ -1067,6 +1815,29 @@ function makeExpect(actual: any, negated: boolean): any {
   let specific: any = {};
   if (actual instanceof Locator) specific = locatorExpect(actual, negated);
   else if (actual instanceof Page) specific = pageExpect(actual, negated);
+  else if (typeof actual === 'function') {
+    specific.toPass = async (options: any = {}) => {
+      const timeout = options?.timeout ?? state.expectTimeoutMs;
+      const intervals = options?.intervals ?? [100, 250, 500, 1000];
+      const deadline = Date.now() + timeout;
+      let lastError: any;
+      let attempt = 0;
+      for (;;) {
+        try {
+          await actual();
+          if (negated) throw new AssertionError('Expected function not to pass');
+          return;
+        } catch (e) {
+          if (negated) return;
+          lastError = e;
+          if (Date.now() >= deadline) throw lastError;
+          const wait = intervals[Math.min(attempt, intervals.length - 1)];
+          attempt++;
+          await new Promise((r) => setTimeout(r, wait));
+        }
+      }
+    };
+  }
   else if (actual instanceof APIResponse) {
     specific.toBeOK = async () => {
       const ok = actual.ok();
@@ -1157,6 +1928,54 @@ expect.poll = (fn: Function, options?: any) => pollMatchers(fn, false, options);
 expect.soft = (actual: any, message?: string) => makeExpect(actual, false);
 expect.configure = () => expect;
 
+function asymmetric(description: string, matches: (actual: any) => boolean) {
+  return new AsymmetricMatcher(description, matches);
+}
+
+expect.any = function (sample: any) {
+  const name = typeof sample === 'function' ? sample.name || 'Object' : String(sample);
+  let matches: (actual: any) => boolean;
+  if (sample === String) matches = (a) => typeof a === 'string' || a instanceof String;
+  else if (sample === Number) matches = (a) => typeof a === 'number' || a instanceof Number;
+  else if (sample === Boolean) matches = (a) => typeof a === 'boolean' || a instanceof Boolean;
+  else if (sample === BigInt) matches = (a) => typeof a === 'bigint';
+  else if (sample === Symbol) matches = (a) => typeof a === 'symbol';
+  else if (sample === Function) matches = (a) => typeof a === 'function';
+  else if (sample === Object) matches = (a) => a !== null && typeof a === 'object';
+  else if (sample === Array) matches = (a) => Array.isArray(a);
+  else if (sample === Date) matches = (a) => a instanceof Date;
+  else if (typeof sample === 'function') matches = (a) => a instanceof sample;
+  else throw new TypeError(`expect.any expects a constructor, received ${show(sample)}`);
+  return asymmetric(`Any<${name}>`, matches);
+};
+
+expect.anything = function () {
+  return asymmetric('Anything', (a) => a !== null && a !== undefined);
+};
+
+expect.objectContaining = function (expected: any) {
+  return asymmetric(`ObjectContaining ${show(expected)}`, (a) => a !== null && typeof a === 'object' && partialMatch(a, expected));
+};
+
+expect.arrayContaining = function (expected: any[]) {
+  if (!Array.isArray(expected)) throw new TypeError('expect.arrayContaining expects an array');
+  return asymmetric(`ArrayContaining ${show(expected)}`, (a) => Array.isArray(a) && expected.every((e) => a.some((v) => (isAsymmetric(e) ? e.matches(v) : hasAsymmetric(e) ? deepEqual(v, e) : isDeepStrictEqual(v, e)))));
+};
+
+expect.stringContaining = function (expected: string) {
+  return asymmetric(`StringContaining ${show(expected)}`, (a) => typeof a === 'string' && a.includes(expected));
+};
+
+expect.stringMatching = function (expected: any) {
+  const re = expected instanceof RegExp ? expected : new RegExp(String(expected));
+  return asymmetric(`StringMatching ${re}`, (a) => typeof a === 'string' && re.test(a));
+};
+
+expect.closeTo = function (expected: number, numDigits = 2) {
+  const tolerance = Math.pow(10, -numDigits) / 2;
+  return asymmetric(`CloseTo ${expected} (${numDigits} digits)`, (a) => typeof a === 'number' && Math.abs(a - expected) <= tolerance);
+};
+
 // ---- test registration -------------------------------------------------------------------------------------------
 
 export interface TestConfig {
@@ -1170,6 +1989,8 @@ export interface Suite {
   title: string;
   parent: Suite | null;
   config: TestConfig;
+  beforeAll: Function[];
+  afterAll: Function[];
   beforeEach: Function[];
   afterEach: Function[];
   tests: TestDef[];
@@ -1185,27 +2006,44 @@ export interface TestDef {
   suite: Suite;
 }
 
+function rootSuite(): Suite {
+  return { title: '', parent: null, config: {}, beforeAll: [], afterAll: [], beforeEach: [], afterEach: [], tests: [] };
+}
+
 export const registry: {
   root: Suite;
+  roots: Map<string, Suite>;
   currentSuite: Suite;
   currentFile: string;
   fileCounts: Map<string, number>;
   tests: TestDef[];
 } = {
-  root: { title: '', parent: null, config: {}, beforeEach: [], afterEach: [], tests: [] },
+  root: rootSuite(),
+  roots: new Map(),
   currentSuite: null as any,
   currentFile: '',
   fileCounts: new Map(),
   tests: [],
 };
 registry.currentSuite = registry.root;
+registry.roots.set('', registry.root);
 
 export function setCurrentFile(file: string) {
   registry.currentFile = file;
+  // Every spec file gets its own root suite, so a top-level beforeAll/afterAll and a test.use belong to that
+  // file alone even though one worker imports every spec up front.
+  let root = registry.roots.get(file);
+  if (!root) {
+    root = rootSuite();
+    registry.roots.set(file, root);
+  }
+  registry.root = root;
+  registry.currentSuite = root;
 }
 
 export function resetRegistry() {
-  registry.root = { title: '', parent: null, config: {}, beforeEach: [], afterEach: [], tests: [] };
+  registry.root = rootSuite();
+  registry.roots = new Map([['', registry.root]]);
   registry.currentSuite = registry.root;
   registry.tests = [];
   registry.fileCounts.clear();
@@ -1247,7 +2085,7 @@ export const test: any = function (title: string, fn: Function) {
 
 test.describe = function (title: string, fn: Function) {
   const parent = registry.currentSuite;
-  const suite: Suite = { title, parent, config: {}, beforeEach: [], afterEach: [], tests: [] };
+  const suite: Suite = { title, parent, config: {}, beforeAll: [], afterAll: [], beforeEach: [], afterEach: [], tests: [] };
   registry.currentSuite = suite;
   try {
     fn();
@@ -1257,7 +2095,7 @@ test.describe = function (title: string, fn: Function) {
 };
 test.describe.skip = function (title: string, fn: Function) {
   const parent = registry.currentSuite;
-  const suite: Suite = { title, parent, config: {}, beforeEach: [], afterEach: [], tests: [] };
+  const suite: Suite = { title, parent, config: {}, beforeAll: [], afterAll: [], beforeEach: [], afterEach: [], tests: [] };
   registry.currentSuite = suite;
   const before = registry.tests.length;
   try {
@@ -1278,8 +2116,12 @@ test.beforeEach = function (fn: Function) {
 test.afterEach = function (fn: Function) {
   registry.currentSuite.afterEach.push(fn);
 };
-test.beforeAll = function (_fn: Function) {};
-test.afterAll = function (_fn: Function) {};
+test.beforeAll = function (fn: Function) {
+  registry.currentSuite.beforeAll.push(fn);
+};
+test.afterAll = function (fn: Function) {
+  registry.currentSuite.afterAll.push(fn);
+};
 test.skip = function (condition?: any, description?: string) {
   const cur = currentTestOrNull();
   if (cur) {
@@ -1303,7 +2145,14 @@ test.only = test;
 test.fixme = test.skip;
 test.step = async function (_title: string, fn: Function) { return fn(); };
 test.info = function () {
-  return { annotations: [], attach: async () => {}, timeout: state.defaultTimeoutMs };
+  const info = state.currentTest?.info;
+  if (info) return info;
+  return {
+    annotations: [],
+    attach: async () => {},
+    timeout: state.defaultTimeoutMs,
+    outputPath: (name = '') => resolve('test-results', String(name)),
+  };
 };
 test.setTimeout = function (ms: number) {
   if (state.currentTest) {
@@ -1311,6 +2160,14 @@ test.setTimeout = function (ms: number) {
   }
 };
 test.expect = expect;
+
+export function effectiveBeforeAll(test: TestDef): Suite[] {
+  return suiteChain(test.suite);
+}
+
+export function effectiveAfterAll(test: TestDef): Suite[] {
+  return suiteChain(test.suite).reverse();
+}
 
 export function effectiveBeforeEach(test: TestDef): Function[] {
   return suiteChain(test.suite).flatMap((s) => s.beforeEach);

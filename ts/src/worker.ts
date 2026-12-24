@@ -10,9 +10,13 @@ import { installResolveHooks } from './hooks.ts';
 import { RpcClient } from './rpc.ts';
 import { state, SkipSignal } from './state.ts';
 import {
+  Browser,
+  Context,
   Page,
   APIRequestContext,
+  effectiveAfterAll,
   effectiveAfterEach,
+  effectiveBeforeAll,
   effectiveBeforeEach,
   registry,
   resetRegistry,
@@ -33,13 +37,62 @@ function errorText(e: any): string {
   return String(e.message ?? e);
 }
 
+// RegExp survives JSON.stringify only as this marker, so the runner can honor testIgnore/testMatch.
+function configReplacer(_key: string, value: any) {
+  if (value instanceof RegExp) return { __periscopeRegex: value.source, flags: value.flags };
+  return value;
+}
+
 async function configMode(configPath: string) {
   try {
+    const beforeEnv: Record<string, string | undefined> = { ...process.env };
     const mod = await import(pathToFileURL(resolve(configPath)).href);
-    process.stdout.write(`${JSON.stringify(mod.default ?? mod)}\n`);
+    const cfg = mod.default ?? mod;
+    const envDiff: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v !== undefined && beforeEnv[k] !== v) envDiff[k] = v;
+    }
+    const payload = cfg && typeof cfg === 'object' && !Array.isArray(cfg) ? { ...cfg, __periscopeEnv: envDiff } : cfg;
+    process.stdout.write(`${JSON.stringify(payload, configReplacer)}\n`);
     process.exit(0);
   } catch (e: any) {
     process.stderr.write(`config load failed: ${errorText(e)}\n`);
+    process.exit(1);
+  }
+}
+
+// Runs the config's globalSetup and keeps the process alive so a returned teardown runs before exit.
+async function globalSetupMode(configPath: string, workersArg: string) {
+  try {
+    const mod = await import(pathToFileURL(resolve(configPath)).href);
+    const config = mod.default ?? mod;
+    let teardown: any;
+    const setup = config?.globalSetup;
+    if (setup) {
+      const fn = typeof setup === 'string'
+        ? (await import(pathToFileURL(resolve(dirname(configPath), setup)).href)).default
+        : setup;
+      if (typeof fn === 'function') {
+        const workers = Number(workersArg) || Number(config?.workers) || 1;
+        teardown = await fn({ ...config, workers });
+      }
+    }
+    process.stdout.write(`${JSON.stringify({ type: 'ready' })}\n`);
+    const rl = createInterface({ input: process.stdin });
+    const finish = async () => {
+      try {
+        if (typeof teardown === 'function') await teardown();
+      } catch (e: any) {
+        process.stderr.write(`global teardown failed: ${errorText(e)}\n`);
+      }
+      process.exit(0);
+    };
+    rl.on('line', (line) => {
+      if (line.trim() === 'teardown') void finish();
+    });
+    rl.on('close', () => { void finish(); });
+  } catch (e: any) {
+    process.stdout.write(`${JSON.stringify({ type: 'fatal', error: errorText(e) })}\n`);
     process.exit(1);
   }
 }
@@ -63,7 +116,7 @@ function timeoutsFor(cfg: WorkerConfig) {
 
 // Which Playwright fixtures a test or hook asks for. Parsing the parameter destructuring lets a
 // `{ request }` test skip starting Chromium entirely.
-function fixtureUse(fn: Function): { page: boolean; context: boolean; request: boolean } {
+function fixtureUse(fn: Function): { page: boolean; context: boolean; browser: boolean; request: boolean; baseURL: boolean } {
   const src = Function.prototype.toString.call(fn);
   const match = src.match(/^\s*(?:async\s+)?(?:function\b[^(]*)?\(([\s\S]*?)\)/);
   const params = match?.[1] ?? '';
@@ -77,22 +130,36 @@ function fixtureUse(fn: Function): { page: boolean; context: boolean; request: b
       if (name) names.add(name);
     }
   } else {
-    for (const n of ['page', 'context', 'request']) {
+    for (const n of ['page', 'context', 'browser', 'request', 'baseURL']) {
       if (new RegExp(`\\b${n}\\b`).test(params)) names.add(n);
     }
   }
-  return { page: names.has('page'), context: names.has('context'), request: names.has('request') };
+  return {
+    page: names.has('page'),
+    context: names.has('context'),
+    browser: names.has('browser'),
+    request: names.has('request'),
+    baseURL: names.has('baseURL'),
+  };
 }
 
-function fixtureNeeds(test: any, cfg: WorkerConfig): { browser: boolean; request: boolean } {
-  const uses = [
+function fixtureNeeds(test: any, cfg: WorkerConfig): { browser: boolean; page: boolean; context: boolean; request: boolean } {
+  const beforeAllHooks = effectiveBeforeAll(test).flatMap((s: any) => s.beforeAll ?? []);
+  const afterAllHooks = effectiveAfterAll(test).flatMap((s: any) => s.afterAll ?? []);
+  const allFns = [
     test.fn,
+    ...beforeAllHooks,
+    ...afterAllHooks,
     ...effectiveBeforeEach(test),
     ...effectiveAfterEach(test),
-  ].map((fn) => fixtureUse(fn));
-  const browser = uses.some((u) => u.page || u.context);
-  const request = uses.some((u) => u.request);
-  return { browser, request };
+  ];
+  const allUses = allFns.map((fn) => fixtureUse(fn));
+  const testUses = [test.fn, ...effectiveBeforeEach(test), ...effectiveAfterEach(test)].map((fn) => fixtureUse(fn));
+  const page = testUses.some((u) => u.page);
+  const context = page || testUses.some((u) => u.context);
+  const browser = allUses.some((u) => u.browser || u.page || u.context);
+  const request = testUses.some((u) => u.request);
+  return { browser, page, context, request };
 }
 
 function traceEnabled(setting: any): boolean {
@@ -124,6 +191,38 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
 
   let rpc: RpcClient | null = null;
   let launched = false;
+  let browserFixture: Browser | null = null;
+  const suitesBeforeAll = new Set<any>();
+  const suiteOrder: any[] = [];
+
+  // Ends every suite the next test is not inside, deepest first: an afterAll stops the daemons and pages its
+  // beforeAll started, and dropping the suite from suitesBeforeAll lets a later test enter it again.
+  async function leaveSuites(keep: Set<any>, hookFixtures: any = {}) {
+    for (const suite of [...suiteOrder].reverse()) {
+      if (keep.has(suite)) continue;
+      for (const hook of [...suite.afterAll].reverse()) {
+        try {
+          await hook(hookFixtures);
+        } catch (e: any) {
+          process.stderr.write(`afterAll failed: ${errorText(e)}\n`);
+        }
+      }
+      const at = suiteOrder.indexOf(suite);
+      if (at >= 0) suiteOrder.splice(at, 1);
+      suitesBeforeAll.delete(suite);
+    }
+  }
+
+  async function ensureBeforeAll(test: any, hookFixtures: any = {}) {
+    const chain = effectiveBeforeAll(test);
+    await leaveSuites(new Set(chain), hookFixtures);
+    for (const suite of chain) {
+      if (suitesBeforeAll.has(suite)) continue;
+      for (const hook of suite.beforeAll) await hook(hookFixtures);
+      suitesBeforeAll.add(suite);
+      suiteOrder.push(suite);
+    }
+  }
 
   async function ensureRpc() {
     if (!rpc) {
@@ -142,7 +241,8 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
       launched = true;
       state.testIdAttribute = cfg.use?.testIdAttribute;
     }
-    return client;
+    if (!browserFixture) browserFixture = new Browser(client);
+    return browserFixture;
   }
 
   async function listTests() {
@@ -156,7 +256,7 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
     }));
   }
 
-  async function runOne(testId: string, projectUse: any = {}) {
+  async function runOne(testId: string, projectUse: any = {}, projectName = '') {
     const test = registry.tests.find((t) => t.id === testId);
     if (!test) {
       emit({ type: 'result', test: testId, status: 'failed', error: `unknown test ${testId}`, durationMs: 0 });
@@ -172,8 +272,9 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
     state.actionTimeoutMs = testCfg.actionTimeout ?? Math.max(baseTimeout, 30000);
     const needed = fixtureNeeds(test, cfg);
 
-    let contextId: string | null = null;
     let page: Page | null = null;
+    let context: Context | null = null;
+    let browserObj: Browser | null = null;
     let apiRequest: APIRequestContext | null = null;
     let timedOut = false;
     let timeoutMs = baseTimeout;
@@ -193,7 +294,46 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
       }, remain);
     };
 
-    const cur = { id: test.id, title: test.title, slow: false, onSlow: () => { timeoutMs = baseTimeout * 3; arm(); } };
+    const outputDir = testCfg.outputDir ?? cfg.outputDir ?? 'test-results';
+    const outputBase = resolve(
+      outputDir,
+      `${String(test.file ?? 'test').replace(/[^a-zA-Z0-9._-]+/g, '_')}-${test.index ?? 0}`,
+    );
+    const testInfo: any = {
+      title: test.title,
+      titlePath: test.titlePath,
+      file: test.file,
+      line: test.line ?? 1,
+      column: 1,
+      retry: 0,
+      workerIndex: Math.max(0, (Number(workerId) || 1) - 1),
+      parallelIndex: Math.max(0, (Number(workerId) || 1) - 1),
+      repeatEachIndex: 0,
+      project: {
+        name: projectName || 'default',
+        testDir: cfg.testDir ?? '.',
+        outputDir,
+        use: { ...(cfg.use ?? {}), ...projectUse },
+      },
+      config: cfg,
+      annotations: [],
+      tags: [],
+      attachments: [],
+      errors: [],
+      status: 'passed',
+      expectedStatus: 'passed',
+      timeout: timeoutMs,
+      snapshotDir: testCfg.snapshotDir ?? 'test-results',
+      outputPath: (name = '') => resolve(outputBase, name),
+      attach: async () => {},
+    };
+    const setTestTimeout = (ms: number) => {
+      timeoutMs = Math.max(1, Number(ms) || baseTimeout);
+      testInfo.timeout = timeoutMs;
+      arm();
+    };
+    testInfo.setTimeout = setTestTimeout;
+    const cur = { id: test.id, title: test.title, slow: false, info: testInfo, onSlow: () => setTestTimeout(baseTimeout * 3) };
     state.currentTest = cur;
     arm();
 
@@ -206,34 +346,67 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
     };
 
     try {
+      let hookFixtures: any = { baseURL: testCfg.baseURL, browserName: 'chromium' };
       if (needed.browser) {
-        await ensureBrowser();
-        const cr = await rpcClient.call('context.new', {});
-        contextId = cr.context;
-        const pr = await rpcClient.call('page.new', { context: contextId });
-        page = await Page._create(rpcClient, pr.page, contextId);
-
-        const viewport = testCfg.viewport === undefined ? { width: 1280, height: 720 } : testCfg.viewport;
-        if (viewport) await page.setViewportSize(viewport);
-        await page._setColorScheme(testCfg.colorScheme ?? 'light');
+        browserObj = await ensureBrowser();
+        hookFixtures = { ...hookFixtures, browser: browserObj };
+      }
+      await ensureBeforeAll(test, hookFixtures);
+      if (browserObj) browserObj._testContexts = new Set();
+      if (needed.context && browserObj) {
+        const defaults: any = {
+          viewport: testCfg.viewport === undefined ? { width: 1280, height: 720 } : testCfg.viewport,
+          colorScheme: testCfg.colorScheme ?? 'light',
+          reducedMotion: testCfg.reducedMotion,
+          javaScriptEnabled: testCfg.javaScriptEnabled,
+          extraHTTPHeaders: testCfg.extraHTTPHeaders,
+          offline: testCfg.offline,
+          userAgent: testCfg.userAgent,
+          deviceScaleFactor: testCfg.deviceScaleFactor,
+          isMobile: testCfg.isMobile,
+          hasTouch: testCfg.hasTouch,
+          screen: testCfg.screen,
+          baseURL: testCfg.baseURL,
+          permissions: testCfg.permissions,
+          storageState: testCfg.storageState,
+        };
+        for (const k of Object.keys(defaults)) if (defaults[k] === undefined) delete defaults[k];
+        context = await browserObj.newContext(defaults);
+        if (needed.page) page = await context.newPage();
       }
       if (needed.request) {
         apiRequest = new APIRequestContext(rpcClient, {
-          contextId: contextId ?? undefined,
+          contextId: context?.contextId,
           baseURL: testCfg.baseURL,
         });
       }
 
-      const fixture: any = {};
-      if (page) {
-        fixture.page = page;
-        fixture.context = page.context();
-      }
+      const fixture: any = { baseURL: testCfg.baseURL, browserName: 'chromium' };
+      if (browserObj) fixture.browser = browserObj;
+      if (page) fixture.page = page;
+      if (context) fixture.context = context;
       if (apiRequest) fixture.request = apiRequest;
       const body = (async () => {
-        for (const hook of effectiveBeforeEach(test)) await hook(fixture);
-        await test.fn(fixture);
-        for (const hook of effectiveAfterEach(test)) await hook(fixture);
+        let failure: any = null;
+        let failed = false;
+        try {
+          for (const hook of effectiveBeforeEach(test)) await hook(fixture);
+          await Promise.race([Promise.resolve().then(() => test.fn(fixture, testInfo)), timeoutPromise]);
+        } catch (e: any) {
+          failed = true;
+          failure = e;
+        }
+        try {
+          for (const hook of effectiveAfterEach(test)) await hook(fixture);
+        } catch (e: any) {
+          if (!failed) {
+            failed = true;
+            failure = e;
+          } else {
+            process.stderr.write(`afterEach failed: ${errorText(e)}\n`);
+          }
+        }
+        if (failed) throw failure;
       })();
       type Outcome = { ok: true } | { ok: false; error: any };
       const bodyOutcome: Promise<Outcome> = body.then(
@@ -270,9 +443,20 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
         const disposing = apiRequest.dispose().catch(() => {});
         await Promise.race([disposing, new Promise((r) => setTimeout(r, 1500))]);
       }
-      if (contextId && rpcClient) {
-        const closing = rpcClient.call('context.close', { context: contextId }).catch(() => {});
-        await Promise.race([closing, new Promise((r) => setTimeout(r, timedOut ? 1500 : 5000))]);
+      if (browserObj) {
+        const owned = browserObj._testContexts;
+        browserObj._testContexts = null;
+        if (owned) {
+          for (const ctx of [...owned]) {
+            try {
+              await Promise.race([
+                ctx.close().catch(() => {}),
+                new Promise((r) => setTimeout(r, timedOut ? 1500 : 5000)),
+              ]);
+            } catch {}
+          }
+          owned.clear();
+        }
       }
       if (page) {
         try {
@@ -322,8 +506,13 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
         if (cmd.cmd === 'list') {
           emit({ type: 'tests', tests: await listTests() });
         } else if (cmd.cmd === 'run') {
-          await runOne(cmd.test, cmd.use ?? {});
+          await runOne(cmd.test, cmd.use ?? {}, cmd.project ?? '');
         } else if (cmd.cmd === 'exit') {
+          await leaveSuites(new Set(), {
+            ...(browserFixture ? { browser: browserFixture } : {}),
+            ...(state.baseURL !== undefined ? { baseURL: state.baseURL } : {}),
+            browserName: 'chromium',
+          });
           if (rpc && launched) {
             await Promise.race([rpc.call('browser.close', {}).catch(() => {}), new Promise((r) => setTimeout(r, 3000))]);
           }
@@ -340,9 +529,12 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
     });
   });
   rl.on('close', () => {
-    if (rpc && launched) void rpc.call('browser.close', {}).finally(() => rpc?.close());
-    else if (rpc) void rpc.close();
-    process.exit(0);
+    void (async () => {
+      await leaveSuites(new Set());
+      if (rpc && launched) await rpc.call('browser.close', {}).catch(() => {});
+      if (rpc) await rpc.close();
+      process.exit(0);
+    })();
   });
 
   emit({ type: 'ready', worker: workerId, tests: registry.tests.length });
@@ -351,6 +543,8 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
 const argv = process.argv.slice(2);
 if (argv[0] === 'config') {
   void configMode(argv[1]);
+} else if (argv[0] === 'global-setup') {
+  void globalSetupMode(argv[1], argv[2] ?? '');
 } else {
   const cfg: WorkerConfig = JSON.parse(process.env.PERISCOPE_CONFIG ?? '{}');
   const specs: string[] = JSON.parse(process.env.PERISCOPE_SPECS ?? '[]');

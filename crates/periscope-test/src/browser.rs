@@ -57,7 +57,7 @@ impl Browser {
 
     /// A fresh, isolated context: its own cookies and storage.
     pub async fn new_context(&self) -> Result<Context> {
-        let ctx = self.inner.driver.new_context().await?;
+        let ctx = self.inner.driver.new_context_for_tests().await?;
         Ok(Context { ctx, cfg: self.inner.cfg.clone() })
     }
 
@@ -96,6 +96,19 @@ impl Context {
 
     pub async fn set_cookies(&self, cookies: &[Cookie]) -> Result<()> {
         Ok(self.ctx.set_cookies(cookies).await?)
+    }
+
+    /// Grants permissions (`clipboard-read`, `clipboard-write`, ...) to every page in this context.
+    pub async fn grant_permissions(&self, permissions: &[String]) -> Result<()> {
+        Ok(self.ctx.grant_permissions(permissions).await?)
+    }
+
+    pub async fn storage_export(&self) -> Result<periscope_driver::StorageState> {
+        Ok(self.ctx.storage_export().await?)
+    }
+
+    pub async fn storage_import(&self, state: &periscope_driver::StorageState) -> Result<()> {
+        Ok(self.ctx.storage_import(state).await?)
     }
 
     pub async fn close(&self) -> Result<()> {

@@ -5,6 +5,7 @@ export interface RunningTest {
   title: string;
   slow: boolean;
   onSlow?: () => void;
+  info?: any;
 }
 
 export const state: {

@@ -233,7 +233,7 @@ async fn new_context_denies_permissions_and_downloads() {
     b.new_context().await.unwrap();
     let perms = fake.calls_of("Browser.setPermission");
     let names: Vec<&str> = perms.iter().map(|c| c.params["permission"]["name"].as_str().unwrap()).collect();
-    for n in ["geolocation", "camera", "microphone", "notifications", "clipboard-read"] {
+    for n in ["geolocation", "videoCapture", "audioCapture", "notifications", "clipboardReadWrite", "clipboardSanitizedWrite"] {
         assert!(names.contains(&n), "{n} not denied");
     }
     assert!(perms.iter().all(|c| c.params["setting"] == "denied" && c.params["browserContextId"] == "CTX1"));

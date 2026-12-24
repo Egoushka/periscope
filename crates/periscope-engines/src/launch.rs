@@ -71,6 +71,7 @@ pub fn launch(engine: &str, bin: Option<&str>, scratch: &Path, egress: Option<u1
                     "--no-sandbox".into(),
                     "--disable-gpu".into(),
                     "--disable-dev-shm-usage".into(),
+                    "--hide-scrollbars".into(),
                     format!("--user-data-dir={dir}"),
                 ]
                 .into_iter()

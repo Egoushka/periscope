@@ -40,6 +40,11 @@ pub(crate) struct PageState {
     pub errors: Vec<JsError>,
     /// Buttons currently held (for `buttons` on move events).
     pub buttons: u32,
+    /// Last viewport point the pointer was moved or pressed at; wheel events dispatch there.
+    pub mouse_x: f64,
+    pub mouse_y: f64,
+    /// Modifier keys currently held down, carried on mouse and wheel events.
+    pub mods: Mods,
     /// Cached geometry probe of the current document.
     pub layout: Option<bool>,
     pub closed: bool,
@@ -47,6 +52,14 @@ pub(crate) struct PageState {
     pub blocked: Vec<String>,
     /// Child target sessions (workers, out-of-process frames) auto-attached from this page.
     pub child_sessions: HashSet<String>,
+    /// Worker targets attached to this page: target id -> URL.
+    pub workers: HashMap<String, String>,
+    /// Child session id -> worker target id, for cleanup on detach.
+    pub worker_sessions: HashMap<String, String>,
+    /// Frame id -> child session id, for out-of-process frames.
+    pub frame_sessions: HashMap<String, String>,
+    /// The main frame's id, once known.
+    pub main_frame: Option<String>,
 }
 
 /// Folds one protocol event into the page state. Pure so it can be tested with recorded frames.
@@ -108,6 +121,23 @@ pub(crate) fn apply_event(st: &mut PageState, session: &str, target: &str, ev: &
             st.inflight.clear();
             st.layout = None;
             st.max_req_dur = Duration::ZERO;
+        }
+        "Target.attachedToTarget" if ev.session_id.as_deref() == Some(session) => {
+            let t = &p["targetInfo"];
+            if matches!(t["type"].as_str(), Some("worker" | "service_worker" | "shared_worker")) {
+                if let (Some(id), Some(child)) = (t["targetId"].as_str(), p["sessionId"].as_str()) {
+                    st.workers.insert(id.to_string(), t["url"].as_str().unwrap_or("").to_string());
+                    st.worker_sessions.insert(child.to_string(), id.to_string());
+                }
+            }
+        }
+        "Target.detachedFromTarget" => {
+            if let Some(child) = p["sessionId"].as_str() {
+                if let Some(id) = st.worker_sessions.remove(child) {
+                    st.workers.remove(&id);
+                }
+                st.frame_sessions.retain(|_, s| s != child);
+            }
         }
         _ => {}
     }
@@ -204,15 +234,38 @@ impl Page {
                     match rx.recv().await {
                         Ok(ev) => {
                             let end = ev.method == CLOSED_EVENT;
-                            if ev.method == "Target.attachedToTarget" && ev.session_id.as_deref() == Some(session.as_str()) {
+                            let parent_ours = ev.session_id.as_deref() == Some(session.as_str())
+                                || ev.session_id.as_deref().is_some_and(|s| state.lock().unwrap().child_sessions.contains(s));
+                            if ev.method == "Target.attachedToTarget" && parent_ours {
                                 if let Some(child) = ev.params["sessionId"].as_str() {
-                                    state.lock().unwrap().child_sessions.insert(child.to_string());
+                                    let child = child.to_string();
+                                    let kind = ev.params["targetInfo"]["type"].as_str().unwrap_or("").to_string();
+                                    state.lock().unwrap().child_sessions.insert(child.clone());
                                     let waiting = ev.params["waitingForDebugger"].as_bool().unwrap_or(false);
-                                    let (c, child) = (conn.clone(), child.to_string());
+                                    let (c, shared) = (conn.clone(), state.clone());
+                                    let (ch, kd) = (child.clone(), kind.clone());
                                     tokio::spawn(async move {
-                                        let _ = c.call("Network.enable", json!({}), Some(&child)).await;
-                                        if waiting {
-                                            let _ = c.call("Runtime.runIfWaitingForDebugger", json!({}), Some(&child)).await;
+                                        // A paused worker only answers Network.enable once resumed, so send the resume
+                                        // together with it; a frame does its page/runtime setup before resuming.
+                                        if matches!(kd.as_str(), "iframe" | "page" | "webview") {
+                                            let _ = c.call("Network.enable", json!({}), Some(&ch)).await;
+                                            let _ = c.call("Page.enable", json!({}), Some(&ch)).await;
+                                            let _ = c.call("Runtime.enable", json!({}), Some(&ch)).await;
+                                            if let Ok(tree) = c.call("Page.getFrameTree", json!({}), Some(&ch)).await {
+                                                if let Some(fid) = tree["frameTree"]["frame"]["id"].as_str() {
+                                                    shared.lock().unwrap().frame_sessions.insert(fid.to_string(), ch.clone());
+                                                }
+                                            }
+                                            let _ = c.call("Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}), Some(&ch)).await;
+                                            if waiting {
+                                                let _ = c.call("Runtime.runIfWaitingForDebugger", json!({}), Some(&ch)).await;
+                                            }
+                                        } else if waiting {
+                                            let net = c.call("Network.enable", json!({}), Some(&ch));
+                                            let resume = c.call("Runtime.runIfWaitingForDebugger", json!({}), Some(&ch));
+                                            let _ = tokio::join!(net, resume);
+                                        } else {
+                                            let _ = c.call("Network.enable", json!({}), Some(&ch)).await;
                                         }
                                     });
                                 }
@@ -335,6 +388,73 @@ impl Page {
 
     pub async fn url(&self) -> Result<String> {
         Ok(self.evaluate("location.href").await?.as_str().unwrap_or("").to_string())
+    }
+
+    /// The id of the main frame (cached once fetched).
+    pub async fn main_frame_id(&self) -> Result<String> {
+        if let Some(id) = self.inner.state.lock().unwrap().main_frame.clone() {
+            return Ok(id);
+        }
+        let r = self.cdp("Page.getFrameTree", json!({})).await?;
+        let id = r["frameTree"]["frame"]["id"].as_str().ok_or_else(|| Error::protocol("getFrameTree returned no frame id"))?.to_string();
+        self.inner.state.lock().unwrap().main_frame = Some(id.clone());
+        Ok(id)
+    }
+
+    /// Workers currently attached to this page: `(target id, url)`, sorted by id.
+    pub fn workers(&self) -> Vec<(String, String)> {
+        let st = self.inner.state.lock().unwrap();
+        let mut v: Vec<(String, String)> = st.workers.iter().map(|(k, u)| (k.clone(), u.clone())).collect();
+        v.sort();
+        v
+    }
+
+    /// Evaluates `expression` in the frame `frame_id` (the main frame when `None` or empty). Out-of-process
+    /// frames are reached through their auto-attached child session.
+    pub async fn evaluate_in_frame(&self, frame_id: Option<&str>, expression: &str) -> Result<Value> {
+        let Some(frame_id) = frame_id.filter(|f| !f.is_empty()) else { return self.evaluate(expression).await };
+        if self.main_frame_id().await.map(|m| m == frame_id).unwrap_or(false) {
+            return self.evaluate(expression).await;
+        }
+        let cached = self.inner.state.lock().unwrap().frame_sessions.get(frame_id).cloned();
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(s) = cached {
+            candidates.push(s);
+        }
+        candidates.push(self.inner.session.clone());
+        {
+            let st = self.inner.state.lock().unwrap();
+            for child in &st.child_sessions {
+                if !candidates.contains(child) {
+                    candidates.push(child.clone());
+                }
+            }
+        }
+        let mut ctx: Option<(String, i64)> = None;
+        for sess in candidates {
+            let call = json!({"frameId": frame_id, "worldName": "periscope-test", "grantUniveralAccess": true});
+            match self.inner.browser.conn.call("Page.createIsolatedWorld", call, Some(&sess)).await {
+                Ok(r) => {
+                    if let Some(id) = r["executionContextId"].as_i64() {
+                        if sess != self.inner.session {
+                            self.inner.state.lock().unwrap().frame_sessions.insert(frame_id.to_string(), sess.clone());
+                        }
+                        ctx = Some((sess, id));
+                        break;
+                    }
+                }
+                Err(_) => continue,
+            }
+        }
+        let Some((sess, context_id)) = ctx else {
+            return Err(Error::protocol(format!("frame not found: {frame_id}")));
+        };
+        let params = json!({"expression": expression, "contextId": context_id, "awaitPromise": true, "returnByValue": true, "userGesture": true});
+        let r = self.inner.browser.conn.call("Runtime.evaluate", params, Some(&sess)).await?;
+        match script_result(r) {
+            Err(Error::Script(_)) => Err(Error::Script(SCRIPT_FAILED.to_string())),
+            other => other,
+        }
     }
     pub async fn title(&self) -> Result<String> {
         Ok(self.evaluate("document.title").await?.as_str().unwrap_or("").to_string())
@@ -485,28 +605,19 @@ impl Page {
             let m = json!({"ctrl": mods.ctrl, "shift": mods.shift, "alt": mods.alt, "meta": mods.meta});
             return self.walker("domKey", &[json!(name), m]).await.map(|_| ());
         }
-        let mut held = Mods::default();
+        let base = self.inner.state.lock().unwrap().mods;
+        let mut held = base;
         for m in mods.names() {
-            match m {
-                "Control" => held.ctrl = true,
-                "Shift" => held.shift = true,
-                "Alt" => held.alt = true,
-                _ => held.meta = true,
-            }
+            held.set_named(m, true);
             self.cdp("Input.dispatchKeyEvent", input::cdp_key_event("down", held, m)).await?;
         }
         let res = async {
-            self.cdp("Input.dispatchKeyEvent", input::cdp_key_event("down", mods, &name)).await?;
-            self.cdp("Input.dispatchKeyEvent", input::cdp_key_event("up", mods, &name)).await.map(|_| ())
+            self.cdp("Input.dispatchKeyEvent", input::cdp_key_event("down", held, &name)).await?;
+            self.cdp("Input.dispatchKeyEvent", input::cdp_key_event("up", held, &name)).await.map(|_| ())
         }
         .await;
         for m in mods.names().into_iter().rev() {
-            match m {
-                "Control" => held.ctrl = false,
-                "Shift" => held.shift = false,
-                "Alt" => held.alt = false,
-                _ => held.meta = false,
-            }
+            held.set_named(m, false);
             let _ = self.cdp("Input.dispatchKeyEvent", input::cdp_key_event("up", held, m)).await;
         }
         res
@@ -518,7 +629,11 @@ impl Page {
         if input::uses_clipboard(mods, &name) {
             return Ok(());
         }
-        self.cdp("Input.dispatchKeyEvent", input::cdp_key_event("down", mods, &name)).await.map(|_| ())
+        let held = {
+            let mut st = self.inner.state.lock().unwrap();
+            if st.mods.set_named(&name, true) { st.mods } else { Mods { ctrl: st.mods.ctrl || mods.ctrl, shift: st.mods.shift || mods.shift, alt: st.mods.alt || mods.alt, meta: st.mods.meta || mods.meta } }
+        };
+        self.cdp("Input.dispatchKeyEvent", input::cdp_key_event("down", held, &name)).await.map(|_| ())
     }
 
     pub async fn key_up(&self, key: &str) -> Result<()> {
@@ -527,7 +642,28 @@ impl Page {
         if input::uses_clipboard(mods, &name) {
             return Ok(());
         }
-        self.cdp("Input.dispatchKeyEvent", input::cdp_key_event("up", mods, &name)).await.map(|_| ())
+        let held = {
+            let mut st = self.inner.state.lock().unwrap();
+            st.mods.set_named(&name, false);
+            st.mods
+        };
+        self.cdp("Input.dispatchKeyEvent", input::cdp_key_event("up", held, &name)).await.map(|_| ())
+    }
+
+    /// Types printable text into whatever has focus, one character at a time, as key events where possible.
+    pub async fn keyboard_type(&self, text: &str) -> Result<()> {
+        if !self.use_layout().await? {
+            return self.insert_text(text).await;
+        }
+        for c in text.chars() {
+            let s = c.to_string();
+            if c.is_alphanumeric() || c == ' ' {
+                self.key(&s).await?;
+            } else {
+                self.insert_text(&s).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Types text into whatever has focus (no ref needed), as real input where possible.
@@ -539,10 +675,16 @@ impl Page {
         }
     }
 
-    async fn mouse(&self, ty: &str, x: f64, y: f64, button: MouseButton, buttons: u32, clicks: u32) -> Result<()> {
+    async fn mouse(&self, ty: &str, x: f64, y: f64, button: MouseButton, buttons: u32, clicks: u32, extra_mods: u32) -> Result<()> {
+        let modifiers = {
+            let mut st = self.inner.state.lock().unwrap();
+            st.mouse_x = x;
+            st.mouse_y = y;
+            st.mods.cdp() | extra_mods
+        };
         self.cdp(
             "Input.dispatchMouseEvent",
-            json!({"type": ty, "x": x, "y": y, "button": if ty == "mouseMoved" && buttons == 0 { "none" } else { input::cdp_button(button) }, "buttons": buttons, "clickCount": clicks}),
+            json!({"type": ty, "x": x, "y": y, "button": if ty == "mouseMoved" && buttons == 0 { "none" } else { input::cdp_button(button) }, "buttons": buttons, "clickCount": clicks, "modifiers": modifiers}),
         )
         .await
         .map(|_| ())
@@ -550,15 +692,76 @@ impl Page {
 
     /// Real mouse click at viewport coordinates. `Unsupported` without layout.
     pub async fn mouse_click(&self, x: f64, y: f64) -> Result<()> {
-        self.require_layout().await?;
-        self.mouse("mouseMoved", x, y, MouseButton::Left, 0, 0).await?;
-        self.mouse("mousePressed", x, y, MouseButton::Left, 1, 1).await?;
-        self.mouse("mouseReleased", x, y, MouseButton::Left, 0, 1).await
+        self.mouse_click_with(x, y, &[]).await
     }
-    pub async fn mouse_move(&self, x: f64, y: f64) -> Result<()> {
+
+    /// Real mouse click at viewport coordinates with extra modifier names (`Shift`, `Control`, ...).
+    pub async fn mouse_click_with(&self, x: f64, y: f64, modifiers: &[String]) -> Result<()> {
+        self.mouse_click_with_options(x, y, MouseButton::Left, 1, 0, modifiers).await
+    }
+
+    /// Real mouse click with button, click count (`dblclick` uses 2) and optional delay between clicks.
+    pub async fn mouse_click_with_options(&self, x: f64, y: f64, button: MouseButton, click_count: u32, delay_ms: u64, modifiers: &[String]) -> Result<()> {
         self.require_layout().await?;
+        let extra = input::from_names(modifiers)?.cdp();
+        let clicks = click_count.max(1);
+        let delay = Duration::from_millis(delay_ms);
+        self.mouse("mouseMoved", x, y, MouseButton::Left, 0, 0, extra).await?;
+        for cc in 1..=clicks {
+            let held = {
+                let mut s = self.inner.state.lock().unwrap();
+                s.buttons |= input::cdp_buttons(button);
+                s.buttons
+            };
+            self.mouse("mousePressed", x, y, button, held, cc, extra).await?;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let held = {
+                let mut s = self.inner.state.lock().unwrap();
+                s.buttons &= !input::cdp_buttons(button);
+                s.buttons
+            };
+            self.mouse("mouseReleased", x, y, button, held, cc, extra).await?;
+            if cc < clicks && !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn mouse_move(&self, x: f64, y: f64) -> Result<()> {
+        self.mouse_move_with(x, y, &[]).await
+    }
+
+    /// Moves the pointer with extra modifier names held for the move event.
+    pub async fn mouse_move_with(&self, x: f64, y: f64, modifiers: &[String]) -> Result<()> {
+        self.require_layout().await?;
+        let extra = input::from_names(modifiers)?.cdp();
         let held = self.inner.state.lock().unwrap().buttons;
-        self.mouse("mouseMoved", x, y, MouseButton::Left, held, 0).await
+        self.mouse("mouseMoved", x, y, MouseButton::Left, held, 0, extra).await
+    }
+
+    /// Real touch tap at viewport coordinates, as `Input.dispatchTouchEvent` touchStart + touchEnd.
+    pub async fn touch_tap(&self, x: f64, y: f64) -> Result<()> {
+        self.touch_tap_with(x, y, &[]).await
+    }
+
+    pub async fn touch_tap_with(&self, x: f64, y: f64, modifiers: &[String]) -> Result<()> {
+        self.require_layout().await?;
+        let extra = input::from_names(modifiers)?.cdp();
+        let mask = {
+            let mut st = self.inner.state.lock().unwrap();
+            st.mouse_x = x;
+            st.mouse_y = y;
+            st.mods.cdp() | extra
+        };
+        let start = self.cdp("Input.dispatchTouchEvent", json!({"type": "touchStart", "modifiers": mask, "touchPoints": [{"x": x, "y": y}]}));
+        let end = self.cdp("Input.dispatchTouchEvent", json!({"type": "touchEnd", "modifiers": mask, "touchPoints": []}));
+        let (a, b) = tokio::join!(start, end);
+        a?;
+        b?;
+        Ok(())
     }
     pub async fn mouse_down(&self, x: f64, y: f64, button: MouseButton) -> Result<()> {
         self.require_layout().await?;
@@ -567,7 +770,7 @@ impl Page {
             s.buttons |= input::cdp_buttons(button);
             s.buttons
         };
-        self.mouse("mousePressed", x, y, button, held, 1).await
+        self.mouse("mousePressed", x, y, button, held, 1, 0).await
     }
     pub async fn mouse_up(&self, x: f64, y: f64, button: MouseButton) -> Result<()> {
         self.require_layout().await?;
@@ -576,13 +779,23 @@ impl Page {
             s.buttons &= !input::cdp_buttons(button);
             s.buttons
         };
-        self.mouse("mouseReleased", x, y, button, held, 1).await
+        self.mouse("mouseReleased", x, y, button, held, 1, 0).await
+    }
+
+    /// Wheel scroll at the current pointer point by (dx, dy) pixels. Falls back to `window.scrollBy` without layout.
+    pub async fn wheel(&self, dx: f64, dy: f64) -> Result<()> {
+        let (x, y) = {
+            let st = self.inner.state.lock().unwrap();
+            (st.mouse_x, st.mouse_y)
+        };
+        self.scroll(x, y, dx, dy).await
     }
 
     /// Wheel scroll at viewport point (x, y) by (dx, dy) pixels. Falls back to `window.scrollBy` without layout.
     pub async fn scroll(&self, x: f64, y: f64, dx: f64, dy: f64) -> Result<()> {
         if self.use_layout().await? {
-            self.cdp("Input.dispatchMouseEvent", json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy})).await.map(|_| ())
+            let modifiers = self.inner.state.lock().unwrap().mods.cdp();
+            self.cdp("Input.dispatchMouseEvent", json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy, "modifiers": modifiers})).await.map(|_| ())
         } else {
             self.walker("domScroll", &[json!(dx), json!(dy)]).await.map(|_| ())
         }
@@ -691,6 +904,30 @@ impl Page {
     }
     pub async fn wait_for_ref(&self, reference: &str, timeout: Duration) -> Result<()> {
         self.poll_until("ref", timeout, "has", reference).await
+    }
+
+    /// Navigates back one history entry and waits for the load, returning the new URL. `None` when there is
+    /// no entry to go back to (Playwright's `goBack` resolves null then).
+    pub async fn go_back(&self) -> Result<Option<String>> {
+        self.history_go(-1).await
+    }
+
+    /// Navigates forward one history entry and waits for the load, returning the new URL.
+    pub async fn go_forward(&self) -> Result<Option<String>> {
+        self.history_go(1).await
+    }
+
+    async fn history_go(&self, delta: i64) -> Result<Option<String>> {
+        let h = self.cdp("Page.getNavigationHistory", json!({})).await?;
+        let cur = h["currentIndex"].as_i64().unwrap_or(0);
+        let idx = cur + delta;
+        let id = if idx >= 0 { h["entries"].get(idx as usize).and_then(|e| e["id"].as_i64()) } else { None };
+        let Some(id) = id else { return Ok(None) };
+        let rx = self.inner.browser.conn.subscribe();
+        self.inner.state.lock().unwrap().layout = None;
+        self.cdp("Page.navigateToHistoryEntry", json!({"entryId": id})).await?;
+        self.wait_load(rx).await?;
+        self.url().await.map(Some)
     }
 
     pub async fn back(&self) -> Result<()> {

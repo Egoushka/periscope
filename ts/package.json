@@ -6,6 +6,7 @@
   "description": "Playwright-compatible test API on periscope-test's own Rust runner and browser driver",
   "exports": {
     ".": "./src/index.ts",
+    "./axe": "./src/axe.ts",
     "./package.json": "./package.json"
   }
 }

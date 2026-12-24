@@ -218,3 +218,76 @@ async fn k6_request_rpc_shares_cookies_with_browser_context() {
     assert!(shown.contains("api=yes"), "{text}");
     result(&call(&server, 11, "browser.close", json!({})).await);
 }
+
+#[tokio::test]
+async fn library_rpc_emulates_media_disables_scripts_scrolls_and_reads_response_bodies() {
+    let site = Site::serve(|r| match r.path.as_str() {
+        "/data" => Reply::json(r#"{"ok":true}"#),
+        "/" => Reply::html(
+            r#"<!doctype html><body style="height:3000px"><p id="o">idle</p>
+               <script>fetch('/data').then(r => r.text()).then(t => document.getElementById('o').textContent = t)</script></body>"#,
+        ),
+        _ => Reply::not_found(),
+    })
+    .await;
+    let server = Server::new();
+    result(&call(&server, 1, "browser.launch", json!({"timeouts": common::timeouts()})).await);
+    let context = result(&call(&server, 2, "context.new", json!({})).await)["context"].as_str().unwrap().to_string();
+    let page = result(&call(&server, 3, "page.new", json!({"context": context})).await)["page"].as_str().unwrap().to_string();
+    result(&call(&server, 4, "page.listen", json!({"page": page, "kind": "response"})).await);
+    result(&call(&server, 5, "page.setReducedMotion", json!({"page": page, "value": "reduce"})).await);
+    result(&call(&server, 6, "page.setJavaScriptEnabled", json!({"page": page, "enabled": true})).await);
+    let media = call(
+        &server,
+        7,
+        "page.evaluate",
+        json!({"page": page, "expression": true, "function": "matchMedia('(prefers-reduced-motion: reduce)').matches"}),
+    )
+    .await;
+    assert_eq!(result(&media)["value"], json!(true), "{media}");
+
+    let mut events = server.take_events().expect("events");
+    result(&call(&server, 8, "page.goto", json!({"page": page, "url": site.url("/")})).await);
+    result(&call(&server, 9, "page.waitForLoadState", json!({"page": page, "state": "networkidle", "timeoutMs": 5000})).await);
+    let fetched = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let ev = events.recv().await.expect("event");
+            if ev["event"] == json!("page.response") && ev["url"].as_str().is_some_and(|u| u.ends_with("/data")) {
+                break ev;
+            }
+        }
+    })
+    .await
+    .expect("the /data response event");
+    let request_id = fetched["requestId"].as_str().expect("request id");
+    let body = call(&server, 10, "page.responseBody", json!({"page": page, "requestId": request_id})).await;
+    assert_eq!(result(&body)["body"], json!(r#"{"ok":true}"#), "{body}");
+
+    result(&call(&server, 11, "page.mouseWheel", json!({"page": page, "deltaX": 0, "deltaY": 600})).await);
+    let mut scroll = call(&server, 12, "page.evaluate", json!({"page": page, "expression": true, "function": "scrollY"})).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while result(&scroll)["value"].as_f64().unwrap_or(0.0) <= 0.0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        scroll = call(&server, 12, "page.evaluate", json!({"page": page, "expression": true, "function": "scrollY"})).await;
+    }
+    assert!(result(&scroll)["value"].as_f64().unwrap_or(0.0) > 0.0, "{scroll}");
+
+    let nojs = result(&call(&server, 13, "context.new", json!({})).await)["context"].as_str().unwrap().to_string();
+    let plain = result(&call(&server, 14, "page.new", json!({"context": nojs})).await)["page"].as_str().unwrap().to_string();
+    result(&call(&server, 15, "page.setJavaScriptEnabled", json!({"page": plain, "enabled": false})).await);
+    result(&call(&server, 16, "page.goto", json!({"page": plain, "url": site.url("/")})).await);
+    let text = call(
+        &server,
+        17,
+        "page.evaluate",
+        json!({"page": plain, "expression": true, "function": "document.getElementById('o').textContent"}),
+    )
+    .await;
+    assert_eq!(result(&text)["value"], json!("idle"), "{text}");
+
+    result(&call(&server, 18, "page.setExtraHeaders", json!({"page": plain, "headers": {"x-test": "yes"}})).await);
+    result(&call(&server, 19, "page.setOffline", json!({"page": plain, "offline": true})).await);
+    let failed = call(&server, 20, "page.goto", json!({"page": plain, "url": site.url("/")})).await;
+    assert!(failed.get("error").is_some(), "{failed}");
+    result(&call(&server, 21, "browser.close", json!({})).await);
+}

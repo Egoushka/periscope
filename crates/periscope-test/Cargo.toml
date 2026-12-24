@@ -10,10 +10,12 @@ periscope = { path = "../periscope" }
 periscope-driver = { path = "../periscope-driver" }
 periscope-engines = { path = "../periscope-engines" }
 url = "2"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-util", "io-std", "process", "fs", "net"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-util", "io-std", "process", "fs", "net", "signal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
+regex = "1"
+libc = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }

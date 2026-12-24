@@ -54,6 +54,8 @@ A locator is a page plus a list of steps, resolved afresh on every attempt, so i
 | Call | What it waits for | Returns |
 | --- | --- | --- |
 | `click()` | attached, visible, stable, enabled, receives events | `()` |
+| `click_with(&ClickOptions)` / `dblclick()` | as `click` | `()`; button, click count, hold delay, position, modifiers; `force` skips the checks, `trial` skips the press |
+| `tap()` | as `click` | `()`; touch events; kind `invalid` unless touch is on (`hasTouch`) |
 | `hover()` | attached, visible, stable, receives events | `()` |
 | `fill(text)` | attached, visible, stable, enabled, editable | `()`; replaces content; works on inputs, textareas and contenteditable; other elements fail with kind `invalid` |
 | `type_text(text)` | attached, visible, enabled | `()`; one key per letter or digit, inserted text for the rest |
@@ -65,6 +67,10 @@ A locator is a page plus a list of steps, resolved afresh on every attempt, so i
 | `get_attribute(name)` | attached | `Option<String>` |
 | `input_value()` | attached | `String` |
 | `is_checked()` | attached | `bool` |
+| `is_enabled()` / `is_disabled()` / `is_editable()` | attached | `bool` |
+| `inner_html()` | attached | `String` |
+| `blur()` / `dispatch_event(type, init)` | attached | `()` |
+| `select_text()` | attached, visible | `()`; focuses the element or its editable root |
 | `is_visible()` | nothing | `bool`; `false` when missing |
 | `count()` | nothing | number of matches |
 | `evaluate(function, arg)` | attached | JSON; the function receives the element first |
@@ -121,16 +127,28 @@ A step is tagged by `kind`: `css {selector}`, `role {role, name?, level?, checke
 | `browser.connect` | `endpoint`, `timeouts`, `testIdAttribute?` | `{version}` |
 | `browser.close` | | `{}` |
 | `context.new` | | `{context}` |
+| `context.grantPermissions` | `context`, `permissions` | `{}` (Playwright names mapped to Chromium permissions) |
 | `context.cookies` / `context.close` | `context` | `{cookies}` / `{}` |
 | `request.new` | `context?` | `{request}`; a fresh jar optionally linked to a browser context |
 | `request.fetch` | `request`, `url`, `method?`, `headers?`, `body?`/`bodyBase64?`, `timeoutMs?`, `maxRedirects?` | `{url,status,statusText,ok,headers,bodyBase64,bytes,trace}`; `headers` omits `Set-Cookie`, `trace` is scrubbed request metadata |
 | `request.dispose` | `request` | `{}` |
 | `page.new` | `context` | `{page}` |
 | `page.close` | `page` | `{}` |
-| `page.goto` | `page`, `url` | `{}` |
+| `page.goto` | `page`, `url` | `{response}` |
 | `page.url` / `page.title` | `page` | `{url}` / `{title}` |
-| `page.evaluate` | `page`, `function`, `arg?` | `{value}` |
+| `page.evaluate` | `page`, `function`, `arg?`; `expression: true` runs `function` as source | `{value}` |
+| `page.responseBody` | `page`, `requestId` | `{body, base64Encoded}` |
 | `page.screenshot` | `page` | `{base64}` |
+| `page.waitForLoadState` | `page`, `state`, `timeoutMs?` | `{}` |
+| `page.reload`, `page.setViewport`, `page.setColorScheme` | `page`, ... (`setViewport` accepts `width`, `height`, `deviceScaleFactor?`, `mobile?`, `screenWidth?`, `screenHeight?`) | `{}` |
+| `page.setUserAgent`, `page.setTouch` | `page`, `userAgent` / `enabled` | `{}` |
+| `page.setReducedMotion` | `page`, `value` (`reduce`/`no-preference`) | `{}` |
+| `page.setJavaScriptEnabled` | `page`, `enabled` | `{}` |
+| `page.setExtraHeaders` | `page`, `headers` | `{}` |
+| `page.setOffline` | `page`, `offline` | `{}` |
+| `page.mouseMove`, `page.mouseDown`, `page.mouseUp`, `page.mouseWheel` | `page`, coordinates/button/deltas | `{}` |
+| `page.listen` | `page`, `kind` (`console`, `pageerror`, `request`, `route`, `response`, `requestfinished`, `requestfailed`) | `{}` |
+| `page.routePatterns` / `page.routeAnswer` | `page`, patterns / request answer | `{}` |
 | `locator.create` | `parent` (a page or locator id), `step` | `{locator}` |
 | `locator.describe` | `locator` | `{description}` |
 | `handle.release` | `id` | `{}` |
@@ -158,7 +176,7 @@ A step is tagged by `kind`: `css {selector}`, `role {role, name?, level?, checke
 - No list form of `to_have_text` (one element per assertion).
 - An action does not wait for a navigation it started; follow it with an `expect` or `wait_for`.
 - A scroll into view uses one alignment (centre).
-- No `wait_for_function`.
+- No `page.routeWebSocket`, `page.clock`, `frameLocator`, `setInputFiles`, `dragTo`, or `waitForEvent` for a popup, download or file chooser.
 - `Page::evaluate` takes the source of a function, not a closure.
 - `Locator::evaluate` on an element removed between the lookup and the call fails with kind `script`.
 - The engine's clipboard is shared, so copy, cut and paste chords are dropped by the driver.
@@ -174,17 +192,30 @@ It runs on Node's built-in TypeScript stripping (no build step). `ts/src/hooks.t
 resolve hooks that map `@playwright/test` and `@periscope/test` to the package and resolve
 extensionless relative TypeScript imports the way the suites' bundler/tsconfig do.
 
-- `test`, `expect` (with `.not`, `.timeout`, `.soft`, `.poll`, `.resolves`, `.rejects` and
-  Playwright matcher names), `test.describe/beforeEach/afterEach/beforeAll/afterAll/use/
-  skip/only/fixme/slow/step`, `test.describe.configure`. Today `beforeAll`/`afterAll` are
-  accepted but do not run (no-op) and `test.step` runs its body without recording a step;
-  both are on the T2 list.
-- `Page`, `Locator`, `Context`, `Request`, `Response`, `Route`, `Dialog`, keyboard, mouse,
-  screenshots, navigation, `evaluate`, events (`page.on('request'|'response'|'console'|
-  'pageerror'|'dialog'|'framenavigated'|'load')`), `waitForRequest/Response`,
-  `page.route/unroute`, `addInitScript`, `context.cookies`, `context.setOffline`,
-  `context.newPage`, `page.setViewportSize`, `emulateMedia`/`setColorScheme`.
-- `chromium.launch()` for scripts that use Playwright as a library (`T8`), and
+- `test`, `expect` (with `.not`, `.timeout`, `.soft`, `.poll`, `.resolves`, `.rejects`,
+  Playwright matcher names, and asymmetric matchers `expect.any/anything/objectContaining/
+  arrayContaining/stringContaining/stringMatching/closeTo`, including inside `toEqual` and
+  `toContain`), `test.describe/beforeEach/afterEach/beforeAll/afterAll/use/skip/only/fixme/
+  slow/step`, `test.describe.configure`, and `devices` presets. `beforeAll`/`afterAll` run
+  once per worker for each suite that has tests. `test.use()` sets defaults for live and
+  newly created pages; `test.info()` exposes `project.name`, `outputPath()` and `attach()`.
+- `Page`, `Locator`, `Context`, `Request`, `Response`, `Route`, `Dialog`, keyboard, mouse
+  (including `down`/`up` and stepped `move`), screenshots, navigation, `evaluate`,
+  `waitForFunction/URL/Response/Request`, `waitForLoadState`, events (`page.on('request'|
+  'response'|'requestfinished'|'requestfailed'|'console'|'pageerror'|'dialog'|
+  'framenavigated'|'load')`), `Response.body/text/json`, `page.route/unroute`,
+  `addInitScript`, `context.cookies`, `context.setOffline`, `context.grantPermissions`
+  (via `newContext({ permissions })`), `context.newPage`, `page.setViewportSize`,
+  `emulateMedia`/`setColorScheme`/`setReducedMotion`, `extraHTTPHeaders`, `AxeBuilder`
+  (also exported as `@periscope/test/axe`), and legacy element aliases such as
+  `page.click/fill/check/inputValue/selectOption/waitForSelector` and
+  `locator.allTextContents/allInnerTexts`.
+- `browser.newContext(options)` honors `viewport`, `deviceScaleFactor`, `isMobile`,
+  `hasTouch`, `userAgent`, `screen`, `colorScheme`, `reducedMotion`, `javaScriptEnabled`,
+  `permissions`, `extraHTTPHeaders` and `offline` for each page it creates. `devices`
+  exports `Desktop Chrome`, `Pixel 5`, `Pixel 7` and `iPhone 12` presets.
+- `chromium.launch()` / `chromium.executablePath()` for scripts that use Playwright as a
+  library (`T8`), and
   `request.newContext(options)` plus the `request` fixture (`APIRequestContext`:
   `fetch/get/post/put/patch/delete/head`, `dispose`; `APIResponse`: `status`, `statusText`,
   `ok`, `url`, `headers`, `headersArray`, `body`, `text`, `json`, `dispose`; `expect(response)
@@ -213,8 +244,8 @@ extensionless relative TypeScript imports the way the suites' bundler/tsconfig d
 
 - Finds `playwright.config.{ts,mts,mjs,cjs,js}` in the cwd or `--config`; loads it with Node
   (`worker.ts config`) so TypeScript/ESM configs work. Reads `testDir`, `projects` (`use`),
-  `use`, `webServer` (`command`, `url`, `reuseExistingServer`, `timeout`), `workers`,
-  `retries`, `timeout`, `expect.timeout`.
+  `use`, `webServer` (`command`, `url`, `reuseExistingServer`, `timeout`), `globalSetup`,
+  `testIgnore`, `workers`, `retries`, `timeout`, `expect.timeout`.
 - Discovers `*.spec.{ts,tsx,js,mjs}` and `*.test.{ts,tsx,js,mjs}` under `testDir`, skipping
   `node_modules`, `.git`, `dist`, `build`, `.vite`.
 - Starts `webServer` in its own process group (stdout/stderr to `/dev/null`), waits for its

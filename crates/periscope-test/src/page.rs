@@ -1,5 +1,6 @@
-use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use tokio::time::timeout;
@@ -15,6 +16,10 @@ pub(crate) struct PageInner {
     pub(crate) cfg: Arc<Config>,
     pub(crate) install: String,
     pub(crate) tokens: AtomicU64,
+    /// Whether the page's context has touch enabled (`hasTouch`), so `locator.tap` can be refused.
+    pub(crate) touch: AtomicBool,
+    /// Emulated media features by name (`prefers-color-scheme`, `prefers-reduced-motion`), so setting one keeps the other.
+    pub(crate) media: Mutex<BTreeMap<String, String>>,
 }
 
 /// One tab. Cheap to clone; every clone drives the same tab.
@@ -27,11 +32,15 @@ impl Page {
     pub(crate) async fn create(page: periscope_driver::Page, cfg: Arc<Config>) -> Result<Page> {
         let install = install_source(&cfg.test_id_attribute);
         page.add_init_script(&install).await?;
-        Ok(Page { inner: Arc::new(PageInner { page, cfg, install, tokens: AtomicU64::new(0) }) })
+        Ok(Page { inner: Arc::new(PageInner { page, cfg, install, tokens: AtomicU64::new(0), touch: AtomicBool::new(false), media: Mutex::new(BTreeMap::new()) }) })
     }
 
     pub fn id(&self) -> String {
         self.inner.page.id()
+    }
+
+    pub fn has_touch(&self) -> bool {
+        self.inner.touch.load(Ordering::SeqCst)
     }
 
     /// Navigates and waits for the load event, within the navigation timeout.
@@ -62,6 +71,48 @@ impl Page {
     pub async fn evaluate(&self, function: &str, arg: Option<Value>) -> Result<Value> {
         let expr = format!("({function})({})", arg.map(|a| a.to_string()).unwrap_or_default());
         Ok(self.inner.page.evaluate_trusted(&expr, self.inner.cfg.timeouts.action).await?)
+    }
+
+    /// Evaluates in a frame: `function` is a function source, or an expression when `expression` is true.
+    pub async fn evaluate_in_frame(&self, frame_id: Option<&str>, function: &str, arg: Option<Value>, expression: bool) -> Result<Value> {
+        let expr = if expression { function.to_string() } else { format!("({function})({})", arg.map(|a| a.to_string()).unwrap_or_default()) };
+        Ok(self.inner.page.evaluate_in_frame(frame_id, &expr).await?)
+    }
+
+    /// The id of the main frame.
+    pub async fn main_frame_id(&self) -> Result<String> {
+        Ok(self.inner.page.main_frame_id().await?)
+    }
+
+    /// Worker targets attached to the page: `(id, url)`.
+    pub fn workers(&self) -> Vec<(String, String)> {
+        self.inner.page.workers()
+    }
+
+    /// Goes back one history entry; `None` when there is no entry (Playwright resolves null).
+    pub async fn go_back(&self) -> Result<Option<String>> {
+        let limit = self.inner.cfg.timeouts.navigation;
+        match timeout(limit, self.inner.page.go_back()).await {
+            Ok(Ok(url)) => Ok(url),
+            Ok(Err(e)) => Err(Error::new(ErrorKind::Navigation, format!("page.goBack: {e}"))),
+            Err(_) => Err(Error::new(ErrorKind::Timeout, format!("page.goBack: Timeout {}ms exceeded.", limit.as_millis()))),
+        }
+    }
+
+    /// Goes forward one history entry; `None` when there is no entry.
+    pub async fn go_forward(&self) -> Result<Option<String>> {
+        let limit = self.inner.cfg.timeouts.navigation;
+        match timeout(limit, self.inner.page.go_forward()).await {
+            Ok(Ok(url)) => Ok(url),
+            Ok(Err(e)) => Err(Error::new(ErrorKind::Navigation, format!("page.goForward: {e}"))),
+            Err(_) => Err(Error::new(ErrorKind::Timeout, format!("page.goForward: Timeout {}ms exceeded.", limit.as_millis()))),
+        }
+    }
+
+    /// Reloads and returns the URL of the loaded document.
+    pub async fn reload_with_url(&self) -> Result<String> {
+        self.reload().await?;
+        self.url().await
     }
 
     /// A PNG of the visible viewport.

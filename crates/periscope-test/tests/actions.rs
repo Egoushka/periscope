@@ -3,7 +3,7 @@ mod common;
 use std::time::Duration;
 
 use common::{Fixture, Site};
-use periscope_test::{ErrorKind, RoleOptions, WaitState};
+use periscope_test::{ClickOptions, ErrorKind, MouseButton, RoleOptions, WaitState};
 use serde_json::json;
 
 const PAGE: &str = r#"<body style="margin:20px">
@@ -86,6 +86,10 @@ async fn select_option_picks_by_value_or_label_and_waits_for_the_option() {
     assert_eq!(size.select_option(&["l"]).await.unwrap(), vec!["l".to_string()]);
     assert_eq!(size.input_value().await.unwrap(), "l");
     assert_eq!(size.select_option(&["Small"]).await.unwrap(), vec!["s".to_string()]);
+    assert_eq!(size.select_option_values(&[json!({"label": "Medium"})]).await.unwrap(), vec!["m".to_string()]);
+    assert_eq!(size.select_option_values(&[json!({"index": 2})]).await.unwrap(), vec!["l".to_string()]);
+    let mixed = size.with_timeout(Duration::from_millis(300)).select_option_values(&[json!({"value": "s", "label": "Large"})]).await;
+    assert_eq!(mixed.unwrap_err().kind, ErrorKind::Timeout, "both fields must name the same option");
     let many = f.page.locator("#many");
     assert_eq!(many.select_option(&["a", "c"]).await.unwrap(), vec!["a".to_string(), "c".to_string()]);
     f.page.evaluate("() => setTimeout(() => { const o = document.createElement('option'); o.value = 'xl'; o.textContent = 'XL'; document.getElementById('size').append(o); }, 300)", None).await.unwrap();
@@ -196,4 +200,106 @@ async fn a_click_that_navigates_is_followed_by_a_locator_that_finds_the_new_page
     let f = Fixture::with(site).await;
     f.page.get_by_role("link", RoleOptions::named("next")).click().await.unwrap();
     periscope_test::expect(&f.page.get_by_role("heading", RoleOptions::default())).to_have_text("Second").await.unwrap();
+}
+
+const POINTERS: &str = r#"<body style="margin:0">
+<button id="b" style="position:absolute;left:20px;top:20px;width:200px;height:100px;border:10px solid">Press</button>
+<button id="under" style="position:absolute;left:300px;top:20px;width:100px;height:100px">Under</button>
+<div id="cover" style="position:absolute;left:300px;top:20px;width:100px;height:100px;background:#eee"></div>
+<button id="off" disabled style="position:absolute;left:20px;top:200px">Off</button>
+<input id="field" value="some text" style="position:absolute;left:20px;top:250px">
+<input id="fixed" readonly value="x" style="position:absolute;left:20px;top:290px">
+<p id="para" style="position:absolute;left:20px;top:330px">Hello <b>big</b> world</p>
+<script>
+window.seen = [];
+for (const type of ['mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu', 'touchstart', 'touchend', 'mousemove', 'blur', 'ping']) {
+  document.addEventListener(type, (e) => {
+    if (e.target.id) window.seen.push({ type, id: e.target.id, button: e.button, detail: e.detail, shift: !!e.shiftKey, x: e.offsetX, y: e.offsetY, at: performance.now() });
+  }, true);
+}
+</script></body>"#;
+
+async fn seen(f: &Fixture, kind: &str) -> Vec<serde_json::Value> {
+    let all = f.page.evaluate("() => window.seen", None).await.unwrap();
+    all.as_array().unwrap().iter().filter(|e| e["type"] == kind).cloned().collect()
+}
+
+#[tokio::test]
+async fn click_options_reach_the_page_as_button_count_position_delay_and_modifiers() {
+    let f = Fixture::open(POINTERS).await;
+    let b = f.page.locator("#b");
+
+    b.dblclick().await.unwrap();
+    let clicks = seen(&f, "click").await;
+    assert_eq!(clicks.iter().map(|c| c["detail"].as_i64().unwrap()).collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(seen(&f, "dblclick").await.len(), 1);
+
+    b.click_with(&ClickOptions { button: MouseButton::Right, ..Default::default() }).await.unwrap();
+    assert_eq!(seen(&f, "contextmenu").await.len(), 1);
+    assert_eq!(seen(&f, "click").await.len(), 2, "a right press is not a click");
+
+    f.page.evaluate("() => { window.seen = []; }", None).await.unwrap();
+    let o = ClickOptions { position: Some((5.0, 7.0)), delay: Duration::from_millis(80), modifiers: vec!["Shift".into()], ..Default::default() };
+    b.click_with(&o).await.unwrap();
+    let click = &seen(&f, "click").await[0];
+    assert_eq!((click["x"].as_f64(), click["y"].as_f64(), click["shift"].as_bool()), (Some(5.0), Some(7.0), Some(true)), "{click}");
+    let held = seen(&f, "mouseup").await[0]["at"].as_f64().unwrap() - seen(&f, "mousedown").await[0]["at"].as_f64().unwrap();
+    assert!(held >= 70.0, "held for {held} ms");
+}
+
+#[tokio::test]
+async fn force_presses_a_covered_element_and_trial_never_presses() {
+    let f = Fixture::open(POINTERS).await;
+    let under = f.page.locator("#under").with_timeout(Duration::from_millis(400));
+    let e = under.click().await.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Timeout);
+    under.click_with(&ClickOptions { force: true, ..Default::default() }).await.unwrap();
+    assert_eq!(seen(&f, "click").await[0]["id"], "cover", "force skips the check; the browser still picks the target");
+
+    f.page.locator("#b").click_with(&ClickOptions { trial: true, ..Default::default() }).await.unwrap();
+    assert!(seen(&f, "mousedown").await.iter().all(|e| e["id"] != "b"));
+}
+
+#[tokio::test]
+async fn tap_sends_touch_events_only_when_touch_is_on() {
+    let f = Fixture::open(POINTERS).await;
+    let b = f.page.locator("#b");
+    let e = b.tap().await.unwrap_err();
+    assert!(e.message.contains("hasTouch"), "{e}");
+    assert!(seen(&f, "touchstart").await.is_empty());
+
+    f.page.set_touch(true).await.unwrap();
+    b.tap().await.unwrap();
+    assert_eq!(seen(&f, "touchstart").await.len(), 1);
+    assert_eq!(seen(&f, "touchend").await.len(), 1);
+}
+
+#[tokio::test]
+async fn state_readers_select_text_blur_and_dispatch_event() {
+    let f = Fixture::open(POINTERS).await;
+    let (field, fixed, off) = (f.page.locator("#field"), f.page.locator("#fixed"), f.page.locator("#off"));
+    assert!(field.is_enabled().await.unwrap() && field.is_editable().await.unwrap() && !field.is_disabled().await.unwrap());
+    assert!(fixed.is_enabled().await.unwrap() && !fixed.is_editable().await.unwrap());
+    assert!(off.is_disabled().await.unwrap() && !off.is_enabled().await.unwrap());
+    assert_eq!(f.page.locator("#para").inner_html().await.unwrap(), "Hello <b>big</b> world");
+
+    field.select_text().await.unwrap();
+    let picked = f.page.evaluate("() => { const e = document.activeElement; return e.value.slice(e.selectionStart, e.selectionEnd); }", None).await.unwrap();
+    assert_eq!(picked, "some text");
+    field.blur().await.unwrap();
+    assert_eq!(f.page.evaluate("() => document.activeElement.tagName", None).await.unwrap(), "BODY");
+    f.page.locator("#para").select_text().await.unwrap();
+    assert_eq!(f.page.evaluate("() => String(getSelection())", None).await.unwrap(), "Hello big world");
+
+    off.dispatch_event("ping", json!({"bubbles": true})).await.unwrap();
+    assert_eq!(seen(&f, "ping").await[0]["id"], "off");
+}
+
+#[tokio::test]
+async fn and_keeps_only_elements_both_locators_match() {
+    let f = Fixture::open(POINTERS).await;
+    let both = f.page.locator("button").and(&f.page.locator("[disabled]"));
+    assert_eq!(both.count().await.unwrap(), 1);
+    assert_eq!(both.get_attribute("id").await.unwrap().as_deref(), Some("off"));
+    assert_eq!(f.page.locator("button").and(&f.page.locator("input")).count().await.unwrap(), 0);
 }

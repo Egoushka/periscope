@@ -6,6 +6,7 @@ mod runner;
 
 use std::sync::Arc;
 
+use periscope_test::procgroup;
 use periscope_test::rpc::Server;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -29,8 +30,16 @@ async fn serve() -> i32 {
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut out = tokio::io::stdout();
+    let termination = procgroup::wait_for_termination();
+    tokio::pin!(termination);
     loop {
         tokio::select! {
+            code = &mut termination => {
+                // The worker's process group receives SIGTERM first: close the browser before the
+                // runner escalates to SIGKILL for whatever remains.
+                server.shutdown().await;
+                return code;
+            }
             line = lines.next_line() => match line {
                 Ok(Some(text)) => {
                     let text = text.trim().to_string();

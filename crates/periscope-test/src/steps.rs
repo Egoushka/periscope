@@ -156,6 +156,10 @@ pub enum Step {
         left: Vec<Step>,
         right: Vec<Step>,
     },
+    /// Keeps the elements on the left that are also found by `right`, read from the document.
+    And {
+        right: Vec<Step>,
+    },
 }
 
 fn chain_describe(steps: &[Step]) -> String {
@@ -200,6 +204,7 @@ impl Step {
             Step::Has { steps, negate: false } => format!("filter({{ has: {} }})", chain_describe(steps)),
             Step::Has { steps, negate: true } => format!("filter({{ hasNot: {} }})", chain_describe(steps)),
             Step::Or { left, right } => format!("{}.or({})", chain_describe(left), chain_describe(right)),
+            Step::And { right } => format!("and({})", chain_describe(right)),
             Step::Nth { index: 0 } => "first()".to_string(),
             Step::Nth { index: -1 } => "last()".to_string(),
             Step::Nth { index } => format!("nth({index})"),

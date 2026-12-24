@@ -64,6 +64,17 @@ pub struct Context {
     ctx: Option<String>,
 }
 
+/// Maps the permission names suites use to the Chromium protocol names, as Playwright does.
+fn cdp_permission(name: &str) -> &str {
+    match name {
+        "clipboard-read" => "clipboardReadWrite",
+        "clipboard-write" => "clipboardSanitizedWrite",
+        "camera" => "videoCapture",
+        "microphone" => "audioCapture",
+        other => other,
+    }
+}
+
 impl Browser {
     /// True once the connection to the engine is gone (the engine restarted or closed it); such a handle never works again.
     pub fn is_closed(&self) -> bool {
@@ -99,11 +110,25 @@ impl Browser {
             Err(e) => Err(e),
         }
     }
+    /// An isolated context for tests: popups and downloads are allowed and permissions are not pre-denied
+    /// (a test grants what it needs). Never used for a session browsing for a person.
+    pub async fn new_context_for_tests(&self) -> Result<Context> {
+        match self.inner.conn.call("Target.createBrowserContext", json!({"disposeOnDetach": true}), None).await {
+            Ok(v) => {
+                let id = v.get("browserContextId").and_then(Value::as_str).ok_or_else(|| Error::protocol("createBrowserContext returned no id"))?.to_string();
+                self.inner.ctxs.lock().unwrap().insert(id.clone());
+                Ok(Context { browser: self.inner.clone(), ctx: Some(id) })
+            }
+            Err(Error::Protocol { .. }) | Err(Error::Unsupported(_)) => Err(Error::Unsupported(ONE_SESSION.into())),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Pages in a session cannot ask the owner for location, camera, microphone, notifications or the
     /// clipboard, and cannot write downloads to disk. Best effort: engines without these CDP calls ignore it.
     async fn deny_powerful_features(&self, ctx: &str) {
-        for name in ["geolocation", "camera", "microphone", "notifications", "clipboard-read", "midi"] {
-            let p = json!({"permission": {"name": name}, "setting": "denied", "browserContextId": ctx});
+        for name in ["geolocation", "camera", "microphone", "notifications", "clipboard-read", "clipboard-write", "midi"] {
+            let p = json!({"permission": {"name": cdp_permission(name)}, "setting": "denied", "browserContextId": ctx});
             let _ = self.inner.conn.call("Browser.setPermission", p, None).await;
         }
         let _ = self.inner.conn.call("Browser.setDownloadBehavior", json!({"behavior": "deny", "browserContextId": ctx}), None).await;
@@ -187,6 +212,20 @@ impl Context {
         let mut out: Vec<Page> = self.browser.pages.lock().unwrap().values().filter(|p| p.ctx() == self.ctx.as_ref() && !p.is_closed()).cloned().collect();
         out.sort_by_key(|p| p.id());
         Ok(out)
+    }
+    /// Grants the listed permissions (`clipboard-read`, `clipboard-write`, `geolocation`, ...) to every page of
+    /// this context. Permissions not listed stay as the context was made: denied.
+    pub async fn grant_permissions(&self, permissions: &[String]) -> Result<()> {
+        let Some(c) = &self.ctx else {
+            return Err(Error::Unsupported("permissions need an isolated context".into()));
+        };
+        if permissions.is_empty() {
+            return Ok(());
+        }
+        let names: Vec<&str> = permissions.iter().map(|p| cdp_permission(p)).collect();
+        let p = json!({"permissions": names, "browserContextId": c});
+        self.browser.conn.call("Browser.grantPermissions", p, None).await?;
+        Ok(())
     }
     pub async fn cookies(&self) -> Result<Vec<Cookie>> {
         let mut p = json!({});

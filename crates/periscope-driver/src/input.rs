@@ -36,6 +36,36 @@ impl Mods {
         }
         v
     }
+
+    /// Sets or clears the modifier named by `name`; false when the name is not a modifier key.
+    pub(crate) fn set_named(&mut self, name: &str, on: bool) -> bool {
+        match name.to_ascii_lowercase().as_str() {
+            "control" | "ctrl" => self.ctrl = on,
+            "shift" => self.shift = on,
+            "alt" | "option" => self.alt = on,
+            "meta" | "cmd" | "command" | "super" => self.meta = on,
+            "controlormeta" => {
+                if cfg!(target_os = "macos") {
+                    self.meta = on;
+                } else {
+                    self.ctrl = on;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// Modifier names, as `locator.click({ modifiers })` takes them, as a bit mask.
+pub(crate) fn from_names(names: &[String]) -> Result<Mods> {
+    let mut mods = Mods::default();
+    for name in names {
+        if !mods.set_named(name, true) {
+            return Err(Error::Unsupported(format!("unknown modifier \"{name}\"")));
+        }
+    }
+    Ok(mods)
 }
 
 /// `Control+a` -> (ctrl, "a"). A trailing `+` key (`Control++`) is the plus sign.
@@ -54,6 +84,13 @@ pub(crate) fn parse_key(spec: &str) -> Result<(Mods, String)> {
             "shift" => mods.shift = true,
             "alt" | "option" => mods.alt = true,
             "meta" | "cmd" | "command" | "super" => mods.meta = true,
+            "controlormeta" => {
+                if cfg!(target_os = "macos") {
+                    mods.meta = true;
+                } else {
+                    mods.ctrl = true;
+                }
+            }
             _ => return Err(Error::Unsupported("unknown modifier in key".to_string())),
         }
         rest = tail;
@@ -251,6 +288,8 @@ mod tests {
         assert_eq!(k, "a");
         let (m, k) = parse_key("ctrl+Shift+Tab").unwrap();
         assert_eq!((m.ctrl, m.shift, k.as_str()), (true, true, "Tab"));
+        let (m, k) = parse_key("ControlOrMeta+k").unwrap();
+        assert_eq!((m.ctrl, m.meta, k.as_str()), (!cfg!(target_os = "macos"), cfg!(target_os = "macos"), "k"));
         assert_eq!(parse_key("Enter").unwrap().1, "Enter");
         assert_eq!(parse_key("esc").unwrap().1, "Escape");
         assert_eq!(parse_key("+").unwrap().1, "+");
