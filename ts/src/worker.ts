@@ -352,27 +352,29 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
         browserObj = await ensureBrowser();
         hookFixtures = { ...hookFixtures, browser: browserObj };
       }
+      // As in Playwright, the config and `test.use` options also apply to contexts a test opens itself.
+      const contextDefaults: any = {
+        viewport: testCfg.viewport === undefined ? { width: 1280, height: 720 } : testCfg.viewport,
+        colorScheme: testCfg.colorScheme ?? 'light',
+        reducedMotion: testCfg.reducedMotion,
+        javaScriptEnabled: testCfg.javaScriptEnabled,
+        extraHTTPHeaders: testCfg.extraHTTPHeaders,
+        offline: testCfg.offline,
+        userAgent: testCfg.userAgent,
+        deviceScaleFactor: testCfg.deviceScaleFactor,
+        isMobile: testCfg.isMobile,
+        hasTouch: testCfg.hasTouch,
+        screen: testCfg.screen,
+        baseURL: testCfg.baseURL,
+        permissions: testCfg.permissions,
+        storageState: testCfg.storageState,
+      };
+      for (const k of Object.keys(contextDefaults)) if (contextDefaults[k] === undefined) delete contextDefaults[k];
+      state.contextDefaults = contextDefaults;
       await ensureBeforeAll(test, hookFixtures);
       if (browserObj) browserObj._testContexts = new Set();
       if (needed.context && browserObj) {
-        const defaults: any = {
-          viewport: testCfg.viewport === undefined ? { width: 1280, height: 720 } : testCfg.viewport,
-          colorScheme: testCfg.colorScheme ?? 'light',
-          reducedMotion: testCfg.reducedMotion,
-          javaScriptEnabled: testCfg.javaScriptEnabled,
-          extraHTTPHeaders: testCfg.extraHTTPHeaders,
-          offline: testCfg.offline,
-          userAgent: testCfg.userAgent,
-          deviceScaleFactor: testCfg.deviceScaleFactor,
-          isMobile: testCfg.isMobile,
-          hasTouch: testCfg.hasTouch,
-          screen: testCfg.screen,
-          baseURL: testCfg.baseURL,
-          permissions: testCfg.permissions,
-          storageState: testCfg.storageState,
-        };
-        for (const k of Object.keys(defaults)) if (defaults[k] === undefined) delete defaults[k];
-        context = await browserObj.newContext(defaults);
+        context = await browserObj.newContext();
         if (needed.page) page = await context.newPage();
       }
       if (needed.request) {

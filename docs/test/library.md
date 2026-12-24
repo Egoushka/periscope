@@ -212,7 +212,8 @@ extensionless relative TypeScript imports the way the suites' bundler/tsconfig d
   `locator.allTextContents/allInnerTexts`.
 - `browser.newContext(options)` honors `viewport`, `deviceScaleFactor`, `isMobile`,
   `hasTouch`, `userAgent`, `screen`, `colorScheme`, `reducedMotion`, `javaScriptEnabled`,
-  `permissions`, `extraHTTPHeaders` and `offline` for each page it creates. `devices`
+  `permissions`, `extraHTTPHeaders` and `offline` for each page it creates. Options left out
+  come from the config and `test.use()`, as in Playwright. `devices`
   exports `Desktop Chrome`, `Pixel 5`, `Pixel 7` and `iPhone 12` presets.
 - `chromium.launch()` / `chromium.executablePath()` for scripts that use Playwright as a
   library (`T8`), and

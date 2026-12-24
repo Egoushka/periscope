@@ -682,10 +682,11 @@ export class Browser {
   isConnected() { return !this._closed; }
   version() { return this._version; }
   contexts() { return [...this._contexts]; }
-  async newContext(options: any = {}): Promise<Context> {
+  async newContext(given: any = {}): Promise<Context> {
+    const options = { ...(state.contextDefaults ?? {}), ...(given ?? {}) };
     const rpc = this._rpc();
     const r = await rpc.call('context.new', {});
-    const ctx = new Context(rpc, r.context, { ...(options ?? {}) });
+    const ctx = new Context(rpc, r.context, options);
     ctx._browser = this;
     this._contexts.add(ctx);
     this._testContexts?.add(ctx);

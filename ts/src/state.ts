@@ -16,6 +16,8 @@ export const state: {
   expectTimeoutMs: number;
   actionTimeoutMs: number;
   testIdAttribute: string | undefined;
+  /** The running test's config and `test.use` options, for every context it opens. Unset outside the runner. */
+  contextDefaults?: any;
   traceSink?: (event: any) => void;
 } = {
   rpc: null,
