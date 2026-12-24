@@ -91,6 +91,11 @@ impl Running {
         if let Some(mut c) = self.child.take() {
             c.wait().await?;
         }
+        // The helper processes got the same signal but can outlive the main one for an instant.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.pid != 0 && group_members(self.pid) > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         let scratch = self.scratch.take().map(tempfile::TempDir::keep);
         let Some(dir) = scratch else { return Ok(()) };
         // A killed process can still be finishing a write for an instant; the group is dead soon, so this ends.
@@ -248,6 +253,18 @@ mod tests {
         start_chromium(&opts()).await.unwrap_or_else(|e| panic!("this test needs a Chromium and cannot start one: {e}"))
     }
 
+    /// Another process writes the script: a test forking at that moment would inherit our open file, and running the
+    /// script would then fail with "Text file busy".
+    fn write_script(path: &Path, body: &str) {
+        let done = std::process::Command::new("sh")
+            .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .arg(body)
+            .status()
+            .unwrap();
+        assert!(done.success());
+    }
+
     #[test]
     fn the_port_comes_out_of_the_endpoint() {
         assert_eq!(port_of("ws://127.0.0.1:37023/devtools/browser/abc"), Some(37023));
@@ -268,8 +285,7 @@ mod tests {
     async fn a_binary_that_exits_at_once_reports_its_status_and_output() {
         let t = tempfile::tempdir().unwrap();
         let fake = t.path().join("headless_shell");
-        std::fs::write(&fake, "#!/bin/sh\necho 'boom: no display' >&2\nexit 3\n").unwrap();
-        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        write_script(&fake, "#!/bin/sh\necho 'boom: no display' >&2\nexit 3\n");
         let mut o = opts();
         o.bin = Some(fake);
         let e = start_chromium(&o).await.err().expect("must fail");
@@ -283,8 +299,7 @@ mod tests {
     async fn a_browser_that_never_reports_an_endpoint_times_out_and_is_cleaned_up() {
         let t = tempfile::tempdir().unwrap();
         let fake = t.path().join("chrome-headless-shell");
-        std::fs::write(&fake, "#!/bin/sh\necho started >&2\nexec sleep 600\n").unwrap();
-        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        write_script(&fake, "#!/bin/sh\necho started >&2\nexec sleep 600\n");
         let mut o = opts();
         o.bin = Some(fake);
         o.timeout = Duration::from_millis(300);
@@ -293,6 +308,27 @@ mod tests {
         let e = start_chromium(&o).await.err().expect("must fail");
         assert!(matches!(&e, StartError::Timeout { stderr, .. } if stderr.contains("started")), "{e}");
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0, "the failed start left a profile directory");
+    }
+
+    #[tokio::test]
+    async fn stop_returns_only_when_every_helper_process_is_gone() {
+        let t = tempfile::tempdir().unwrap();
+        let fake = t.path().join("chrome-headless-shell");
+        write_script(
+            &fake,
+            "#!/bin/sh\ni=0\nwhile [ $i -lt 150 ]; do sleep 600 & i=$((i+1)); done\n\
+             echo 'DevTools listening on ws://127.0.0.1:1/devtools/browser/x' >&2\nexec sleep 600\n",
+        );
+        // One early return shows only when a helper is slow to die, so stop many times.
+        for round in 0..15 {
+            let mut o = opts();
+            o.bin = Some(fake.clone());
+            let r = start_chromium(&o).await.unwrap_or_else(|e| panic!("{e}"));
+            let pid = r.pid();
+            assert!(group_members(pid) > 100, "the helpers must be running");
+            r.stop().await.unwrap();
+            assert_eq!(group_members(pid), 0, "round {round}: stop returned while helpers were still alive");
+        }
     }
 
     #[tokio::test]
