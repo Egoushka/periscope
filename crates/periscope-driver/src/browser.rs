@@ -322,6 +322,7 @@ impl Context {
         for p in self.pages().await.unwrap_or_default() {
             let _ = p.close().await;
         }
+        crate::downloads::release(&self.browser, c).await;
         self.browser.ctxs.lock().unwrap().remove(c);
         self.browser.popups.forget(c);
         self.browser.conn.call("Target.disposeBrowserContext", json!({"browserContextId": c}), None).await.map(|_| ())

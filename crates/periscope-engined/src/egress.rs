@@ -228,13 +228,14 @@ impl Egress {
             let slot = Arc::new(slot);
             let me = self.clone();
             tokio::spawn(async move {
-                let header_timeout = me.header_timeout;
-                let _ = hyper::server::conn::http1::Builder::new()
+                let (header_timeout, ended) = (me.header_timeout, me.ended());
+                let served = hyper::server::conn::http1::Builder::new()
                     .timer(TokioTimer::new())
                     .header_read_timeout(header_timeout)
                     .serve_connection(TokioIo::new(sock), service_fn(move |r| me.clone().handle(r, slot.clone())))
-                    .with_upgrades()
-                    .await;
+                    .with_upgrades();
+                // A kept-alive connection would otherwise go on asking for pages after its session.
+                tokio::select! { _ = served => {}, _ = ended => {} }
             });
         }
     }

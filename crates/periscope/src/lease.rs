@@ -15,6 +15,8 @@ const ANSWER: Duration = Duration::from_secs(10);
 pub struct Lease {
     pub proxy: String,
     pub quarantine: PathBuf,
+    /// Bytes the downloads of all sessions on this engine may take; none from an engine that does not say.
+    pub quarantine_limit: u64,
     probe: String,
     key: String,
     base: String,
@@ -79,6 +81,7 @@ impl Lease {
         };
         let (proxy, probe, key) = (field("proxy")?, field("probe")?, field("key")?);
         let quarantine = PathBuf::from(field("quarantine")?);
+        let quarantine_limit = v["quarantineLimit"].as_u64().unwrap_or(0);
         let (tx, proved) = watch::channel(false);
         let held = tokio::spawn(async move {
             loop {
@@ -96,6 +99,7 @@ impl Lease {
         Ok(Lease {
             proxy,
             quarantine,
+            quarantine_limit,
             probe,
             key,
             base,

@@ -26,7 +26,8 @@ x-engine: &engine
   security_opt: ["no-new-privileges:true"]
   read_only: true
   tmpfs:
-    - /tmp:mode=1777
+    # Scratch, and the download quarantine, which uses at most half of it. A tmpfs is memory, so it needs a size.
+    - /tmp:mode=1777,size=${PERISCOPE_SCRATCH_SIZE:-1g}
     # Browser profile and HOME (session/Dockerfile: HOME=/home/engine, uid 10001).
     - /home/engine:mode=0700,uid=10001,gid=10001
   expose: ["9222", "9223"]

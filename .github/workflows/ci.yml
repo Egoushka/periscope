@@ -97,6 +97,7 @@ jobs:
           d="$(fresh)"; printf '# NEKO\n' >> "$d/session/Dockerfile"; must_fail scripts/check-lean-compose.sh "$d"
           d="$(fresh)"; printf '# playwright\n' >> "$d/Dockerfile"; must_fail scripts/check-lean-compose.sh "$d"
           d="$(fresh)"; rm "$d/deploy/compose.yaml"; must_fail scripts/check-lean-compose.sh "$d"
+          d="$(fresh)"; sed -i 's/,size=[^ ]*//' "$d/deploy/compose.yaml"; must_fail scripts/check-lean-compose.sh "$d"
 
           t="$(mktemp -d)"
           printf 'test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n' > "$t/good.log"

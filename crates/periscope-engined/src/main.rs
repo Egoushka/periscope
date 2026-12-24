@@ -189,7 +189,7 @@ async fn main() {
 
     let p = pid_rx;
     let ctl_token = token.clone();
-    let leases = std::sync::Arc::new(lease::Leases::new(egress.clone(), egress_port.unwrap_or(0), scratch.join("quarantine")));
+    let leases = std::sync::Arc::new(lease::Leases::new(egress.clone(), scratch.join("quarantine")));
     tokio::spawn(async move {
         let r = serve("0.0.0.0:9223", move |req, _| control(req, p.clone(), ctl_token.clone(), egress.clone(), leases.clone())).await;
         eprintln!("control server stopped: {r:?}");
@@ -244,6 +244,26 @@ mod tests {
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
         out
+    }
+
+    /// A browser elsewhere on the network can send this request when no token is set, and it names its page.
+    #[tokio::test]
+    async fn a_page_opens_no_session() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let e = std::sync::Arc::new(egress::Egress::new("", Box::new(|_, _| Box::pin(async { Ok(vec![]) }))));
+        let leases = std::sync::Arc::new(lease::Leases::new(Some(e), dir.path().join("q")));
+        let pid = watch::channel(None).1;
+        tokio::spawn(serve_on(l, move |req, _| control(req, pid.clone(), Default::default(), None, leases.clone())));
+        for (origin, want) in [("Origin: https://evil.test\r\n", "403"), ("Origin: null\r\n", "403"), ("", "200")] {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(format!("POST /session HTTP/1.1\r\nHost: x\r\n{origin}Content-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+            let mut b = [0u8; 256];
+            let n = s.read(&mut b).await.unwrap();
+            let got = String::from_utf8_lossy(&b[..n]);
+            assert!(got.starts_with(&format!("HTTP/1.1 {want}")), "{origin:?}: {got}");
+        }
     }
 
     /// Issue 24, through real sockets: the control plane dials the engine container by address and sends that

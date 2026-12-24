@@ -177,8 +177,8 @@ impl ContextHost for DriverHost {
         };
         // Only Chromium reports a download's end and its file; the others keep refusing downloads.
         let quarantine = match &lease {
-            Some(l) if self.browser.engine() == periscope_driver::Engine::Chromium => {
-                match ctx.quarantine_downloads(&l.quarantine).await {
+            Some(l) if self.browser.engine() == periscope_driver::Engine::Chromium && l.quarantine_limit > 0 => {
+                match ctx.quarantine_downloads(&l.quarantine, l.quarantine_limit).await {
                     Ok(q) => Some(q),
                     Err(e) => {
                         tracing::warn!("downloads stay refused: {e}");
@@ -624,8 +624,8 @@ mod tests {
         (host, calls)
     }
 
-    const LEASE: &str = "{\"proxy\":\"http://127.64.0.1:9225\",\"probe\":\"http://x.probe.invalid/\",\"quarantine\":\"/q/one\",\"key\":\"k\"}\n";
-    const PROVED: &str = "{\"proxy\":\"http://127.64.0.1:9225\",\"probe\":\"http://x.probe.invalid/\",\"quarantine\":\"/q/one\",\"key\":\"k\"}\nproved\n";
+    const LEASE: &str = "{\"proxy\":\"http://127.0.0.1:10240\",\"probe\":\"http://x.probe.invalid/\",\"quarantine\":\"/q/one\",\"quarantineLimit\":1000,\"key\":\"k\"}\n";
+    const PROVED: &str = "{\"proxy\":\"http://127.0.0.1:10240\",\"probe\":\"http://x.probe.invalid/\",\"quarantine\":\"/q/one\",\"quarantineLimit\":1000,\"key\":\"k\"}\nproved\n";
 
     fn params_of(calls: &std::sync::Mutex<Vec<serde_json::Value>>, method: &str) -> Vec<serde_json::Value> {
         let calls = calls.lock().unwrap();
@@ -649,8 +649,38 @@ mod tests {
         let (host, calls) = engine(Some(PROVED)).await;
         host.new_page(None, &rules).await.expect("a proven proxy opens the session");
         let made = params_of(&calls, "Target.createBrowserContext");
-        assert_eq!(made[0]["proxyServer"], "http://127.64.0.1:9225");
+        assert_eq!(made[0]["proxyServer"], "http://127.0.0.1:10240");
         assert_eq!(params_of(&calls, "Page.navigate")[0]["url"], "http://x.probe.invalid/");
+    }
+
+    /// The engine token must not go to a proxy named in the environment. The environment belongs to the whole process,
+    /// so the check runs in a second copy of this test.
+    #[tokio::test]
+    async fn the_engine_client_ignores_a_proxy_from_the_environment() {
+        const ENGINE: &str = "PERISCOPE_TEST_ENGINE_ADDRESS";
+        if let Ok(engine) = std::env::var(ENGINE) {
+            engine_http().unwrap().get(engine).bearer_auth("t").send().await.expect("the engine itself answers");
+            return;
+        }
+        let app = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine = format!("http://{}/", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await });
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut copy = tokio::process::Command::new(std::env::current_exe().unwrap());
+        copy.args(["--exact", "adapter::tests::the_engine_client_ignores_a_proxy_from_the_environment"]);
+        copy.env(ENGINE, engine).env_remove("NO_PROXY").env_remove("no_proxy").kill_on_drop(true);
+        for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+            copy.env(name, format!("http://{}", proxy.local_addr().unwrap()));
+        }
+        tokio::select! {
+            _ = proxy.accept() => panic!("the request went to the proxy"),
+            out = copy.output() => {
+                let out = out.unwrap();
+                let said = String::from_utf8_lossy(&out.stdout);
+                assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            }
+        }
     }
 
     /// Without rules a missing lease costs the quarantine only, and downloads then stay refused.
@@ -664,6 +694,11 @@ mod tests {
         host.new_page(None, &NetPolicy::default()).await.unwrap();
         assert!(!params_of(&calls, "Browser.setDownloadBehavior").is_empty());
         assert!(allowed(&calls).is_empty(), "{:?}", allowed(&calls));
+
+        let unsized_disk = "{\"proxy\":\"http://127.0.0.1:10240\",\"probe\":\"http://x.probe.invalid/\",\"quarantine\":\"/q/one\",\"key\":\"k\"}\n";
+        let (host, calls) = engine(Some(unsized_disk)).await;
+        host.new_page(None, &NetPolicy::default()).await.unwrap();
+        assert!(allowed(&calls).is_empty(), "downloads without a limit: {:?}", allowed(&calls));
 
         let (host, calls) = engine(Some(LEASE)).await;
         host.new_page(None, &NetPolicy::default()).await.unwrap();

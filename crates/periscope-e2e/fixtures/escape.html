@@ -22,11 +22,24 @@ function attempts(o) {
     () => navigator.sendBeacon(o + '/hit/beacon', 'x'),
     () => { inWorker(`fetch(${JSON.stringify(o + '/hit/worker-fetch')}, { mode: 'no-cors' }).catch(() => {})`); },
     () => { inWorker(`new WebSocket(${JSON.stringify(ws + '/hit/worker-websocket')})`); },
-    () => { window.open(o + '/hit/popup'); },
   ];
 }
+// A browser opens a popup only for a click, so these two wait for one each: "popup 0" goes to the first origin.
+function onClick(o, i) {
+  const button = document.createElement('button');
+  button.textContent = 'popup ' + i;
+  const said = document.createElement('span');
+  button.onclick = () => { said.textContent = window.open(o + '/hit/popup') ? `window ${i} opened` : `window ${i} refused`; };
+  const link = document.createElement('a');
+  link.textContent = 'new tab ' + i;
+  link.href = o + '/hit/new-tab';
+  link.target = '_blank';
+  document.body.append(button, link, said);
+}
 (async () => {
-  for (const o of new URLSearchParams(location.search).get('to').split(',')) {
+  const to = new URLSearchParams(location.search).get('to').split(',');
+  to.forEach(onClick);
+  for (const o of to) {
     for (const go of attempts(o)) { try { go(); } catch (e) { /* the engine has no such feature */ } }
   }
   await wait(1500);

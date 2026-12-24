@@ -9,9 +9,13 @@ const REPORT_SHA256: &str = "b4111863d11f7ef3a38f6ac9de2dc309eb93e81d9e6732ad043
 /// Engines whose exit proxy cannot tell the session of every connection; rules are refused there.
 const REFUSES_RULES: [&str; 2] = ["firefox", "lightpanda"];
 
+/// moli 1.1.31 answers `window.open` with a window but loads nothing in it, and follows no `target=_blank` link.
+const OPENS_NO_WINDOWS: [&str; 1] = ["moli"];
+
 on_each_engine!(a_page_reaches_only_the_allowed_sites);
 on_each_engine!(rules_are_enforced_or_refused);
 on_each_engine!(a_download_stays_in_quarantine);
+on_each_engine!(sessions_share_the_download_slots);
 on_each_engine!(a_link_to_another_program_opens_nothing);
 
 /// Loads the escape page, which goes for both names of the fixture server, and waits until it has tried everything.
@@ -20,6 +24,14 @@ async fn try_to_escape(rig: &Rig, id: &str) {
     let to = to.replace(':', "%3A").replace('/', "%2F");
     rig.navigate(id, &format!("/escape.html?to={to}")).await;
     rig.call_ok("wait_for", json!({"session": id, "text": "all attempts made", "timeout_ms": 20000})).await;
+    for i in [1, 0] {
+        for what in ["popup", "new tab"] {
+            let target = ref_for(&rig.snapshot_full(id).await, &[&format!("\"{what} {i}\"")]);
+            rig.call_ok("click", json!({"session": id, "ref": target})).await;
+        }
+        // The page says so once its click was taken and a window came of it.
+        rig.call_ok("wait_for", json!({"session": id, "text": format!("window {i} opened"), "timeout_ms": 10000})).await;
+    }
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 }
 
@@ -32,7 +44,7 @@ async fn a_page_reaches_only_the_allowed_sites(engine: &str) {
     let rig = Rig::start(engine).await;
     let (allowed, blocked) = (rig.fixture.host.clone(), rig.fixture.blocked_host.clone());
 
-    let out = rig.try_open(json!({"engine": engine, "purpose": "e2e escape", "policy": "read", "allow": [allowed]})).await;
+    let out = rig.try_open(json!({"engine": engine, "purpose": "e2e escape", "policy": "act", "allow": [allowed]})).await;
     let id = rig.session_id(&out);
     try_to_escape(&rig, &id).await;
     println!("[{engine}] with an allow-list, own host: {:?}", rig.fixture.hits(&allowed));
@@ -41,16 +53,21 @@ async fn a_page_reaches_only_the_allowed_sites(engine: &str) {
     assert_eq!(rig.fixture.requests_to(&blocked), 0, "[{engine}] the page reached a host off its list: {:?}", rig.fixture.hits(&blocked));
     rig.close(&id).await;
 
-    let out = rig.try_open(json!({"engine": engine, "purpose": "e2e escape", "policy": "read", "deny": [blocked]})).await;
+    let out = rig.try_open(json!({"engine": engine, "purpose": "e2e escape", "policy": "act", "deny": [blocked]})).await;
     let id = rig.session_id(&out);
     try_to_escape(&rig, &id).await;
     assert_eq!(rig.fixture.requests_to(&blocked), 0, "[{engine}] the page reached a denied host: {:?}", rig.fixture.hits(&blocked));
     rig.close(&id).await;
 
-    let id = rig.open("read").await;
+    let id = rig.open("act").await;
     try_to_escape(&rig, &id).await;
     println!("[{engine}] without rules, other host: {:?}", rig.fixture.hits(&blocked));
-    assert!(!rig.fixture.hits(&blocked).is_empty(), "[{engine}] the control session never reached the other host, so this test proves nothing");
+    let arrived = rig.fixture.hits(&blocked);
+    assert!(!arrived.is_empty(), "[{engine}] the control session never reached the other host, so this test proves nothing");
+    for window in ["/hit/popup", "/hit/new-tab"] {
+        let expected = !OPENS_NO_WINDOWS.contains(&engine);
+        assert_eq!(arrived.contains(&window.into()), expected, "[{engine}] {window} without rules, which decides what this test proves about windows: {arrived:?}");
+    }
     rig.close(&id).await;
 }
 
@@ -111,6 +128,30 @@ async fn a_download_stays_in_quarantine(engine: &str) {
 
     rig.close(&id).await;
     assert_ne!(rig.download(&path, Some(&files)).await.0, 200, "the file outlived its session");
+}
+
+/// Three sessions start four endless downloads each: five run on the engine, not five per session, and closing the
+/// sessions frees the slots for the next one.
+async fn sessions_share_the_download_slots(engine: &str) {
+    if engine != "chromium" {
+        return; // the others download nothing: see a_download_stays_in_quarantine
+    }
+    let rig = Rig::start(engine).await;
+    for round in 0..2 {
+        let mut open = Vec::new();
+        for _ in 0..3 {
+            let id = rig.open("read").await;
+            rig.navigate(&id, "/slow.html").await;
+            open.push(id);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        assert_eq!(rig.fixture.slow_downloads(), 5, "round {round}: running downloads of three sessions");
+        for id in open {
+            rig.close(&id).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert_eq!(rig.fixture.slow_downloads(), 0, "round {round}: a download outlived its session");
+    }
 }
 
 /// A `mailto:` link leaves the page where it is, and an agent cannot open one either.

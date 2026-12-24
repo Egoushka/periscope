@@ -18,10 +18,12 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
-/// Leases answer on 127.64.0.1 and up. An address is used once in the life of this process: were one reused, a
-/// context left over from an ended session would reach the next session's sites.
-const FIRST: u32 = 0x7f40_0000;
-const ADDRESSES: u32 = 1 << 22;
+/// Leases answer on 127.0.0.1, the one address the browser's resolver rules leave usable, each on its own port from
+/// here up. A port is used once in the life of this process: were one reused, a context left over from an ended
+/// session would reach the next session's sites. When they run out no lease is given until the container restarts.
+static NEXT_PORT: AtomicU32 = AtomicU32::new(10240);
+/// The most the downloads of all sessions together may take, however large the disk is.
+const MAX_QUARANTINE_BYTES: u64 = 1 << 30;
 /// A peer that vanished without closing the connection is noticed when one of these cannot be written.
 const HEARTBEAT: Duration = Duration::from_secs(10);
 
@@ -59,8 +61,6 @@ impl SessionRules {
 
 pub struct Leases {
     egress: Option<Arc<Egress>>,
-    port: u16,
-    next: AtomicU32,
     quarantine: PathBuf,
 }
 
@@ -74,6 +74,33 @@ impl Drop for Held {
     fn drop(&mut self) {
         self.accepting.abort();
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Half of a disk: the browser's own profile is on it too.
+fn quarantine_share(disk: u64) -> u64 {
+    (disk / 2).min(MAX_QUARANTINE_BYTES)
+}
+
+/// What the disk `dir` is on allows. An unreadable size allows nothing.
+fn quarantine_limit(dir: &Path) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return 0 };
+    // SAFETY: `statvfs` is plain data, `path` is a C string, and both live through the call.
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut s) } != 0 {
+        return 0;
+    }
+    quarantine_share((s.f_blocks as u64).saturating_mul(s.f_frsize as u64))
+}
+
+async fn listen_on_a_new_port(next: &AtomicU32) -> std::io::Result<TcpListener> {
+    loop {
+        let port = u16::try_from(next.fetch_add(1, Ordering::SeqCst)).map_err(std::io::Error::other)?;
+        match TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => tokio::task::yield_now().await,
+            made => return made,
+        }
     }
 }
 
@@ -102,20 +129,16 @@ fn random_name() -> std::io::Result<String> {
 
 impl Leases {
     /// Anything left in `quarantine` belongs to a process that is gone.
-    pub fn new(egress: Option<Arc<Egress>>, port: u16, quarantine: PathBuf) -> Leases {
+    pub fn new(egress: Option<Arc<Egress>>, quarantine: PathBuf) -> Leases {
         let _ = std::fs::remove_dir_all(&quarantine);
-        Leases { egress, port, next: AtomicU32::new(1), quarantine }
+        Leases { egress, quarantine }
     }
 
     pub async fn open(&self, rules: &str) -> Result<LeaseBody, Refused> {
         let sites = HostLists::parse_lines(rules).map_err(Refused::Request)?;
         let Some(shared) = &self.egress else { return Err(Refused::Request("the exit proxy is off, so nothing can be enforced")) };
         let failed = |_| Refused::Failed;
-        let n = self.next.fetch_add(1, Ordering::SeqCst);
-        if n >= ADDRESSES {
-            return Err(Refused::Failed);
-        }
-        let listener = TcpListener::bind((Ipv4Addr::from(FIRST + n), self.port)).await.map_err(failed)?;
+        let listener = listen_on_a_new_port(&NEXT_PORT).await.map_err(failed)?;
         let proxy = listener.local_addr().map_err(failed)?;
         let name = random_name().map_err(failed)?;
         let dir = self.quarantine.join(&name);
@@ -124,7 +147,11 @@ impl Leases {
         let (out, rx) = mpsc::channel(4);
         let (ended_tx, ended) = watch::channel(());
         let probe = format!("{name}.probe.invalid");
-        let first = format!("{{\"proxy\":\"http://{proxy}\",\"probe\":\"http://{probe}/\",\"quarantine\":\"{}\",\"key\":\"{name}\"}}\n", dir.display());
+        let limit = quarantine_limit(&dir);
+        let first = format!(
+            "{{\"proxy\":\"http://{proxy}\",\"probe\":\"http://{probe}/\",\"quarantine\":\"{}\",\"quarantineLimit\":{limit},\"key\":\"{name}\"}}\n",
+            dir.display()
+        );
         let _ = out.try_send(Bytes::from(first));
         let egress = Arc::new(shared.for_session(SessionRules { sites, probe, proved: AtomicBool::new(false), out: out.clone(), ended }));
         let accepting = tokio::spawn(async move {
@@ -207,9 +234,8 @@ mod tests {
         });
         let all = "bank.test,cdn.bank.test,evil.test,evilbank.test,ads.bank.test";
         let e = Egress::new(all, Box::new(|_, _| Box::pin(async { Ok(vec!["127.0.0.1".parse().unwrap()]) })));
-        let port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
         let dir = tempfile::tempdir().unwrap();
-        (Leases::new(Some(Arc::new(e)), port, dir.path().join("q")), site_port, dir)
+        (Leases::new(Some(Arc::new(e)), dir.path().join("q")), site_port, dir)
     }
 
     #[tokio::test]
@@ -240,13 +266,11 @@ mod tests {
     #[tokio::test]
     async fn a_session_proxy_is_no_door_to_another_proxy() {
         let (l, _port, _d) = rig().await;
-        let mut a = l.open("allow 127.64.0.2\nallow 127.0.0.1\n").await.unwrap();
+        let mut a = l.open("allow 127.0.0.1\n").await.unwrap();
         let mut b = l.open("").await.unwrap();
         let (a, b) = (field(&line(&mut a).await, "proxy"), field(&line(&mut b).await, "proxy"));
-        assert!(b.contains("127.64.0.2"), "{b}");
-        for host in ["127.64.0.2", "127.0.0.1"] {
-            assert!(connect(&a, host, l.port).await.starts_with("HTTP/1.1 403"), "{host}");
-        }
+        let port = b.strip_prefix("http://127.0.0.1:").expect("the address the browser may still dial").parse().unwrap();
+        assert!(connect(&a, "127.0.0.1", port).await.starts_with("HTTP/1.1 403"));
     }
 
     #[tokio::test]
@@ -292,13 +316,74 @@ mod tests {
         assert_ne!(field(&line(&mut next).await, "proxy"), proxy);
     }
 
+    /// The connection an engine keeps open between two requests is worth nothing once the session is over.
+    #[tokio::test]
+    async fn a_kept_connection_ends_with_its_lease() {
+        let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = site.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = site.accept().await {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 1024];
+                    while s.read(&mut b).await.is_ok_and(|n| n > 0) {
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+                    }
+                });
+            }
+        });
+        let (l, _p, _d) = rig().await;
+        let mut a = l.open("allow bank.test\n").await.unwrap();
+        let proxy = field(&line(&mut a).await, "proxy");
+        let mut kept = TcpStream::connect(proxy.trim_start_matches("http://")).await.unwrap();
+        let get = format!("GET http://bank.test:{port}/ HTTP/1.1\r\nHost: bank.test\r\n\r\n");
+        let mut b = [0u8; 1024];
+        for _ in 0..2 {
+            kept.write_all(get.as_bytes()).await.unwrap();
+            let n = kept.read(&mut b).await.unwrap();
+            assert!(b[..n].starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&b[..n]));
+        }
+        drop(a);
+        let end = tokio::time::timeout(Duration::from_secs(5), kept.read(&mut b)).await.expect("the connection outlives its lease");
+        assert!(matches!(end, Ok(0) | Err(_)));
+    }
+
+    #[tokio::test]
+    async fn no_port_is_given_twice_and_none_is_left_after_the_last() {
+        let check = async {
+            let last = AtomicU32::new(u16::MAX as u32);
+            let first = listen_on_a_new_port(&last).await;
+            drop(first);
+            assert!(listen_on_a_new_port(&last).await.is_err());
+            let taken = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+            let _busy = TcpListener::bind(("127.0.0.1", taken)).await.unwrap();
+            let got = listen_on_a_new_port(&AtomicU32::new(taken as u32)).await.unwrap();
+            assert!(got.local_addr().unwrap().port() > taken);
+        };
+        tokio::time::timeout(Duration::from_secs(10), check).await.expect("a port is tried again and again");
+    }
+
+    #[tokio::test]
+    async fn the_folder_is_private_and_its_limit_comes_from_the_disk() {
+        use std::os::unix::fs::PermissionsExt;
+        let (l, _p, d) = rig().await;
+        let mut a = l.open("").await.unwrap();
+        let first = line(&mut a).await;
+        let dir = PathBuf::from(field(&first, "quarantine"));
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let limit: u64 = first.split("\"quarantineLimit\":").nth(1).unwrap().split(',').next().unwrap().parse().unwrap();
+        assert!(limit > 0 && limit <= MAX_QUARANTINE_BYTES, "{limit}");
+        assert_eq!(quarantine_limit(&d.path().join("none")), 0);
+        assert_eq!(quarantine_share(1 << 30), 1 << 29);
+        assert_eq!(quarantine_share(1 << 40), MAX_QUARANTINE_BYTES);
+    }
+
     #[tokio::test]
     async fn unreadable_rules_and_a_missing_proxy_refuse_the_lease() {
         let (l, _p, d) = rig().await;
-        for bad in ["bank.test", "allow ", "allow a b", "allow *", "allow a/b", "allow BANK.test", "permit bank.test"] {
+        for bad in ["bank.test", "allow ", "allow a b", "allow *", "allow a/b", "allow BANK.test", "deny bücher.test", "permit bank.test"] {
             assert!(l.open(bad).await.is_err(), "{bad}");
         }
-        assert!(Leases::new(None, 1, d.path().join("none")).open("allow bank.test\n").await.is_err());
+        assert!(Leases::new(None, d.path().join("none")).open("allow bank.test\n").await.is_err());
     }
 
     #[tokio::test]

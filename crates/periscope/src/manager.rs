@@ -5,13 +5,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use periscope_driver::StorageState;
 use tokio::sync::{Mutex, Notify, broadcast, watch};
+use url::Url;
 
 use crate::adapter::Connector;
 use crate::audit::{AuditLog, Entry};
 use crate::auth::Tier as Caller;
 use crate::capacity::{self, Candidate, Decision};
-use crate::driver_seam::{InputEvent, PageDriver};
+use crate::driver_seam::{ContextHost, InputEvent, PageDriver};
 use crate::escalation::{self, Plan, Signals, Trigger};
 use crate::handoff::{self, Blocklist, DoneWhen, Handoff, Readback, State};
 use crate::netpolicy::{NetGuard, NetPolicy};
@@ -169,7 +171,7 @@ pub struct SessionView {
     pub viewer: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub escalated_from: Option<&'static str>,
-    /// Present when the session runs on a weaker engine than it should: say it to whoever reads the session.
+    /// Present when the session runs on a weaker engine than it should, or without part of its profile: say it to whoever reads the session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub degraded: Option<String>,
     pub handoff_reason: Option<String>,
@@ -490,6 +492,34 @@ fn unreachable_why(err: &periscope_driver::Error) -> &'static str {
         }
         _ => "it could not be connected to",
     }
+}
+
+/// Opens a page with the saved state. Restoring an origin's storage loads a page of it, so an origin the session's
+/// lists refuse is left out, and the second value says which: a session never loads one, and still opens.
+async fn open_page(
+    host: &dyn ContextHost,
+    state: Option<StorageState>,
+    net: &NetPolicy,
+) -> Result<(Arc<dyn PageDriver>, Option<String>), ManagerError> {
+    let mut skipped = Vec::new();
+    let state = state.map(|mut s| {
+        s.origins.retain(|o| {
+            let ok = net.is_empty() || (Url::parse(&o.origin).is_ok() && net.check_lists(&o.origin).is_ok());
+            if !ok {
+                skipped.push(handoff::origin_only(&o.origin));
+            }
+            ok
+        });
+        s
+    });
+    let page = host.new_page(state.as_ref(), net).await.map_err(drv)?;
+    let note = (!skipped.is_empty()).then(|| {
+        format!(
+            "the saved storage of {} was not restored, because this session's allow and deny lists refuse it",
+            skipped.join(", ")
+        )
+    });
+    Ok((Arc::from(page), note))
 }
 
 fn degraded_note(passed: &[String]) -> String {
@@ -1683,8 +1713,8 @@ impl Manager {
         let mut net = req.net;
         net.guard = self.guard.clone();
         let net = Arc::new(net);
-        let page: Arc<dyn PageDriver> =
-            Arc::from(host.new_page(state.as_ref(), &net).await.map_err(drv)?);
+        let (page, skipped) = open_page(host.as_ref(), state, &net).await?;
+        let degraded = degraded.or(skipped);
         if engine != Engine::Fetch {
             // An engine without a request filter (Firefox) still opens when the session asked for no domain rules:
             // the internal-address rule then holds at navigate time only.
@@ -1722,7 +1752,8 @@ impl Manager {
             "ok",
         );
         if let Some(d) = &degraded {
-            audit.record(&req.actor, "engine_fallback", d.clone(), "degraded");
+            let what = if engine == Engine::Fetch { "engine_fallback" } else { "profile_import" };
+            audit.record(&req.actor, what, d.clone(), "degraded");
             eprintln!("session {id}: {d}");
         }
         if !net.is_empty() {
@@ -2315,8 +2346,7 @@ impl Manager {
                 let url = old.url().await.unwrap_or_default();
                 let state = old.export_state().await.ok();
                 let before = self.rss_of(target).await;
-                let page: Arc<dyn PageDriver> =
-                    Arc::from(host.new_page(state.as_ref(), &net).await.map_err(drv)?);
+                let (page, skipped) = open_page(host.as_ref(), state, &net).await?;
                 if target != Engine::Fetch {
                     let ruled = !net.is_empty();
                     if let Err(e) = page.set_net_policy(net).await {
@@ -2340,7 +2370,7 @@ impl Manager {
                 let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
                 s.page = page;
                 s.escalated_from = Some(engine);
-                s.degraded = None;
+                s.degraded = skipped;
                 s.engine = target;
                 s.cost = cost;
                 s.last_activity = util::unix_now();

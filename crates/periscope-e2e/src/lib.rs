@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -73,6 +74,22 @@ type Hits = Arc<Mutex<Vec<(String, String)>>>;
 /// The body of `/report.bin`, the file the download test fetches.
 pub const REPORT: &[u8] = b"quarterly report\0\x01\x02 not a program";
 
+/// One endless download being served; it ends when the engine hangs up.
+struct Slow(Arc<AtomicUsize>);
+
+impl Slow {
+    fn new(count: Arc<AtomicUsize>) -> Slow {
+        count.fetch_add(1, Ordering::SeqCst);
+        Slow(count)
+    }
+}
+
+impl Drop for Slow {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The fixture web server the engines browse to.
 pub struct Fixture {
     pub port: u16,
@@ -81,6 +98,7 @@ pub struct Fixture {
     pub blocked_host: String,
     submissions: Submissions,
     hits: Hits,
+    slow: Arc<AtomicUsize>,
 }
 
 fn escape(s: &str) -> String {
@@ -97,6 +115,8 @@ impl Fixture {
         let sink = submissions.clone();
         let hits: Hits = Default::default();
         let seen = hits.clone();
+        let slow = Arc::new(AtomicUsize::new(0));
+        let serving = slow.clone();
         let app = Router::new()
             .route("/page.html", get(|| async { Html(include_str!("../fixtures/page.html")) }))
             .route("/form.html", get(|| async { Html(include_str!("../fixtures/form.html")) }))
@@ -106,6 +126,18 @@ impl Fixture {
             .route("/broken.html", get(|| async { Html(include_str!("../fixtures/broken.html")) }))
             .route("/escape.html", get(|| async { Html(include_str!("../fixtures/escape.html")) }))
             .route("/download.html", get(|| async { Html(include_str!("../fixtures/download.html")) }))
+            .route("/slow.html", get(|| async { Html(include_str!("../fixtures/slow.html")) }))
+            .route(
+                "/slow.bin",
+                get(move || async move {
+                    let endless = futures_util::stream::unfold(Slow::new(serving), |s| async {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        Some((Ok::<_, std::io::Error>("a little more"), s))
+                    });
+                    let head = [(header::CONTENT_TYPE, "application/octet-stream"), (header::CONTENT_DISPOSITION, "attachment; filename=\"slow.bin\"")];
+                    (head, axum::body::Body::from_stream(endless))
+                }),
+            )
             .route(
                 "/report.bin",
                 get(|| async { ([(header::CONTENT_TYPE, "application/octet-stream"), (header::CONTENT_DISPOSITION, "attachment; filename=\"report.bin\"")], REPORT) }),
@@ -147,7 +179,7 @@ impl Fixture {
         });
         let host = std::env::var("PERISCOPE_E2E_FIXTURE_HOST").unwrap_or_else(|_| "host.docker.internal".into());
         let blocked_host = std::env::var("PERISCOPE_E2E_BLOCKED_HOST").unwrap_or_else(|_| "blocked.docker.internal".into());
-        Fixture { port, host, blocked_host, submissions, hits }
+        Fixture { port, host, blocked_host, submissions, hits, slow }
     }
 
     /// The `/hit/..` paths asked for under `host`, sorted, each once.
@@ -156,6 +188,11 @@ impl Fixture {
         paths.sort();
         paths.dedup();
         paths
+    }
+
+    /// How many endless downloads are being served now.
+    pub fn slow_downloads(&self) -> usize {
+        self.slow.load(Ordering::SeqCst)
     }
 
     /// How many requests of any kind named `host`.

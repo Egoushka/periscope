@@ -1819,6 +1819,73 @@ mod tests {
         }
     }
 
+    /// Keeps the origins each page was given to restore. Every page exports the state in the second field.
+    #[derive(Default, Clone)]
+    struct Restored(Arc<std::sync::Mutex<Vec<Vec<String>>>>, periscope_driver::StorageState);
+    #[async_trait]
+    impl ContextHost for Restored {
+        async fn new_page(
+            &self,
+            s: Option<&periscope_driver::StorageState>,
+            _net: &NetPolicy,
+        ) -> DriverResult<Box<dyn PageDriver>> {
+            let origins = s.map(|s| s.origins.iter().map(|o| o.origin.clone()).collect());
+            self.0.lock().unwrap().push(origins.unwrap_or_default());
+            let page = page_with(vec![]);
+            *page.state.lock().unwrap() = self.1.clone();
+            Ok(Box::new(page))
+        }
+        async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)> {
+            Ok((None, None))
+        }
+    }
+    #[async_trait]
+    impl Connector for Restored {
+        async fn host(&self, _e: Engine) -> DriverResult<Arc<dyn ContextHost>> {
+            Ok(Arc::new(self.clone()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_profile_opens_without_the_origins_the_lists_refuse_and_names_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let vars = ["CHROMIUM", "MOLI"].map(|e| (format!("PERISCOPE_ENGINE_{e}"), format!("http://{e}:9222")));
+        let profiles = ProfileStore::new(dir.path(), Some(&crate::profiles::generate_key()));
+        let origin = |o: &str| periscope_driver::OriginStorage { origin: o.into(), ..Default::default() };
+        let saved = periscope_driver::StorageState {
+            origins: vec![origin("https://bank.test"), origin("https://u:secret@sso.test:8443/cb?code=secret"), origin("https://shop.test")],
+            ..Default::default()
+        };
+        profiles.save("p", &saved).unwrap();
+        let host = Restored(Default::default(), saved);
+        let m = Arc::new(Manager::new(
+            Arc::new(Registry::from_vars(&HashMap::from(vars))),
+            Arc::new(host.clone()),
+            profiles,
+            CostBook::in_memory(),
+            PathBuf::from(dir.path()),
+        ));
+        let mcp = Mcp::new(m.clone());
+        for (rules, restored, named) in [
+            (net_open(&["bank.test"], &[]), 1, vec!["https://sso.test:8443", "https://shop.test"]),
+            (net_open(&[], &["sso.test"]), 2, vec!["https://sso.test:8443"]),
+            (open("act"), 3, vec![]),
+        ] {
+            let p = OpenP { profile: Some("p".into()), engine: Some("chromium".into()), ..rules };
+            let out = format!("{:?}", mcp.session_open(&owner(), p).await.unwrap());
+            assert_eq!(host.0.lock().unwrap().pop().unwrap().len(), restored, "{out}");
+            assert_eq!(out.contains("was not restored"), !named.is_empty(), "{out}");
+            assert!(named.iter().all(|o| out.contains(o)) && !out.contains("secret"), "{out}");
+        }
+        // Moving to another engine restores what the first one exported, by the same rule.
+        let id = session_id(&mcp.session_open(&owner(), OpenP { engine: None, ..net_open(&["bank.test"], &[]) }).await.unwrap());
+        assert_eq!(m.get(&Who::owner(), &id).await.unwrap().engine, "moli");
+        let moved = m.escalate(&id, crate::escalation::Trigger::Break, Some("broken"), "test").await.unwrap().unwrap();
+        assert_eq!(moved.engine, "chromium");
+        assert_eq!(host.0.lock().unwrap().pop().unwrap(), ["https://bank.test"]);
+        assert!(moved.degraded.is_some_and(|d| d.contains("https://shop.test")));
+    }
+
     /// Every engine is there; each connection made is recorded, and each page has one quarantined file.
     #[derive(Default)]
     struct Recording(std::sync::Mutex<Vec<Engine>>);
