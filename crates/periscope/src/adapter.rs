@@ -92,11 +92,17 @@ impl Connector for DriverConnector {
             browser,
             stats_url: cfg.stats_url.clone(),
             token,
-            http: reqwest::Client::new(),
+            http: engine_http()?,
         });
         *held = Some(host.clone());
         Ok(host)
     }
+}
+
+/// The client for an engine's control port. It carries the engine token, so it never follows a proxy from the environment.
+fn engine_http() -> DriverResult<reqwest::Client> {
+    let made = reqwest::Client::builder().no_proxy().build();
+    made.map_err(|e| Error::Connect(e.to_string()))
 }
 
 struct DriverHost {
@@ -613,7 +619,7 @@ mod tests {
             browser,
             stats_url: Some(base),
             token: None,
-            http: reqwest::Client::new(),
+            http: engine_http().unwrap(),
         };
         (host, calls)
     }
