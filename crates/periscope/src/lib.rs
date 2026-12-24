@@ -12,7 +12,7 @@ pub use periscope_net::guard as netpolicy;
 pub mod people;
 pub mod profiles;
 pub mod registry;
-pub mod request;
+pub use periscope_http::request;
 pub mod routes;
 pub mod safety;
 pub mod search;

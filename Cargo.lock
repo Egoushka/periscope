@@ -1913,17 +1913,14 @@ name = "periscope"
 version = "0.1.1"
 dependencies = [
  "age",
- "ammonia",
  "async-trait",
  "axum",
  "base64 0.22.1",
- "dom_smoothie",
  "ed25519-dalek",
- "feed-rs",
  "futures-util",
  "hickory-resolver",
- "httpdate",
  "periscope-driver",
+ "periscope-http",
  "periscope-net",
  "png",
  "rand 0.8.8",
@@ -1999,6 +1996,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "periscope-http"
+version = "0.1.1"
+dependencies = [
+ "ammonia",
+ "axum",
+ "dom_smoothie",
+ "feed-rs",
+ "hickory-resolver",
+ "httpdate",
+ "periscope-driver",
+ "periscope-net",
+ "rand 0.8.8",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "periscope-net"
 version = "0.1.1"
 dependencies = [
@@ -2013,9 +2032,10 @@ version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "libc",
- "periscope",
  "periscope-driver",
  "periscope-engines",
+ "periscope-http",
+ "periscope-net",
  "regex",
  "serde",
  "serde_json",

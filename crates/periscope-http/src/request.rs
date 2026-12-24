@@ -11,15 +11,35 @@ use periscope_driver::Cookie;
 use reqwest::header::{
     CACHE_CONTROL, CONTENT_TYPE, ETAG, LAST_MODIFIED, LINK, LOCATION, SET_COOKIE, VARY,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::fetch::{Item, parse_html, wrap_untrusted};
-use crate::handoff::origin_path;
-use crate::netpolicy::{NetGuard, NetPolicy, resolve_checked, system_resolver};
-use crate::safety::{Policy, redact_url};
+use periscope_net::guard::{NetGuard, NetPolicy, resolve_checked, system_resolver};
+
+use crate::address::{origin_path, redact_url};
+use crate::html::{Item, parse_html, wrap_untrusted};
 use crate::util;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Policy {
+    Read,
+    Act,
+}
+
+/// A page after navigation, script execution and a bounded network-idle wait.
+#[derive(Debug, Clone, Default)]
+pub struct RenderedPage {
+    /// Final URL after redirects, as the browser reports it.
+    pub url: String,
+    pub status: u16,
+    pub content_type: Option<String>,
+    /// Serialized rendered DOM (`documentElement.outerHTML`).
+    pub html: String,
+    /// Response headers as name/value pairs (lower-case names from the driver).
+    pub headers: Vec<(String, String)>,
+}
 
 /// What a request may do at the network boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -370,14 +390,14 @@ pub struct Resource {
     /// Internal: the response is an HTML login/card/one-time-code step that needs a person.
     /// Never serialized; used only to pick the render/hand-off transport in auto mode.
     #[serde(skip)]
-    pub(crate) needs_person: bool,
+    pub needs_person: bool,
     /// Response cache hints stay internal to the scope cache and are never serialized to agents.
     #[serde(skip)]
-    pub(crate) last_modified: Option<String>,
+    pub last_modified: Option<String>,
     #[serde(skip)]
-    pub(crate) cache_control: Option<String>,
+    pub cache_control: Option<String>,
     #[serde(skip)]
-    pub(crate) vary: Option<String>,
+    pub vary: Option<String>,
 }
 
 impl Resource {
@@ -714,7 +734,7 @@ impl GuardCell {
 }
 
 /// Parse and normalize a caller URL: http(s) only, no user info, fragment removed.
-pub(crate) fn parse_request_url(raw: &str) -> Result<Url, RequestError> {
+pub fn parse_request_url(raw: &str) -> Result<Url, RequestError> {
     let mut url = Url::parse(raw).map_err(|_| RequestError::BadUrl("invalid url".into()))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(RequestError::Scheme);
@@ -729,7 +749,7 @@ pub(crate) fn parse_request_url(raw: &str) -> Result<Url, RequestError> {
 }
 
 /// Network-boundary and session domain-policy check for one hop of a rendered navigation.
-pub(crate) fn check_request_hop(
+pub fn check_request_hop(
     guard: &NetGuard,
     scope: &RequestScope,
     url: &Url,
@@ -1388,7 +1408,7 @@ pub fn parse_set_cookie_header(raw: &str, request_url: &Url) -> Option<Cookie> {
 
 /// One entry of an RFC 8288 `Link` header or an HTML `<link>` tag, reduced to what discovery uses.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct LinkHint {
+pub struct LinkHint {
     pub href: String,
     pub rel: String,
     pub ty: String,
@@ -1433,7 +1453,7 @@ fn split_link_entries(value: &str) -> Vec<String> {
     out
 }
 
-pub(crate) fn parse_link_headers(value: &str) -> Vec<LinkHint> {
+pub fn parse_link_headers(value: &str) -> Vec<LinkHint> {
     let mut out = Vec::new();
     for entry in split_link_entries(value) {
         let Some(start) = entry.find('<') else {
@@ -1470,7 +1490,7 @@ pub(crate) fn parse_link_headers(value: &str) -> Vec<LinkHint> {
 
 /// Every `<tag ...>` tag in an HTML/XML document as `(name, value)` attributes, lowercased names.
 /// A bounded scanner, not a full DOM: it is used only for head metadata on already bounded bytes.
-pub(crate) fn html_tag_attrs(html: &str, tag: &str) -> Vec<Vec<(String, String)>> {
+pub fn html_tag_attrs(html: &str, tag: &str) -> Vec<Vec<(String, String)>> {
     let tag = tag.to_ascii_lowercase();
     if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Vec::new();
@@ -1562,11 +1582,11 @@ pub(crate) fn html_tag_attrs(html: &str, tag: &str) -> Vec<Vec<(String, String)>
     out
 }
 
-pub(crate) fn html_link_attrs(html: &str) -> Vec<Vec<(String, String)>> {
+pub fn html_link_attrs(html: &str) -> Vec<Vec<(String, String)>> {
     html_tag_attrs(html, "link")
 }
 
-pub(crate) fn attr_value<'a>(attrs: &'a [(String, String)], name: &str) -> &'a str {
+pub fn attr_value<'a>(attrs: &'a [(String, String)], name: &str) -> &'a str {
     attrs
         .iter()
         .find(|(k, _)| k == name)
@@ -1811,7 +1831,7 @@ fn strip_tags(s: &str) -> String {
     out
 }
 
-pub(crate) fn clean_text(s: &str) -> String {
+pub fn clean_text(s: &str) -> String {
     let needs_markup = s.contains('<') || s.contains('&');
     let plain = if needs_markup {
         decode_entities(&strip_tags(&ammonia::clean(s)))
@@ -2223,7 +2243,7 @@ fn finish(
 
 /// True when a raw HTML body is a JavaScript shell: it has a `<noscript>` hint, or after removing
 /// script/style/template/noscript blocks its body has no visible text or media elements.
-pub(crate) fn html_needs_render(html: &str) -> bool {
+pub fn html_needs_render(html: &str) -> bool {
     let lower = html.to_ascii_lowercase();
     if lower.contains("<noscript") {
         return true;
@@ -2391,7 +2411,7 @@ fn input_is_sensitive(attrs: &[(String, String)]) -> bool {
 }
 
 /// True when an HTML page is a sign-in/card/one-time-code/captcha step that a person must complete.
-pub(crate) fn html_needs_person(html: &str, status: u16) -> bool {
+pub fn html_needs_person(html: &str, status: u16) -> bool {
     if matches!(status, 401 | 403) {
         return true;
     }
@@ -2579,7 +2599,7 @@ fn mask_sensitive_html(html: &str) -> String {
 }
 
 /// Whether a rendered document is still a login/card/OTP/captcha step.
-pub(crate) fn rendered_needs_person(rendered: &crate::driver_seam::RenderedPage) -> bool {
+pub fn rendered_needs_person(rendered: &RenderedPage) -> bool {
     if matches!(rendered.status, 401 | 403) {
         return true;
     }
@@ -2602,9 +2622,9 @@ pub(crate) fn rendered_needs_person(rendered: &crate::driver_seam::RenderedPage)
 /// Turn a browser-rendered DOM into a typed resource through the same extractor and redaction
 /// pass as HTTP responses. The caller's cookies and every vault credential in the scope are
 /// scrubbed from the result.
-pub(crate) fn rendered_resource(
+pub fn rendered_resource(
     requested_url: &str,
-    rendered: &crate::driver_seam::RenderedPage,
+    rendered: &RenderedPage,
     extract: &Extract,
     scope: &RequestScope,
 ) -> Result<Resource, RequestError> {
@@ -2698,7 +2718,7 @@ fn scrub_resource(r: &mut Resource, secrets: &[&str]) {
 /// Fingerprint of the identity material a scope carries (cookie names/values/domains/paths and
 /// credential refs/values), used only to key the per-session cache. The digest is not reversible
 /// and never leaves process memory.
-pub(crate) fn scope_fingerprint(scope: &RequestScope) -> String {
+pub fn scope_fingerprint(scope: &RequestScope) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     let mut cookies: Vec<&Cookie> = scope.cookies.iter().collect();
@@ -2743,8 +2763,8 @@ pub fn audit_method(raw: &str) -> String {
     validate_method(raw).unwrap_or_else(|_| "request".into())
 }
 
-#[cfg(test)]
-pub(crate) mod test_server {
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_server {
     use super::*;
     use axum::body::{Body, to_bytes};
     use axum::extract::{Request, State};
@@ -3386,7 +3406,7 @@ mod tests {
         let s = serde_json::to_string(&v).unwrap();
         let plant = "line1\\r\\nX-Injected: yes";
         let idx = s.find(plant).unwrap();
-        assert!(s[..idx].rfind(crate::fetch::OPEN_TAG).is_some(), "{s}");
+        assert!(s[..idx].rfind(crate::html::OPEN_TAG).is_some(), "{s}");
         assert!(!s.contains(&format!("{plant}\"")), "{s}");
     }
 
@@ -3574,7 +3594,7 @@ mod tests {
             200
         ));
 
-        let login = crate::driver_seam::RenderedPage {
+        let login = RenderedPage {
             url: "https://site.test/login".into(),
             status: 200,
             content_type: Some("text/html".into()),
@@ -3582,14 +3602,14 @@ mod tests {
             headers: vec![],
         };
         assert!(rendered_needs_person(&login));
-        assert!(rendered_needs_person(&crate::driver_seam::RenderedPage {
+        assert!(rendered_needs_person(&RenderedPage {
             url: "https://site.test/x".into(),
             status: 403,
             content_type: Some("text/html".into()),
             html: "<p>No</p>".into(),
             headers: vec![],
         }));
-        assert!(!rendered_needs_person(&crate::driver_seam::RenderedPage {
+        assert!(!rendered_needs_person(&RenderedPage {
             url: "https://site.test/app".into(),
             status: 200,
             content_type: Some("text/html".into()),
@@ -3603,7 +3623,7 @@ mod tests {
         let guard = local_guard();
         let mut sc = scope(guard);
         sc.cookies.push(cookie("sid", "cookie-secret", "site.test"));
-        let rendered = crate::driver_seam::RenderedPage {
+        let rendered = RenderedPage {
             url: "https://site.test/app?token=abc#frag".into(),
             status: 200,
             content_type: Some("text/html; charset=utf-8".into()),
