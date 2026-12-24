@@ -33,6 +33,9 @@ impl Drop for FrameInner {
     }
 }
 
+/// What Chromium answers about a document that is no longer its frame's.
+const DOCUMENT_REPLACED: [&str; 2] = ["Node with given id does not belong to the document", "No node with given id found"];
+
 /// What an element turned out to be when a frame was looked for behind it.
 pub enum FrameLookup {
     Entered(FrameRef),
@@ -115,7 +118,11 @@ impl Page {
             return Ok(FrameLookup::NotAFrame(tag));
         }
         if let Some(document) = node["contentDocument"]["backendNodeId"].as_i64() {
-            let r = self.frame_call(&session, "DOM.resolveNode", json!({"backendNodeId": document}), timeout).await?;
+            let r = match self.frame_call(&session, "DOM.resolveNode", json!({"backendNodeId": document}), timeout).await {
+                // The frame went on to its next document after it was described.
+                Err(Error::Protocol { message, .. }) if DOCUMENT_REPLACED.iter().any(|p| message.contains(p)) => return Ok(FrameLookup::NotReady),
+                r => r?,
+            };
             return Ok(match r["object"]["objectId"].as_str() {
                 Some(id) => FrameLookup::Entered(FrameRef { inner: Arc::new(FrameInner { page: self.clone(), session, document: Some(id.to_string()) }) }),
                 None => FrameLookup::NotReady,
