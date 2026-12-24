@@ -38,8 +38,7 @@ impl Page {
         self.inner.page.events()
     }
 
-    async fn until_event(&self, mut events: PageEvents, method: &str, what: &str) -> Result<()> {
-        let limit = self.inner.cfg.timeouts.navigation;
+    pub(crate) async fn until_event(&self, mut events: PageEvents, method: &str, what: &str, limit: Duration) -> Result<()> {
         let deadline = Instant::now() + limit;
         loop {
             match timeout_at(deadline, events.next()).await {
@@ -55,7 +54,7 @@ impl Page {
     pub async fn reload(&self) -> Result<()> {
         let events = self.events();
         self.inner.page.protocol_call("Page.reload", json!({})).await?;
-        self.until_event(events, "Page.loadEventFired", "page.reload").await
+        self.until_event(events, "Page.loadEventFired", "page.reload", self.inner.cfg.timeouts.navigation).await
     }
 
     pub async fn wait_for_load_state(&self, state: LoadState, timeout: Option<Duration>) -> Result<()> {
@@ -65,7 +64,7 @@ impl Page {
         let events = self.events();
         let ready = self.inner.page.evaluate_trusted("document.readyState", limit).await?;
         if !wanted.iter().any(|w| ready == *w) {
-            self.until_event(events, event, "page.wait_for_load_state").await?;
+            self.until_event(events, event, "page.wait_for_load_state", limit).await?;
         }
         if state == LoadState::NetworkIdle {
             self.inner.page.wait_network_idle(limit).await.map_err(|e| Error::new(ErrorKind::Timeout, format!("page.wait_for_load_state: {e}")))?;

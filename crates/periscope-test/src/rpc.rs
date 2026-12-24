@@ -748,7 +748,7 @@ impl Server {
                 if !matches!(
                     kind,
                     "console" | "pageerror" | "request" | "route" | "response" | "requestfinished" | "requestfailed" | "websocket" | "wsroute" | "navigation" | "worker"
-                        | "load" | "domcontentloaded" | "download" | "filechooser"
+                        | "load" | "domcontentloaded" | "download" | "filechooser" | "dialog"
                 ) {
                     return Err(Error::invalid(format!("unknown page event \"{kind}\"")));
                 }
@@ -759,6 +759,15 @@ impl Server {
                 }
                 if matches!(kind, "console" | "pageerror") {
                     page.enable_runtime_events().await?;
+                }
+                if kind == "dialog" {
+                    let mut dialogs = page.dialogs();
+                    let (out, id) = (self.out.clone(), text(p, "page")?.to_string());
+                    tokio::spawn(async move {
+                        while let Some(d) = dialogs.recv().await {
+                            let _ = out.send(json!({"event": "page.dialog", "page": id, "type": d.kind, "message": d.message, "defaultValue": d.default_value}));
+                        }
+                    });
                 }
                 if kind == "download" {
                     page.inner.context.accept_downloads().await?;
@@ -795,6 +804,19 @@ impl Server {
                 .wait_for_load_state(typed::<LoadState>(p, "state")?, limit(p))
                 .await
                 .map(|_| json!({})),
+            "page.setContent" => {
+                let until = if p["state"] == "commit" { None } else { Some(typed::<LoadState>(p, "state")?) };
+                self.page(p)?.set_content(text(p, "html")?, until, limit(p)).await.map(|_| json!({}))
+            }
+            "page.handleDialog" => {
+                let page = self.page(p)?;
+                if flag(p, "accept") {
+                    page.accept_dialog(p["promptText"].as_str()).await?;
+                } else {
+                    page.dismiss_dialog().await?;
+                }
+                Ok(json!({}))
+            }
             "page.setViewport" => self
                 .page(p)?
                 .set_viewport(

@@ -2,7 +2,7 @@
 
 export { expect, Page, Locator, FrameLocator, Request, Response, Route, Context, Browser, APIRequestContext, APIResponse } from './api.ts';
 export { AxeBuilder } from './axe.ts';
-export { Download, FileChooser } from './events.ts';
+export { Dialog, Download, FileChooser } from './events.ts';
 export type { InputFile } from './events.ts';
 export { Clock } from './clock.ts';
 export { WebSocketRoute } from './sockets.ts';

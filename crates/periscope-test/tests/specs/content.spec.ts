@@ -1,0 +1,49 @@
+import { expect, test } from '@playwright/test';
+import { failure, serve } from './site.ts';
+
+test('setContent replaces the document and runs its scripts', async ({ page }) => {
+  await page.setContent('<!doctype html><title>one</title><p>old</p>');
+  await page.setContent('<!doctype html><title>two</title><p id="p"></p><script>p.textContent = document.compatMode</script>');
+  await expect(page.locator('p')).toHaveText('CSS1Compat');
+  await expect(page).toHaveTitle('two');
+  await page.locator('p').click();
+});
+
+test('setContent waits for what the page loads, or not when told so', async ({ page }) => {
+  let release = () => {};
+  const site = await serve((req, res) => {
+    if (req.url !== '/slow.js') return res.end('<p>site</p>');
+    release = () => res.end('window.loaded = true');
+  });
+  try {
+    await page.goto(site.url);
+    const html = '<p>new</p><img src="/slow.js">';
+    expect(await failure(page.setContent(html, { timeout: 700 }))).toContain('Timeout 700ms exceeded');
+    // The first one's image is still on its way, which must not count for the second.
+    expect(await failure(page.setContent(html, { timeout: 700 }))).toContain('Timeout 700ms exceeded');
+    await page.setContent(html, { waitUntil: 'domcontentloaded' });
+    await expect(page.locator('p')).toHaveText('new');
+    expect(page.url()).toBe(`${site.url}/`);
+    release();
+  } finally {
+    site.close();
+  }
+});
+
+test('rejects and resolves take every matcher', async () => {
+  const no = () => Promise.reject(new TypeError('no such file'));
+  await expect(no()).rejects.toThrow();
+  await expect(no()).rejects.toThrow('such');
+  await expect(no()).rejects.toThrow(/file$/);
+  await expect(no()).rejects.toThrow(TypeError);
+  await expect(no()).rejects.not.toThrow('other');
+  await expect(no).rejects.toThrow('such');
+  await expect(Promise.reject('plain')).rejects.toBe('plain');
+  await expect(Promise.reject(undefined)).rejects.toBeUndefined();
+  await expect(Promise.resolve({ a: 1 })).resolves.toEqual({ a: 1 });
+  await expect(Promise.resolve(3)).resolves.not.toBe(4);
+  expect(await failure(expect(Promise.resolve(5)).rejects.toThrow())).toContain('resolved instead of rejected');
+  expect(await failure(expect(no()).resolves.toBe(1))).toContain('rejected instead of resolved');
+  expect(await failure(expect(no()).rejects.toThrow('other'))).toContain('no such file');
+  expect(() => { throw new Error('sync'); }).toThrow('sync');
+});

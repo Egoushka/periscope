@@ -7,6 +7,7 @@ use tokio::time::timeout;
 
 use crate::browser::Context;
 use crate::error::{Error, ErrorKind, Result};
+use crate::session::LoadState;
 use crate::locator::Locator;
 use crate::options::Config;
 use crate::script::install_source;
@@ -25,6 +26,8 @@ pub(crate) struct PageInner {
     pub(crate) clock_steps: AtomicU64,
     /// Emulated media features by name (`prefers-color-scheme`, `prefers-reduced-motion`), so setting one keeps the other.
     pub(crate) media: Mutex<BTreeMap<String, String>>,
+    /// Who takes the page's dialogs; with nobody there they are closed.
+    pub(crate) dialogs: Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::dialogs::Dialog>>>,
 }
 
 /// One tab. Cheap to clone; every clone drives the same tab.
@@ -50,7 +53,9 @@ impl Page {
     fn over(page: periscope_driver::Page, context: Context) -> Page {
         let cfg = context.cfg.clone();
         let install = install_source(&cfg.test_id_attribute);
-        Page { inner: Arc::new(PageInner { page, cfg, context, install, drag: Mutex::default(), tokens: AtomicU64::new(0), touch: AtomicBool::new(false), clock_steps: AtomicU64::new(0), media: Mutex::new(BTreeMap::new()) }) }
+        let page = Page { inner: Arc::new(PageInner { page, cfg, context, install, drag: Mutex::default(), tokens: AtomicU64::new(0), touch: AtomicBool::new(false), clock_steps: AtomicU64::new(0), media: Mutex::new(BTreeMap::new()), dialogs: Mutex::default() }) };
+        page.watch_dialogs();
+        page
     }
 
     pub fn id(&self) -> String {
@@ -74,6 +79,26 @@ impl Page {
             Ok(Err(e)) => Err(Error::new(ErrorKind::Navigation, format!("page.goto: {e}\nURL: {url}"))),
             Err(_) => Err(Error::new(ErrorKind::Timeout, format!("page.goto: Timeout {}ms exceeded.\nURL: {url}", limit.as_millis()))),
         }
+    }
+
+    /// Replaces the document with `html`, at the address the page has, and waits for `until`; `None` does not wait.
+    pub async fn set_content(&self, html: &str, until: Option<LoadState>, limit: Option<std::time::Duration>) -> Result<()> {
+        let limit = limit.unwrap_or(self.inner.cfg.timeouts.navigation);
+        let started = std::time::Instant::now();
+        let late = || Error::new(ErrorKind::Timeout, format!("page.set_content: Timeout {}ms exceeded.", limit.as_millis()));
+        let write = format!("(() => {{ document.open(); document.write({}); document.close(); }})()", Value::from(html));
+        // `document.readyState` is no help: a written document whose images are still loading already says `complete`.
+        let events = self.events();
+        timeout(limit, self.inner.page.evaluate_trusted(&write, limit)).await.map_err(|_| late())??;
+        let Some(state) = until else { return Ok(()) };
+        let left = || limit.saturating_sub(started.elapsed());
+        let named = |e: Error| if e.kind == ErrorKind::Timeout { late() } else { e };
+        let event = if state == LoadState::DomContentLoaded { "Page.domContentEventFired" } else { "Page.loadEventFired" };
+        self.until_event(events, event, "page.set_content", left()).await.map_err(named)?;
+        if state == LoadState::NetworkIdle {
+            self.wait_for_load_state(state, Some(left())).await.map_err(named)?;
+        }
+        Ok(())
     }
 
     pub async fn url(&self) -> Result<String> {
