@@ -12,6 +12,10 @@ path = "src/lib.rs"
 name = "periscope"
 path = "src/main.rs"
 
+[features]
+# Web Bot Auth and the WebMCP bridge: tested prototypes that no tool or route reaches yet.
+prototypes = ["dep:ed25519-dalek"]
+
 [dependencies]
 periscope-driver = { path = "../periscope-driver" }
 periscope-http = { path = "../periscope-http" }
@@ -37,7 +41,7 @@ regex = "1"
 png = "0.17"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hickory-resolver = "0.26"
-ed25519-dalek = "2"
+ed25519-dalek = { version = "2", optional = true }
 
 [dev-dependencies]
 periscope-http = { path = "../periscope-http", features = ["test-support"] }

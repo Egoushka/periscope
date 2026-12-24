@@ -17,5 +17,7 @@ pub mod routes;
 pub mod safety;
 pub mod search;
 pub mod util;
+#[cfg(feature = "prototypes")]
 pub mod webbotauth;
+#[cfg(feature = "prototypes")]
 pub mod webmcp;
