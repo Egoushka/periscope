@@ -1198,7 +1198,7 @@ impl Kernel {
             let resp = builder.send().await.map_err(map_reqwest)?;
             for value in resp.headers().get_all(SET_COOKIE).iter() {
                 if let Ok(text) = value.to_str() {
-                    if let Some(cookie) = parse_set_cookie_header(text, &current_url, &jar) {
+                    if let Some(cookie) = parse_set_cookie_header(text, &current_url) {
                         upsert_cookie(&mut jar, &cookie);
                         upsert_cookie(&mut set_cookies, &cookie);
                     }
@@ -1365,10 +1365,10 @@ fn default_cookie_path(path: &str) -> String {
 /// Parse one `Set-Cookie` value in the context of the URL that answered. Values that are not
 /// valid cookies, or whose domain does not match the answer host, are ignored.
 ///
-/// There is no public-suffix list here, so a `Domain` cannot be told from one like `co.uk`: the cookie stays with
-/// the host that set it. The exception is a domain `jar` already holds a cookie for: the browser that accepted that
-/// one has the list, and a sign-in it holds must be refreshed or removed in place, not shadowed by a second cookie.
-pub fn parse_set_cookie_header(raw: &str, request_url: &Url, jar: &[Cookie]) -> Option<Cookie> {
+/// A `Domain` widens the cookie to that domain and its subdomains, as in a browser, unless it is a public suffix
+/// (`com`, `co.uk`, `github.io`): then the cookie is refused, or stays with the host when the host is that suffix.
+/// Addresses and single-label hosts have no wider domain. The list is compiled in, so it is as old as the build.
+pub fn parse_set_cookie_header(raw: &str, request_url: &Url) -> Option<Cookie> {
     let valid = |s: &str| {
         !s.bytes()
             .any(|b| b == 0 || b == b'\r' || b == b'\n' || b == b';' || b == 0x7f)
@@ -1409,15 +1409,13 @@ pub fn parse_set_cookie_header(raw: &str, request_url: &Url, jar: &[Cookie]) -> 
                     .trim_end_matches('.')
                     .to_ascii_lowercase();
                 let wide = format!(".{d}");
-                let single_label = !d.contains('.') && host != d;
-                if d.is_empty() || single_label || !(host == d || host.ends_with(&wide)) {
+                // No registrable domain in it means it is itself a public suffix or a single label.
+                let widens = matches!(request_url.host(), Some(url::Host::Domain(_)))
+                    && psl::domain_str(&d).is_some();
+                if host != d && !(widens && host.ends_with(&wide)) {
                     return None;
                 }
-                domain = if jar.iter().any(|c| c.domain.eq_ignore_ascii_case(&wide)) {
-                    wide
-                } else {
-                    host.clone()
-                };
+                domain = if widens { wide } else { host.clone() };
             }
             "path" if val.starts_with('/') => path = Some(val.to_string()),
             "max-age" => {
@@ -3219,8 +3217,10 @@ mod tests {
             k.fetch_raw(url, "GET", None, &headers, &scope, None, None, &limits).await.unwrap();
             let heads = std::mem::take(&mut *got.lock().unwrap());
             assert_eq!(heads.len(), 2);
+            let cookie = if next == "victim.test" { None } else { Some("cookie: wide=1") };
             for h in &heads {
-                assert!(!h.contains("authorization:") && !h.contains("cookie:"), "{next} got {h}");
+                assert!(!h.contains("authorization:"), "{next} got {h}");
+                assert_eq!(h.lines().find(|l| l.starts_with("cookie:")), cookie, "{next} got {h}");
             }
             assert!(heads[1].contains("x-kept: 1"));
         }
@@ -3241,22 +3241,50 @@ mod tests {
     }
 
     #[test]
-    fn a_set_cookie_domain_never_widens_past_the_host_unless_the_browser_already_did() {
-        let url = Url::parse("https://a.shop.co.uk/x").unwrap();
-        let parse = |raw: &str, jar: &[Cookie]| parse_set_cookie_header(raw, &url, jar).map(|c| c.domain);
-        for d in ["com", "uk", ".uk", "other.co.uk", "b.shop.co.uk"] {
-            assert_eq!(parse(&format!("s=1; Domain={d}"), &[]), None, "{d}");
+    fn a_set_cookie_domain_widens_to_a_registrable_domain_and_never_to_a_public_suffix() {
+        for (host, domain, stored) in [
+            ("api.x.test", ".x.test", Some(".x.test")),
+            ("api.x.test", "X.test", Some(".x.test")),
+            ("x.test", "x.test", Some(".x.test")),
+            ("a.shop.co.uk", "shop.co.uk", Some(".shop.co.uk")),
+            ("a.me.github.io", "me.github.io", Some(".me.github.io")),
+            ("api.x.test", "test", None),
+            ("shop.com", "com", None),
+            ("shop.co.uk", ".co.uk", None),
+            ("me.github.io", "github.io", None),
+            ("a.xn--55qx5d.cn", "xn--55qx5d.cn", None),
+            ("api.x.test", "app.x.test", None),
+            ("evilx.test", "x.test", None),
+            ("api.x.test", "", None),
+            // The host is the suffix, a single label or an address: the cookie stays with it.
+            ("github.io", "github.io", Some("github.io")),
+            ("localhost", "localhost", Some("localhost")),
+            ("127.0.0.1", "127.0.0.1", Some("127.0.0.1")),
+            ("127.0.0.1", "0.1", None),
+            ("[::1]", "::1", Some("::1")),
+        ] {
+            let url = Url::parse(&format!("https://{host}/x")).unwrap();
+            let got = parse_set_cookie_header(&format!("s=1; Domain={domain}"), &url).map(|c| c.domain);
+            assert_eq!(got.as_deref(), stored, "{host} sets Domain={domain}");
         }
-        for raw in ["s=1", "s=1; Domain=co.uk", "s=1; Domain=.shop.co.uk", "s=1; Domain=a.shop.co.uk"] {
-            assert_eq!(parse(raw, &[]).as_deref(), Some("a.shop.co.uk"), "{raw}");
-        }
-        let jar = [cookie("s", "old", ".shop.co.uk")];
-        assert_eq!(parse("s=1; Domain=shop.co.uk", &jar).as_deref(), Some(".shop.co.uk"));
-        assert_eq!(parse("s=1; Domain=co.uk", &jar).as_deref(), Some("a.shop.co.uk"));
-        assert_eq!(parse("s=1", &jar).as_deref(), Some("a.shop.co.uk"));
-        let local = Url::parse("http://localhost/").unwrap();
-        let c = parse_set_cookie_header("s=1; Domain=localhost", &local, &[]).unwrap();
-        assert_eq!(c.domain, "localhost");
+        let url = Url::parse("https://api.x.test/x").unwrap();
+        assert_eq!(parse_set_cookie_header("s=1", &url).unwrap().domain, "api.x.test");
+    }
+
+    #[tokio::test]
+    async fn a_markdown_alternate_on_another_origin_gets_no_user_info_from_the_page() {
+        let guard = NetGuard::default().with_exempt("a.evil.test, victim.test");
+        let k = Kernel::with_resolver(guard.clone(), loopback_dns().await);
+        let (last, got) = canned("200 OK\r\nContent-Type: text/markdown\r\n".into()).await;
+        let (first, _) = canned(format!(
+            "200 OK\r\nContent-Type: text/html\r\n\
+             Link: <http://u:pw@victim.test:{last}/x.md>; rel=\"alternate\"; type=\"text/markdown\"\r\n"
+        ))
+        .await;
+        k.execute(Request::get(format!("http://a.evil.test:{first}/")), &scope(guard)).await.unwrap();
+        let heads = got.lock().unwrap();
+        assert_eq!(heads.len(), 1);
+        assert!(!heads[0].contains("authorization:"), "{heads:?}");
     }
 
     #[tokio::test]
