@@ -3,7 +3,10 @@
 //! server hands out; arguments and results are plain JSON. `docs/test/library.md` lists every method.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -14,9 +17,13 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use crate::browser::{Browser, Context};
 use crate::error::{Error, ErrorKind, Result};
 use crate::expect::{expect, expect_page};
+use crate::drag::DragOptions;
+use crate::files::{FileChooser, InputFile};
 use crate::locator::{ClickOptions, Locator};
 use crate::options::{LaunchOptions, Timeouts};
 use crate::page::Page;
+use crate::popups::Opened;
+use crate::sockets::SocketReport;
 use crate::session::{LoadState, RouteAnswer};
 use crate::steps::{Step, TextMatch, WaitState};
 use periscope::manager::estimate_tokens;
@@ -49,13 +56,25 @@ struct Registry {
     /// The kinds of page event (`console`, `pageerror`, `request`, `route`) a client asked to be told about.
     listening: HashMap<String, Arc<Mutex<HashSet<String>>>>,
     requests: HashMap<String, RequestState>,
+    /// Contexts whose popups are announced, and the popups not yet let go on.
+    announcing: HashSet<String>,
+    held: HashMap<String, Arc<Opened>>,
     next: u64,
+}
+
+impl Registry {
+    fn put<T>(&mut self, prefix: &str, value: T, table: impl FnOnce(&mut Registry) -> &mut HashMap<String, T>) -> String {
+        self.next += 1;
+        let id = format!("{prefix}{}", self.next);
+        table(self).insert(id.clone(), value);
+        id
+    }
 }
 
 /// One browser and everything made from it, driven by messages. Page events the client asked for (`page.listen`)
 /// come out of `take_events` as `{"event": "page.console", "page": "p1", ...}` messages.
 pub struct Server {
-    reg: Mutex<Registry>,
+    reg: Arc<Mutex<Registry>>,
     out: UnboundedSender<Value>,
     events: Mutex<Option<UnboundedReceiver<Value>>>,
     kernel: Kernel,
@@ -66,7 +85,7 @@ impl Default for Server {
     fn default() -> Server {
         let (out, rx) = unbounded_channel();
         let guard = NetGuard::from_env().with_exempt("127.0.0.1,localhost,::1");
-        Server { reg: Mutex::new(Registry::default()), out, events: Mutex::new(Some(rx)), kernel: Kernel::new(guard.clone()), guard }
+        Server { reg: Arc::default(), out, events: Mutex::new(Some(rx)), kernel: Kernel::new(guard.clone()), guard }
     }
 }
 
@@ -108,6 +127,22 @@ fn click_options(p: &Value) -> Result<ClickOptions> {
         o.position = Some((typed(at, "x")?, typed(at, "y")?));
     }
     Ok(o)
+}
+
+/// `files`: each a `{path}` on this machine, or its content as `{name, mimeType, base64}`.
+fn input_files(p: &Value) -> Result<Vec<InputFile>> {
+    let files: Vec<Value> = typed(p, "files")?;
+    files
+        .iter()
+        .map(|f| match f["path"].as_str() {
+            Some(path) => Ok(InputFile::Path(path.into())),
+            None => Ok(InputFile::Content {
+                name: text(f, "name")?.to_string(),
+                mime_type: text(f, "mimeType")?.to_string(),
+                bytes: base64::engine::general_purpose::STANDARD.decode(text(f, "base64")?).map_err(|e| Error::invalid(format!("parameter \"base64\": {e}")))?,
+            }),
+        })
+        .collect()
 }
 
 /// A bare string means an exact match; an object is a full `TextMatch`.
@@ -243,8 +278,7 @@ impl Server {
         }
     }
 
-    fn forward(&self, id: String, page: Page, kinds: Arc<Mutex<HashSet<String>>>) {
-        let out = self.out.clone();
+    fn forward(out: UnboundedSender<Value>, id: String, page: Page, kinds: Arc<Mutex<HashSet<String>>>) {
         let mut events = page.events();
         tokio::spawn(async move {
             let main_frame = page.main_frame_id().await.unwrap_or_default();
@@ -252,6 +286,10 @@ impl Server {
             let mut requests: HashMap<String, (Value, Value)> = HashMap::new();
             while let Some(e) = events.next().await {
                 let (kind, mut body) = match e.method.as_str() {
+                    "Runtime.bindingCalled" | "Runtime.executionContextDestroyed" | "Runtime.executionContextsCleared" => match SocketReport::of(&e) {
+                        Some(r) => ("wsroute", json!({"document": r.document, "message": r.message})),
+                        None => continue,
+                    },
                     "Runtime.consoleAPICalled" => {
                         let frame = e.params["stackTrace"]["callFrames"].get(0);
                         let line = frame.and_then(|f| f["lineNumber"].as_u64()).unwrap_or(0);
@@ -371,13 +409,19 @@ impl Server {
                         "websocket",
                         json!({"action": "socketerror", "requestId": e.params["requestId"], "error": e.params["errorMessage"]}),
                     ),
-                    // Page-side routeWebSocket shim calls the binding; the payload is a JSON string it built.
-                    "Runtime.bindingCalled" if e.params["name"] == "__periscopeWsSend" => {
-                        ("wsroute", json!({"payload": e.params["payload"]}))
-                    }
                     "Page.frameNavigated" => {
                         let f = &e.params["frame"];
                         ("navigation", json!({"frameId": f["id"], "url": f["url"], "main": f.get("parentId").is_none()}))
+                    }
+                    "Page.loadEventFired" => ("load", json!({})),
+                    "Page.domContentEventFired" => ("domcontentloaded", json!({})),
+                    "Page.downloadWillBegin" => (
+                        "download",
+                        json!({"guid": e.params["guid"], "url": e.params["url"], "suggestedFilename": e.params["suggestedFilename"]}),
+                    ),
+                    // One opened with `showOpenFilePicker` has no input to put files on.
+                    "Page.fileChooserOpened" if e.params["backendNodeId"].is_i64() => {
+                        ("filechooser", json!({"node": e.params["backendNodeId"], "multiple": e.params["mode"] == "selectMultiple"}))
                     }
                     "Page.navigatedWithinDocument" => (
                         "navigation",
@@ -420,6 +464,7 @@ impl Server {
                     return;
                 }
             }
+            let _ = out.send(json!({"event": "page.closed", "page": id}));
         });
     }
 
@@ -435,11 +480,73 @@ impl Server {
     }
 
     fn put<T>(&self, prefix: &str, value: T, table: impl FnOnce(&mut Registry) -> &mut HashMap<String, T>) -> String {
-        let mut reg = self.reg.lock().unwrap();
-        reg.next += 1;
-        let id = format!("{prefix}{}", reg.next);
-        table(&mut reg).insert(id.clone(), value);
+        self.reg.lock().unwrap().put(prefix, value, table)
+    }
+
+    /// Gives a page of `context` its id and starts passing its events on.
+    fn enter(reg: &Mutex<Registry>, out: &UnboundedSender<Value>, page: Page, context: &str) -> String {
+        let kinds = Arc::new(Mutex::new(HashSet::new()));
+        let mut reg = reg.lock().unwrap();
+        let id = reg.put("p", page.clone(), |r| &mut r.pages);
+        reg.page_context.insert(id.clone(), context.to_string());
+        reg.listening.insert(id.clone(), kinds.clone());
+        Server::forward(out.clone(), id.clone(), page, kinds);
         id
+    }
+
+    /// Announces every page the context's pages open as `context.page`. The page is held until `page.resume`.
+    async fn announce_popups(&self, id: &str, context: Context) -> Result<()> {
+        if !self.reg.lock().unwrap().announcing.insert(id.to_string()) {
+            return Ok(());
+        }
+        let mut opened = context.ctx.popups().await?;
+        let (reg, out, id) = (self.reg.clone(), self.out.clone(), id.to_string());
+        tokio::spawn(async move {
+            while let Some(popup) = opened.recv().await {
+                let opener = popup.opener.clone();
+                let new = Arc::new(Opened::new(popup, &context));
+                let page = Server::enter(&reg, &out, new.page.clone(), &id);
+                let opener = {
+                    let mut reg = reg.lock().unwrap();
+                    reg.held.insert(page.clone(), new);
+                    reg.pages.iter().find(|(_, p)| p.id() == opener).map(|(id, _)| id.clone())
+                };
+                if out.send(json!({"event": "context.page", "context": id, "page": page, "opener": opener})).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// `handle` for a message inside another one.
+    fn handle_boxed(&self, request: Value) -> Pin<Box<dyn Future<Output = Value> + Send + '_>> {
+        Box::pin(self.handle(request))
+    }
+
+    /// Lets a held page go on once it is set up. The set-up `calls` are sent first, in order, but not waited for:
+    /// some of these pages answer nothing until they run.
+    async fn resume(&self, held: Arc<Opened>, calls: Vec<Value>) -> Result<Value> {
+        let mut calls: Vec<_> = calls.into_iter().map(|c| Some(self.handle_boxed(c))).collect();
+        let mut failed = Vec::new();
+        std::future::poll_fn(|cx| {
+            for slot in &mut calls {
+                if let Some(Poll::Ready(v)) = slot.as_mut().map(|f| f.as_mut().poll(cx)) {
+                    failed.extend(v.get("error").cloned());
+                    *slot = None;
+                }
+            }
+            Poll::Ready(())
+        })
+        .await;
+        let limit = held.page.inner.cfg.timeouts.navigation;
+        held.go(limit, async {
+            for call in calls.into_iter().flatten() {
+                failed.extend(call.await.get("error").cloned());
+            }
+        })
+        .await;
+        Ok(json!({"url": held.page.url().await.unwrap_or_default(), "failed": failed}))
     }
 
     fn browser(&self) -> Result<Browser> {
@@ -512,6 +619,7 @@ impl Server {
                 self.context(p)?.close().await?;
                 let mut reg = self.reg.lock().unwrap();
                 reg.contexts.remove(&cid);
+                reg.announcing.remove(&cid);
                 for st in reg.requests.values_mut() {
                     if st.context.as_deref() == Some(cid.as_str()) {
                         st.context = None;
@@ -551,16 +659,33 @@ impl Server {
             "request.fetch" => self.fetch_request(p).await,
             "page.new" => {
                 let page = self.context(p)?.new_page().await?;
-                let kinds = Arc::new(Mutex::new(HashSet::new()));
-                let id = self.put("p", page.clone(), |r| &mut r.pages);
-                {
-                    let mut reg = self.reg.lock().unwrap();
-                    reg.page_context.insert(id.clone(), text(p, "context")?.to_string());
-                    reg.listening.insert(id.clone(), kinds.clone());
-                }
-                self.forward(id.clone(), page, kinds);
-                Ok(json!({"page": id}))
+                Ok(json!({"page": Server::enter(&self.reg, &self.out, page, text(p, "context")?)}))
             }
+            "context.listen" => {
+                let kind = text(p, "kind")?;
+                match kind {
+                    "page" => self.announce_popups(text(p, "context")?, self.context(p)?).await?,
+                    _ => return Err(Error::invalid(format!("unknown context event \"{kind}\""))),
+                }
+                Ok(json!({}))
+            }
+            "page.resume" => {
+                let id = text(p, "page")?;
+                let held = self.reg.lock().unwrap().held.remove(id).ok_or_else(|| Error::invalid(format!("page \"{id}\" is not held")))?;
+                Box::pin(self.resume(held, typed(p, "calls")?)).await
+            }
+            "download.end" => Ok(match self.context(p)?.downloaded(text(p, "guid")?).await? {
+                Some(path) => json!({"path": path}),
+                None => json!({"failure": "canceled"}),
+            }),
+            "download.cancel" => {
+                self.context(p)?.ctx.cancel_download(text(p, "guid")?).await?;
+                Ok(json!({}))
+            }
+            "filechooser.setFiles" => {
+                FileChooser::new(self.page(p)?, typed(p, "node")?, false).set_files(&input_files(p)?).await.map(|_| json!({}))
+            }
+            "locator.setInputFiles" => self.locator(p)?.set_input_files(&input_files(p)?).await.map(|_| json!({})),
             "page.context" => {
                 let id = text(p, "page")?;
                 let c = self.reg.lock().unwrap().page_context.get(id).cloned();
@@ -581,18 +706,29 @@ impl Server {
                 if !matches!(
                     kind,
                     "console" | "pageerror" | "request" | "route" | "response" | "requestfinished" | "requestfailed" | "websocket" | "wsroute" | "navigation" | "worker"
+                        | "load" | "domcontentloaded" | "download" | "filechooser"
                 ) {
                     return Err(Error::invalid(format!("unknown page event \"{kind}\"")));
+                }
+                // First, because a held page answers the calls below only once it runs, and it can cause events at once.
+                let set = self.reg.lock().unwrap().listening.get(text(p, "page")?).cloned();
+                if let Some(set) = set {
+                    set.lock().unwrap().insert(kind.to_string());
                 }
                 if matches!(kind, "console" | "pageerror") {
                     page.enable_runtime_events().await?;
                 }
+                if kind == "download" {
+                    page.inner.context.accept_downloads().await?;
+                }
+                if kind == "filechooser" {
+                    page.intercept_file_choosers().await?;
+                }
+                if kind == "wsroute" {
+                    page.stand_in_for_sockets().await?;
+                }
                 if kind == "websocket" {
                     page.protocol_call("Network.enable", json!({})).await?;
-                }
-                let set = self.reg.lock().unwrap().listening.get(text(p, "page")?).cloned();
-                if let Some(set) = set {
-                    set.lock().unwrap().insert(kind.to_string());
                 }
                 Ok(json!({}))
             }
@@ -645,6 +781,22 @@ impl Server {
                 let params = p.get("params").cloned().unwrap_or_else(|| json!({}));
                 let v = self.page(p)?.protocol_call(method, params).await?;
                 Ok(json!({"value": v}))
+            }
+            "page.clock" => {
+                let page = self.page(p)?;
+                let steps = crate::clock::checked(typed(p, "steps")?)?;
+                if flag(p, "past") {
+                    page.catch_up_clock(&steps).await?;
+                } else {
+                    for step in steps {
+                        page.step_clock(step).await?;
+                    }
+                }
+                Ok(json!({}))
+            }
+            "page.answerSockets" => {
+                let messages: Vec<Value> = typed(p, "messages")?;
+                self.page(p)?.answer_sockets(typed(p, "document")?, &messages).await.map(|_| json!({}))
             }
             "page.mouseMove" => self.page(p)?.mouse_move(typed(p, "x")?, typed(p, "y")?).await.map(|_| json!({})),
             "page.mouseDown" => self
@@ -845,6 +997,18 @@ impl Server {
         match name {
             "click" => nothing(l.click_with(&click_options(p)?).await),
             "hover" => nothing(l.hover_with(&click_options(p)?).await),
+            "dragTo" => {
+                let at = |key: &str| p.get(key).map(|v| Ok::<_, Error>((typed(v, "x")?, typed(v, "y")?))).transpose();
+                let options = DragOptions {
+                    source_position: at("sourcePosition")?,
+                    target_position: at("targetPosition")?,
+                    steps: if p.get("steps").is_some() { typed(p, "steps")? } else { 1 },
+                    force: flag(p, "force"),
+                    trial: flag(p, "trial"),
+                };
+                let target = self.locator(&json!({"locator": field(p, "target")?}))?;
+                nothing(l.drag_to_with(&target, &options).await)
+            }
             "tap" => nothing(l.tap_with(&click_options(p)?).await),
             "blur" => nothing(l.blur().await),
             "selectText" => nothing(l.select_text().await),

@@ -3,9 +3,13 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { Clock, type ClockStep } from './clock.ts';
+import { Download, FileChooser, inputFiles, waitForEvent, type InputFile } from './events.ts';
+import { WebSocketRoute, socketMatcher } from './sockets.ts';
 import { PeriscopeError, SkipSignal, requireRpc, state } from './state.ts';
 
 const pagesById = new Map<string, Page>();
+const contextsById = new Map<string, Context>();
 let routerInstalled = new WeakSet<object>();
 
 function cookieDomainMatches(domain: string, host: string) {
@@ -81,6 +85,10 @@ export function installEventRouter(rpc: any) {
   routerInstalled.add(rpc);
   rpc.onEvent((msg: any) => {
     if (!msg || !msg.page) return;
+    if (msg.event === 'context.page') {
+      void contextsById.get(msg.context)?._onOpened(msg);
+      return;
+    }
     const page = pagesById.get(msg.page);
     if (!page) return;
     page._onEvent(msg);
@@ -567,9 +575,14 @@ export class Context {
   _pages: Set<Page>;
   _initScripts: Array<{ script: any; arg: any }>;
   _routes: Array<{ pattern: any; handler: Function }>;
+  _socketRoutes: Array<{ matches: (url: string) => boolean; handler: Function }> = [];
   _apiRequest?: APIRequestContext;
   _browser?: Browser;
   _closed = false;
+  _handlers: Map<string, Function[]> = new Map();
+  _clockSteps: ClockStep[] = [];
+  /** One clock for every page of the context, as in Playwright. */
+  readonly clock = new Clock((step) => this._stepClock(step));
   constructor(source: Page | any, contextId: string, defaults: any = {}) {
     if (source && typeof source._rpc === 'function' && source.pageId) {
       this.page = source;
@@ -621,21 +634,83 @@ export class Context {
     page._context = this;
     page._baseURL = this._defaults?.baseURL ?? state.baseURL;
     this._pages.add(page);
+    await this._furnish(page);
+    this._emit('page', page);
+    return page;
+  }
+  pages() { return [...this._pages]; }
+  /** What the context promises every page it has. */
+  async _furnish(page: Page) {
     if (this._defaults && Object.keys(this._defaults).length) await applyPageDefaults(page, this._defaults);
+    if (this._clockSteps.length) await page._rpc().call('page.clock', { page: page.pageId, steps: this._clockSteps, past: true });
     for (const s of this._initScripts) await page.addInitScript(s.script, s.arg);
     for (const rt of this._routes) await page.route(rt.pattern, rt.handler);
-    return page;
+    if (this._socketRoutes.length) await page._routeSockets();
+  }
+  /** A page of this context opened another. It is held, and some held pages answer nothing, so its set-up is collected
+   * and sent along with the call that lets it go on. */
+  async _onOpened(msg: any) {
+    const rpc = this._rpc();
+    const page = new Page(rpc, msg.page, this.contextId);
+    page._context = this;
+    page._baseURL = this._defaults?.baseURL ?? state.baseURL;
+    this._pages.add(page);
+    const calls: any[] = [];
+    const collect = async (method: string, params: any) => { calls.push({ method, params }); return {}; };
+    page._rpcClient = { call: collect, first: collect };
+    try {
+      for (const kind of BASE_EVENTS) page._ensureListen(kind);
+      await this._furnish(page);
+    } finally {
+      page._rpcClient = rpc;
+    }
+    try {
+      const r = await rpc.call('page.resume', { page: msg.page, calls });
+      page._url = String(r.url || page._url);
+      for (const e of r.failed ?? []) process.stderr.write(`periscope: setting up the page opened at ${page._url}: ${e.message}\n`);
+    } catch (e: any) {
+      if (this._closed) return;
+      process.stderr.write(`periscope: a page opened by another page did not go on: ${e.message}\n`);
+    }
+    if (this._closed) return;
+    this._emit('page', page);
+    if (msg.opener) pagesById.get(msg.opener)?._emit('popup', page);
+  }
+  on(event: string, handler: Function) {
+    if (!['page', 'close'].includes(event)) throw new PeriscopeError('unsupported', `context.on: event "${event}" is not supported; "page" and "close" are`);
+    this._handlers.set(event, [...(this._handlers.get(event) ?? []), handler]);
+  }
+  once(event: string, handler: Function) {
+    const wrapped = (arg: any) => {
+      this.off(event, wrapped);
+      return handler(arg);
+    };
+    this.on(event, wrapped);
+  }
+  off(event: string, handler: Function) {
+    this._handlers.set(event, (this._handlers.get(event) ?? []).filter((h) => h !== handler));
+  }
+  _emit(event: string, arg: any) {
+    for (const h of this._handlers.get(event) ?? []) h(arg);
+  }
+  waitForEvent(event: string, optionsOrPredicate?: any): Promise<any> {
+    return waitForEvent(this, 'context.waitForEvent', event, optionsOrPredicate, [this, 'context']);
   }
   async close() {
     if (this._closed) return;
     this._closed = true;
-    for (const page of [...this._pages]) {
-      page._closed = true;
-      pagesById.delete(page.pageId);
-    }
+    const pages = [...this._pages];
+    contextsById.delete(this.contextId);
     this._pages.clear();
     this._browser?._contexts?.delete(this);
+    for (const page of pages) page._ended();
     await this._rpc().call('context.close', { context: this.contextId });
+    this._emit('close', this);
+  }
+  async _stepClock(step: ClockStep) {
+    this._clockSteps.push(step);
+    const open = [...this._pages].filter((page) => !page._closed);
+    await Promise.all(open.map((page) => page._rpc().call('page.clock', { page: page.pageId, steps: [step] })));
   }
   async addInitScript(script: any, arg?: any) {
     this._initScripts.push({ script, arg });
@@ -644,6 +719,10 @@ export class Context {
   async route(pattern: any, handler: Function) {
     this._routes.push({ pattern, handler });
     for (const page of this._pages) if (!page._closed) await page.route(pattern, handler);
+  }
+  async routeWebSocket(url: string | RegExp | ((url: URL) => boolean), handler: (ws: WebSocketRoute) => unknown) {
+    this._socketRoutes.unshift({ matches: socketMatcher(url, this._defaults?.baseURL ?? state.baseURL, globMatcher), handler });
+    for (const page of this._pages) if (!page._closed) await page._routeSockets();
   }
   async unroute(pattern?: any, handler?: Function) {
     this._routes = this._routes.filter((r) => !(pattern === undefined || (r.pattern === pattern && (handler === undefined || r.handler === handler))));
@@ -687,6 +766,9 @@ export class Browser {
     const rpc = this._rpc();
     const r = await rpc.call('context.new', {});
     const ctx = new Context(rpc, r.context, options);
+    installEventRouter(rpc);
+    contextsById.set(r.context, ctx);
+    await rpc.call('context.listen', { context: r.context, kind: 'page' });
     ctx._browser = this;
     this._contexts.add(ctx);
     this._testContexts?.add(ctx);
@@ -769,6 +851,11 @@ export class CDPSession {
   on(_event: string, _handler: Function) {}
   off(_event: string, _handler: Function) {}
   once(_event: string, _handler: Function) {}
+}
+
+/** Text as a string, a binary frame as its bytes. */
+function framePayload(msg: any): string | Buffer {
+  return msg.opcode === 2 ? Buffer.from(msg.payload ?? '', 'base64') : msg.payload ?? '';
 }
 
 export class WebSocket {
@@ -881,6 +968,12 @@ export class Worker {
 
 // ---- Page and Locator --------------------------------------------------------------------------------------------
 
+// What every page reports from the start.
+const BASE_EVENTS = ['console', 'pageerror', 'request', 'navigation', 'worker'];
+// Reported once something listens for it.
+const LAZY_EVENTS = ['response', 'requestfinished', 'requestfailed', 'websocket', 'load', 'domcontentloaded', 'download', 'filechooser'];
+const PAGE_EVENTS = ['console', 'pageerror', 'request', 'framenavigated', 'popup', 'close', ...LAZY_EVENTS];
+
 export class Page {
   pageId: string;
   contextId: string;
@@ -890,6 +983,8 @@ export class Page {
   _handlers: Map<string, Function[]>;
   _routeHandlers: Array<{ pattern: any; handler: Function }>;
   _routeListening: boolean;
+  _socketRoutes: Array<{ matches: (url: string) => boolean; handler: Function }> = [];
+  _routedSockets: Map<string, WebSocketRoute> = new Map();
   _waiters: Array<{ predicate: Function; resolve: Function; reject: Function; timer: any }>;
   _rpcClient: any;
   _listened: Set<string>;
@@ -927,7 +1022,7 @@ export class Page {
 
   static async _create(rpc: any, pageId: string, contextId: string): Promise<Page> {
     const page = new Page(rpc, pageId, contextId);
-    for (const kind of ['console', 'pageerror', 'request', 'navigation', 'worker']) {
+    for (const kind of BASE_EVENTS) {
       await rpc.call('page.listen', { page: pageId, kind });
       page._listened.add(kind);
     }
@@ -947,6 +1042,7 @@ export class Page {
 
   _rpc() { return this._rpcClient; }
   context() { return this._context; }
+  get clock() { return this._context.clock; }
   get request() { return this._context.request; }
   get keyboard() { return this._keyboard; }
   get mouse() { return this._mouse; }
@@ -960,7 +1056,7 @@ export class Page {
   _ensureListen(kind: string) {
     if (this._listened.has(kind)) return;
     this._listened.add(kind);
-    const pending = this._rpc().call('page.listen', { page: this.pageId, kind }).then(() => {});
+    const pending = this._rpc().first('page.listen', { page: this.pageId, kind }).then(() => {});
     this._pendingListens.push(pending);
     void pending.catch(() => {});
   }
@@ -969,7 +1065,25 @@ export class Page {
     const list = this._handlers.get(event) ?? [];
     list.push(handler);
     this._handlers.set(event, list);
-    if (['response', 'requestfinished', 'requestfailed', 'websocket'].includes(event)) this._ensureListen(event);
+    if (LAZY_EVENTS.includes(event)) this._ensureListen(event);
+  }
+
+  waitForEvent(event: string, optionsOrPredicate?: any): Promise<any> {
+    if (!PAGE_EVENTS.includes(event)) return Promise.reject(new PeriscopeError('unsupported', `page.waitForEvent: event "${event}" is not supported; these are: ${PAGE_EVENTS.join(', ')}`));
+    if (this._closed) return Promise.reject(new PeriscopeError('closed', 'page.waitForEvent: the page is closed'));
+    return waitForEvent(this, 'page.waitForEvent', event, optionsOrPredicate, [this, 'page']);
+  }
+
+  isClosed() { return this._closed; }
+
+  /** The page is gone, whoever closed it. */
+  _ended() {
+    if (this._closed) return;
+    this._closed = true;
+    pagesById.delete(this.pageId);
+    this._context?._pages?.delete(this);
+    this._endSockets(null);
+    this._emit('close', this);
   }
 
   once(event: string, handler: Function) {
@@ -994,6 +1108,10 @@ export class Page {
 
   _onEvent(msg: any) {
     const kind = String(msg.event).replace(/^page\./, '');
+    if (kind === 'wsroute') {
+      this._onSocketReport(msg.document, msg.message);
+      return;
+    }
     if (kind === 'route') {
       void this._onRoute(msg);
       return;
@@ -1032,7 +1150,15 @@ export class Page {
       }
       return;
     }
-    if (kind === 'console') {
+    if (kind === 'closed') {
+      this._ended();
+    } else if (kind === 'download') {
+      this._emit(kind, new Download(this, msg));
+    } else if (kind === 'filechooser') {
+      this._emit(kind, new FileChooser(this, msg));
+    } else if (kind === 'load' || kind === 'domcontentloaded') {
+      this._emit(kind, this);
+    } else if (kind === 'console') {
       const location = {
         url: msg.url ?? '',
         lineNumber: Number(msg.lineNumber ?? 0),
@@ -1070,8 +1196,8 @@ export class Page {
       }
       const ws = this._websockets.get(id);
       if (!ws) return;
-      if (msg.action === 'framesent') ws._emit('framesent', { payload: msg.payload ?? '' });
-      else if (msg.action === 'framereceived') ws._emit('framereceived', { payload: msg.payload ?? '' });
+      if (msg.action === 'framesent') ws._emit('framesent', { payload: framePayload(msg) });
+      else if (msg.action === 'framereceived') ws._emit('framereceived', { payload: framePayload(msg) });
       else if (msg.action === 'close') {
         ws._closed = true;
         ws._emit('close');
@@ -1107,6 +1233,47 @@ export class Page {
       if (!patterns.includes(p)) patterns.push(p);
     }
     await this._rpc().call('page.routePatterns', { page: this.pageId, patterns });
+  }
+
+  /** Only for WebSockets created after this. */
+  async routeWebSocket(url: string | RegExp | ((url: URL) => boolean), handler: (ws: WebSocketRoute) => unknown) {
+    this._socketRoutes.unshift({ matches: socketMatcher(url, this._baseURL ?? state.baseURL, globMatcher), handler });
+    await this._routeSockets();
+  }
+
+  async _routeSockets() {
+    if (this._listened.has('wsroute')) return;
+    this._listened.add('wsroute');
+    await this._rpc().first('page.listen', { page: this.pageId, kind: 'wsroute' });
+  }
+
+  _onSocketReport(document: number | null, m: any) {
+    if (m.type === 'gone') {
+      this._endSockets(document);
+      return;
+    }
+    const key = `${document}/${m.socket}`;
+    if (m.type !== 'created') {
+      this._routedSockets.get(key)?._onReport(m);
+      return;
+    }
+    const socket = new WebSocketRoute(this, document!, m);
+    const route = [...this._socketRoutes, ...this._context._socketRoutes].find((r) => r.matches(m.url));
+    if (!route) {
+      void socket._tell('passthrough');
+      return;
+    }
+    this._routedSockets.set(key, socket);
+    void socket._handle(route.handler);
+  }
+
+  /** `null` is every document of the page. */
+  _endSockets(document: number | null) {
+    for (const [key, socket] of this._routedSockets) {
+      if (document !== null && socket._document !== document) continue;
+      this._routedSockets.delete(key);
+      socket._end();
+    }
   }
 
   async unroute(pattern?: any) {
@@ -1297,10 +1464,9 @@ export class Page {
   }
 
   async close() {
-    this._closed = true;
-    pagesById.delete(this.pageId);
-    this._context?._pages?.delete(this);
+    if (this._closed) return;
     await this._rpc().call('page.close', { page: this.pageId });
+    this._ended();
   }
 
   async setViewportSize(viewport: { width: number; height: number }) {
@@ -1359,6 +1525,7 @@ export class Page {
 
   async click(selector: string, opts?: any) { await this.locator(selector).click(opts); }
   async dblclick(selector: string, opts?: any) { await this.locator(selector).dblclick(opts); }
+  async dragAndDrop(source: string, target: string, opts?: any) { await this.locator(source).dragTo(this.locator(target), opts); }
   async hover(selector: string, opts?: any) { await this.locator(selector).hover(opts); }
   async tap(selector: string, opts?: any) { await this.locator(selector).tap(opts); }
   async dispatchEvent(selector: string, type: string, eventInit?: any, opts?: any) {
@@ -1371,6 +1538,7 @@ export class Page {
   async isEditable(selector: string, opts?: any) { return this.locator(selector).isEditable(opts); }
   async fill(selector: string, value: string, opts?: any) { await this.locator(selector).fill(value, opts); }
   async check(selector: string, opts?: any) { await this.locator(selector).check(opts); }
+  async setInputFiles(selector: string, files: InputFile | InputFile[], opts?: any) { await this.locator(selector).setInputFiles(files, opts); }
   async uncheck(selector: string, opts?: any) { await this.locator(selector).uncheck(opts); }
   async inputValue(selector: string, opts?: any) { return this.locator(selector).inputValue(opts); }
   async textContent(selector: string, opts?: any) { return this.locator(selector).textContent(opts); }
@@ -1407,6 +1575,7 @@ export class Page {
   getByTestId(id: string): Locator {
     return new Locator(this, [{ kind: 'testId', id }]);
   }
+  frameLocator(selector: string): FrameLocator { return this.locator(selector).contentFrame(); }
 }
 
 // Playwright reads `timeout: 0` as no limit; a day is longer than any test.
@@ -1474,8 +1643,17 @@ export class Locator {
     return new Locator(this.page, [...this.steps, { kind: 'and', right: other.steps }]);
   }
 
+  frameLocator(selector: string): FrameLocator { return this.locator(selector).contentFrame(); }
+  contentFrame(): FrameLocator { return new FrameLocator(this); }
+
   async click(opts?: any) { await this._act('click', pointerParams(opts), opts); }
   async dblclick(opts?: any) { await this._act('click', { ...pointerParams(opts), clickCount: 2 }, opts); }
+  async dragTo(target: Locator, opts: any = {}) {
+    if (target.page !== this.page) throw new PeriscopeError('invalid', 'locator.dragTo: the target is on another page');
+    const params: any = { target: target._loc };
+    for (const key of ['sourcePosition', 'targetPosition', 'steps', 'force', 'trial']) if (opts[key] !== undefined) params[key] = opts[key];
+    await this._act('dragTo', params, opts);
+  }
   async hover(opts?: any) { await this._act('hover', pointerParams(opts), opts); }
   async tap(opts?: any) { await this._act('tap', pointerParams(opts), opts); }
   async blur(opts?: any) { await this._act('blur', {}, opts); }
@@ -1492,6 +1670,7 @@ export class Locator {
   async type(text: string, opts?: any) { await this._act('type', { text }, opts); }
   async press(key: string, opts?: any) { await this._act('press', { key }, opts); }
   async check(opts?: any) { await this._act('check', {}, opts); }
+  async setInputFiles(files: InputFile | InputFile[], opts?: any) { await this._act('setInputFiles', { files: inputFiles(files) }, opts); }
   async uncheck(opts?: any) { await this._act('uncheck', {}, opts); }
   async setChecked(checked: boolean, opts?: any) { await this._act('setChecked', { checked }, opts); }
   async selectOption(values: any, opts?: any) {
@@ -1579,6 +1758,33 @@ export class Locator {
     const r = await this._act('screenshot', {}, opts);
     return Buffer.from(r.base64 ?? '', 'base64');
   }
+}
+
+// Names an iframe; what it makes is looked up inside that frame, afresh on every attempt.
+export class FrameLocator {
+  _owner: Locator;
+  constructor(owner: Locator) { this._owner = owner; }
+
+  private _in(inner: Locator): Locator {
+    return new Locator(this._owner.page, [...this._owner.steps, { kind: 'frame' }, ...inner.steps]);
+  }
+
+  locator(selector: string | Locator, opts?: any): Locator {
+    const inner = selector instanceof Locator ? (opts ? selector.filter(opts) : selector) : this._owner.page.locator(selector, opts);
+    return this._in(inner);
+  }
+  getByRole(role: string, opts?: any): Locator { return this._in(this._owner.page.getByRole(role, opts)); }
+  getByText(text: any, opts?: any): Locator { return this._in(this._owner.page.getByText(text, opts)); }
+  getByLabel(text: any, opts?: any): Locator { return this._in(this._owner.page.getByLabel(text, opts)); }
+  getByPlaceholder(text: any, opts?: any): Locator { return this._in(this._owner.page.getByPlaceholder(text, opts)); }
+  getByTitle(text: any, opts?: any): Locator { return this._in(this._owner.page.getByTitle(text, opts)); }
+  getByAltText(text: any, opts?: any): Locator { return this._in(this._owner.page.getByAltText(text, opts)); }
+  getByTestId(id: string): Locator { return this._in(this._owner.page.getByTestId(id)); }
+  frameLocator(selector: string): FrameLocator { return this.locator(selector).contentFrame(); }
+  owner(): Locator { return this._owner; }
+  first(): FrameLocator { return this._owner.first().contentFrame(); }
+  last(): FrameLocator { return this._owner.last().contentFrame(); }
+  nth(index: number): FrameLocator { return this._owner.nth(index).contentFrame(); }
 }
 
 // ---- expect ------------------------------------------------------------------------------------------------------

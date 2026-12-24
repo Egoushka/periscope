@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use periscope_driver::{Error as DriverError, WALKER_JS};
 use serde_json::{json, Value};
-use tokio::time::{timeout_at, Instant};
+use tokio::time::{timeout, timeout_at, Instant};
 
 use crate::error::{Error, ErrorKind, Result};
+use crate::frames::Scope;
 use crate::page::Page;
-use crate::steps::Step;
 
 const ENGINE_JS: &str = include_str!("../js/engine.js");
 
@@ -23,16 +23,25 @@ pub(crate) enum Settled {
     Done(Value),
     /// The deadline passed first; what the last attempt saw, if the page could still say.
     TimedOut(Value),
+    /// The child frame the call ran in went away or has to be looked up again.
+    Lost(Value),
 }
 
+/// A cancelled wait answers at once; a document that was replaced never does.
+const ANSWER_AFTER_CANCEL: Duration = Duration::from_secs(1);
+
 /// Errors that mean "the document this call ran in is gone", which a navigation causes on purpose.
-fn context_lost(e: &DriverError) -> bool {
-    const PHRASES: [&str; 5] = [
+pub(crate) fn context_lost(e: &DriverError) -> bool {
+    const PHRASES: [&str; 9] = [
         "context was destroyed",
         "Cannot find context",
         "Cannot find default execution context",
         "navigated or closed",
         "Promise was collected",
+        "Could not find object with given id",
+        "Could not find node with given id",
+        "No node with given id",
+        "Session with given id not found",
     ];
     matches!(e, DriverError::Protocol { message, .. } if PHRASES.iter().any(|p| message.contains(p)))
 }
@@ -42,10 +51,13 @@ impl Page {
         format!("w{}", self.inner.tokens.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
 
-    /// Runs one engine call until it settles or `deadline` passes. `build` makes the expression for a fresh token.
-    /// A call that waits is cancelled by token when the deadline wins, so the page stops watching.
-    pub(crate) async fn call_script(&self, deadline: Instant, waits: bool, build: &(dyn Fn(&str) -> String + Sync)) -> Result<Settled> {
+    /// Runs one engine call in `scope` until it settles or `deadline` passes. `build` makes the expression for a
+    /// fresh token. A call that waits is cancelled by token when the deadline wins, so the page stops watching.
+    /// `slice` bounds one wait in a child frame: past it, and when the frame's document goes, the answer is `Lost`
+    /// and the caller finds the frame again.
+    pub(crate) async fn call_in(&self, scope: &Scope, deadline: Instant, waits: bool, slice: Option<Duration>, build: &(dyn Fn(&str) -> String + Sync)) -> Result<Settled> {
         let slack = self.inner.cfg.timeouts.longest();
+        let frame = scope.frame.as_ref();
         loop {
             let now = Instant::now();
             if now >= deadline {
@@ -54,42 +66,48 @@ impl Page {
             let token = self.token();
             let guarded = format!("(globalThis.{NS} ? {} : null)", build(&token), NS = "__periscopeTest");
             let budget = deadline - now + slack;
-            match timeout_at(deadline, self.inner.page.evaluate_trusted(&guarded, budget)).await {
-                Ok(Ok(Value::Null)) => self.install(budget).await?,
+            let until = slice.map_or(deadline, |s| deadline.min(now + s));
+            let call = self.inner.page.evaluate_trusted_in(frame, &guarded, budget);
+            tokio::pin!(call);
+            match timeout_at(until, &mut call).await {
+                Ok(Ok(Value::Null)) => {
+                    if !self.install(scope, budget).await? && scope.in_frame() {
+                        return Ok(Settled::Lost(Value::Null));
+                    }
+                }
                 Ok(Ok(v)) => return Ok(Settled::Done(v)),
+                Ok(Err(e)) if context_lost(&e) && scope.in_frame() => return Ok(Settled::Lost(Value::Null)),
                 Ok(Err(e)) if context_lost(&e) => tokio::task::yield_now().await,
                 Ok(Err(e)) => return Err(e.into()),
                 Err(_) => {
-                    let last = if waits { self.cancel(&token, slack).await } else { Value::Null };
-                    return Ok(Settled::TimedOut(last));
+                    let last = if waits { self.cancel(scope, &token, slack).await } else { Value::Null };
+                    if until == deadline {
+                        return Ok(Settled::TimedOut(last));
+                    }
+                    // The operation may have run just before the cancel: its answer counts, or it would run twice.
+                    return Ok(match timeout(ANSWER_AFTER_CANCEL, call).await {
+                        Ok(Ok(v)) if !v.is_null() && v["status"] != "cancelled" => Settled::Done(v),
+                        _ => Settled::Lost(last),
+                    });
                 }
             }
         }
     }
 
-    async fn install(&self, budget: Duration) -> Result<()> {
-        match self.inner.page.evaluate_trusted(&self.inner.install, budget).await {
-            Ok(_) => Ok(()),
-            Err(e) if context_lost(&e) => Ok(()),
+    /// Whether the engine is in place; false when the document went away meanwhile.
+    async fn install(&self, scope: &Scope, budget: Duration) -> Result<bool> {
+        match self.inner.page.evaluate_trusted_in(scope.frame.as_ref(), &self.inner.install, budget).await {
+            Ok(_) => Ok(true),
+            Err(e) if context_lost(&e) => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
 
-    async fn cancel(&self, token: &str, budget: Duration) -> Value {
+    async fn cancel(&self, scope: &Scope, token: &str, budget: Duration) -> Value {
         let expr = format!("(globalThis.__periscopeTest ? __periscopeTest.cancel({}) : null)", json!(token));
-        match self.inner.page.evaluate_trusted(&expr, budget).await {
+        match self.inner.page.evaluate_trusted_in(scope.frame.as_ref(), &expr, budget).await {
             Ok(v) => v["last"].clone(),
             Err(_) => Value::Null,
-        }
-    }
-
-    /// An engine call that answers at once.
-    pub(crate) async fn peek(&self, steps: &[Step], what: Value, describe: &str) -> Result<Value> {
-        let deadline = Instant::now() + self.inner.cfg.timeouts.action;
-        let build = |_: &str| format!("__periscopeTest.peek({}, {})", json!(steps), what);
-        match self.call_script(deadline, false, &build).await? {
-            Settled::Done(v) => settle(v, describe),
-            Settled::TimedOut(_) => Err(Error::new(ErrorKind::Timeout, "the page did not answer in time")),
         }
     }
 }

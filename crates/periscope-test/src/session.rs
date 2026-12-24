@@ -203,7 +203,7 @@ impl Page {
     }
 
     pub async fn mouse_move(&self, x: f64, y: f64) -> Result<()> {
-        Ok(self.inner.page.mouse_move(x, y).await?)
+        self.pointer_move(x, y, &[]).await
     }
 
     pub(crate) fn mouse_button(name: &str) -> Result<periscope_driver::MouseButton> {
@@ -216,11 +216,15 @@ impl Page {
     }
 
     pub async fn mouse_down(&self, x: f64, y: f64, button: &str) -> Result<()> {
+        self.press_is_in(None);
         Ok(self.inner.page.mouse_down(x, y, Self::mouse_button(button)?).await?)
     }
 
     pub async fn mouse_up(&self, x: f64, y: f64, button: &str) -> Result<()> {
-        Ok(self.inner.page.mouse_up(x, y, Self::mouse_button(button)?).await?)
+        match Self::mouse_button(button)? {
+            periscope_driver::MouseButton::Left => self.release(x, y).await,
+            other => Ok(self.inner.page.mouse_up(x, y, other).await?),
+        }
     }
 
     /// A PNG of the whole document, not only the viewport.

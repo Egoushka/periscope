@@ -160,9 +160,11 @@ pub enum Step {
     And {
         right: Vec<Step>,
     },
+    /// Goes into the document of the iframe named so far; the steps after it are read there.
+    Frame,
 }
 
-fn chain_describe(steps: &[Step]) -> String {
+pub(crate) fn chain_describe(steps: &[Step]) -> String {
     steps.iter().map(Step::describe).collect::<Vec<_>>().join(".")
 }
 
@@ -205,6 +207,7 @@ impl Step {
             Step::Has { steps, negate: true } => format!("filter({{ hasNot: {} }})", chain_describe(steps)),
             Step::Or { left, right } => format!("{}.or({})", chain_describe(left), chain_describe(right)),
             Step::And { right } => format!("and({})", chain_describe(right)),
+            Step::Frame => "contentFrame()".to_string(),
             Step::Nth { index: 0 } => "first()".to_string(),
             Step::Nth { index: -1 } => "last()".to_string(),
             Step::Nth { index } => format!("nth({index})"),

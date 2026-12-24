@@ -4,8 +4,10 @@ use periscope_driver::MouseButton;
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
+use crate::drag::DragOptions;
 use crate::error::{Error, ErrorKind, Result};
 use crate::expect::wait_assertion;
+use crate::frames::{FrameLocator, Scope};
 use crate::page::{locator_builders, Page};
 use crate::script::{settle, Settled};
 use crate::steps::{RoleOptions, Step, TextMatch, WaitState};
@@ -13,7 +15,7 @@ use crate::steps::{RoleOptions, Step, TextMatch, WaitState};
 /// What an action needs from its element before it acts. Everything starts with the element being attached and
 /// the locator naming exactly one.
 #[derive(Clone, Copy, Default)]
-struct Need {
+pub(crate) struct Need {
     visible: bool,
     stable: bool,
     enabled: bool,
@@ -23,7 +25,7 @@ struct Need {
     scroll: bool,
 }
 
-const READ: Need = Need { visible: false, stable: false, enabled: false, editable: false, hit: false, scroll: false };
+pub(crate) const READ: Need = Need { visible: false, stable: false, enabled: false, editable: false, hit: false, scroll: false };
 const POINTER: Need = Need { visible: true, stable: true, enabled: true, editable: false, hit: true, scroll: true };
 
 /// The options of `click_with`, `hover_with` and `tap_with`. Any of them can be left at its default.
@@ -55,11 +57,17 @@ enum Gesture {
     Hover,
     Press,
     Tap,
+    /// Press and keep holding.
+    Grab,
+    /// Move there in this many steps and let go.
+    Drop(u32),
 }
 
-struct Acted {
+pub(crate) struct Acted {
     point: Option<(f64, f64)>,
     value: Value,
+    /// The frame the element is in.
+    pub(crate) scope: Scope,
 }
 
 /// Names elements on a page and acts on them. It holds the way to find them, not the elements, and looks again on
@@ -125,7 +133,7 @@ impl Locator {
         self.chain(Step::Nth { index })
     }
 
-    fn limit(&self) -> Duration {
+    pub(crate) fn limit(&self) -> Duration {
         self.limit.unwrap_or(self.page.inner.cfg.timeouts.action)
     }
 
@@ -140,35 +148,37 @@ impl Locator {
         )
     }
 
-    fn prefixed(&self, what: &str, e: Error) -> Error {
+    pub(crate) fn prefixed(&self, what: &str, e: Error) -> Error {
         Error::new(e.kind, format!("locator.{what}: {}\nLocator: {}", e.message, self.describe()))
     }
 
     /// Waits until the locator names one element that meets `need`, then runs `op` on it in the same instant.
     async fn act_until(&self, what: &str, deadline: Instant, limit: Duration, need: Need, op: Value) -> Result<Acted> {
-        self.act_at(what, deadline, limit, need, op, Value::Null, false).await
+        self.act_at(what, deadline, limit, need, op, Value::Null, false, &Value::Null).await
     }
 
-    /// `act_until` that also answers the point to press: `position` inside the element, or its centre.
+    /// `act_until` that also answers the point to press: `position` inside the element, or its centre. `before` is
+    /// what an earlier attempt of the same action saw, for a timeout that comes before this one sees anything.
     #[allow(clippy::too_many_arguments)]
-    async fn act_at(&self, what: &str, deadline: Instant, limit: Duration, need: Need, op: Value, position: Value, point: bool) -> Result<Acted> {
+    async fn act_at(&self, what: &str, deadline: Instant, limit: Duration, need: Need, op: Value, position: Value, point: bool, before: &Value) -> Result<Acted> {
         let req = json!({
             "position": position, "point": point,
             "visible": need.visible, "stable": need.stable, "enabled": need.enabled,
             "editable": need.editable, "hit": need.hit, "scroll": need.scroll, "op": op,
         });
-        let build = |t: &str| format!("__periscopeTest.waitAct({}, {}, {})", json!(t), json!(self.steps), req);
-        match self.page.call_script(deadline, true, &build).await? {
-            Settled::TimedOut(last) => Err(self.timed_out(what, limit, &last)),
+        let build = |t: &str, steps: &str| format!("__periscopeTest.waitAct({}, {steps}, {req})", json!(t));
+        let (settled, scope) = self.page.call_steps(&self.steps, deadline, need.scroll, &build).await.map_err(|e| self.prefixed(what, e))?;
+        match settled {
+            Settled::TimedOut(last) | Settled::Lost(last) => Err(self.timed_out(what, limit, if last.is_null() { before } else { &last })),
             Settled::Done(v) => {
                 let v = settle(v, &self.describe()).map_err(|e| self.prefixed(what, e))?;
                 let point = v["point"].as_object().and_then(|p| Some((p.get("x")?.as_f64()?, p.get("y")?.as_f64()?)));
-                Ok(Acted { point, value: v["value"].clone() })
+                Ok(Acted { point, value: v["value"].clone(), scope })
             }
         }
     }
 
-    async fn act(&self, what: &str, need: Need, op: Value) -> Result<Acted> {
+    pub(crate) async fn act(&self, what: &str, need: Need, op: Value) -> Result<Acted> {
         let limit = self.limit();
         self.act_until(what, Instant::now() + limit, limit, need, op).await
     }
@@ -176,24 +186,56 @@ impl Locator {
     /// Moves the pointer onto the element and checks again that nothing covers the spot, because moving can itself
     /// uncover or cover things. Makes the gesture once the point holds.
     async fn aim(&self, what: &str, need: Need, gesture: Gesture, o: &ClickOptions) -> Result<()> {
+        self.aim_by(what, Instant::now() + self.limit(), need, gesture, o).await
+    }
+
+    async fn aim_by(&self, what: &str, deadline: Instant, need: Need, gesture: Gesture, o: &ClickOptions) -> Result<()> {
         let need = if o.force { Need { scroll: true, ..READ } } else { need };
         let position = o.position.map_or(Value::Null, |(x, y)| json!({"x": x, "y": y}));
         let limit = self.limit();
-        let deadline = Instant::now() + limit;
+        let mut centred = false;
+        let mut seen = Value::Null;
         loop {
-            let a = self.act_at(what, deadline, limit, need, Value::Null, position.clone(), true).await?;
+            let a = self.act_at(what, deadline, limit, need, Value::Null, position.clone(), true, &seen).await?;
             let Some((x, y)) = a.point else { return Err(Error::invalid(format!("locator.{what}: the element has no clickable point"))) };
             let page = &self.page.inner.page;
+            let out = self.page.outward(&a.scope, x, y, !o.force).await?;
+            if let Some(why) = out.blocked {
+                if Instant::now() >= deadline {
+                    return Err(self.timed_out(what, limit, &Value::String(why)));
+                }
+                // A frame taller than the window can hold the element in its own view and still show it off screen.
+                if !centred {
+                    centred = true;
+                    self.page.peek(&self.steps, json!({"name": "centre"}), &self.describe()).await?;
+                } else {
+                    tokio::time::sleep(crate::frames::FRAME_PAUSE).await;
+                }
+                seen = Value::String(why);
+                continue;
+            }
+            // Inside the frame, then in the window, where input is sent.
+            let (inner, (x, y)) = ((x, y), (out.x, out.y));
+            // What is dragged often stays under the pointer and covers the target, so there is no second look.
+            if let Gesture::Drop(steps) = gesture {
+                if !o.trial {
+                    self.page.glide(x, y, steps).await?;
+                    self.page.release(x, y).await?;
+                }
+                return Ok(());
+            }
             // A finger has no hover, so a tap must not send mouse events first.
             if gesture != Gesture::Tap {
-                page.mouse_move_with(x, y, &o.modifiers).await?;
+                self.page.pointer_move(x, y, &o.modifiers).await?;
             }
             let reason = if o.force {
                 None
             } else {
-                let seen = self.page.peek(&self.steps, json!({"name": "hit", "x": x, "y": y}), &self.describe()).await?;
-                match (seen["status"].as_str(), &seen["value"]) {
-                    (Some("ok"), v) if v["ok"] == true => None,
+                let (hit, scope) = self.page.peek(&self.steps, json!({"name": "hit", "x": inner.0, "y": inner.1}), &self.describe()).await?;
+                let now = self.page.outward(&scope, inner.0, inner.1, true).await?;
+                let moved = (now.x - x).abs() > 1.0 || (now.y - y).abs() > 1.0;
+                match (hit["status"].as_str(), &hit["value"]) {
+                    (Some("ok"), v) if v["ok"] == true => now.blocked.or(moved.then(|| "the frame is moving".to_string())),
                     (Some("ok"), v) => Some(v["reason"].as_str().unwrap_or("the click point is covered").to_string()),
                     _ => Some("element is gone".to_string()),
                 }
@@ -202,7 +244,11 @@ impl Locator {
                 None => {
                     match gesture {
                         _ if o.trial => {}
-                        Gesture::Hover => {}
+                        Gesture::Hover | Gesture::Drop(_) => {}
+                        Gesture::Grab => {
+                            self.page.press_is_in(a.scope.frame.clone());
+                            page.mouse_down(x, y, o.button).await?
+                        }
                         Gesture::Tap => page.touch_tap_with(x, y, &o.modifiers).await?,
                         Gesture::Press => {
                             page.mouse_click_with_options(x, y, o.button, o.click_count, o.delay.as_millis() as u64, &o.modifiers).await?
@@ -211,7 +257,7 @@ impl Locator {
                     return Ok(());
                 }
                 Some(r) if Instant::now() >= deadline => return Err(self.timed_out(what, limit, &Value::String(r))),
-                Some(_) => {}
+                Some(r) => seen = Value::String(r),
             }
         }
     }
@@ -253,6 +299,24 @@ impl Locator {
 
     pub async fn hover_with(&self, options: &ClickOptions) -> Result<()> {
         self.aim("hover", Need { enabled: false, ..POINTER }, Gesture::Hover, options).await
+    }
+
+    /// Presses on this element, moves to `target` and lets go there. Works for pages that follow the pointer and for
+    /// HTML5 drag and drop.
+    pub async fn drag_to(&self, target: &Locator) -> Result<()> {
+        self.drag_to_with(target, &DragOptions::default()).await
+    }
+
+    pub async fn drag_to_with(&self, target: &Locator, options: &DragOptions) -> Result<()> {
+        if !std::sync::Arc::ptr_eq(&self.page.inner, &target.page.inner) {
+            return Err(Error::invalid("locator.drag_to: the target is on another page"));
+        }
+        let deadline = Instant::now() + self.limit();
+        let target = target.with_timeout(self.limit());
+        let at = |position| ClickOptions { position, force: options.force, trial: options.trial, ..ClickOptions::default() };
+        let need = Need { enabled: false, ..POINTER };
+        self.aim_by("drag_to", deadline, need, Gesture::Grab, &at(options.source_position)).await?;
+        target.aim_by("drag_to", deadline, Need { stable: false, ..need }, Gesture::Drop(options.steps), &at(options.target_position)).await
     }
 
     /// Waits until the element is visible, enabled and editable, then replaces its content with `text`.
@@ -386,28 +450,38 @@ impl Locator {
 
     /// Answers now, without waiting: whether the one matching element is visible. No match is not visible.
     pub async fn is_visible(&self) -> Result<bool> {
-        let v = self.page.peek(&self.steps, json!({"name": "visible"}), &self.describe()).await.map_err(|e| self.prefixed("is_visible", e))?;
+        let (v, _) = self.page.peek(&self.steps, json!({"name": "visible"}), &self.describe()).await.map_err(|e| self.prefixed("is_visible", e))?;
         Ok(v["value"].as_bool().unwrap_or(false))
     }
 
     /// Answers now, without waiting: how many elements match.
     pub async fn count(&self) -> Result<usize> {
-        let v = self.page.peek(&self.steps, json!({"name": "count"}), &self.describe()).await.map_err(|e| self.prefixed("count", e))?;
+        let (v, _) = self.page.peek(&self.steps, json!({"name": "count"}), &self.describe()).await.map_err(|e| self.prefixed("count", e))?;
         Ok(v["value"].as_u64().unwrap_or(0) as usize)
     }
 
     /// Runs a function in the page with the element and `arg` as its arguments, such as `(el, n) => el.id + n`,
     /// after waiting for the element to be attached.
     pub async fn evaluate(&self, function: &str, arg: Option<Value>) -> Result<Value> {
-        self.act("evaluate", READ, json!({"name": "hold"})).await?;
+        let a = self.act("evaluate", READ, json!({"name": "hold"})).await?;
         let expr = format!("({function})(globalThis.__periscopeTest.held, {})", arg.map(|a| a.to_string()).unwrap_or_default());
-        Ok(self.page.inner.page.evaluate_trusted(&expr, self.limit()).await?)
+        Ok(self.page.inner.page.evaluate_trusted_in(a.scope.frame.as_ref(), &expr, self.limit()).await?)
     }
 
     /// The element's box in viewport coordinates, or `None` when it is not shown. Waits for it to be attached.
     pub async fn bounding_box(&self) -> Result<Option<Value>> {
         let a = self.act("bounding_box", READ, json!({"name": "box"})).await?;
-        Ok(if a.value.is_null() { None } else { Some(a.value) })
+        if a.value.is_null() || !a.scope.in_frame() {
+            return Ok(if a.value.is_null() { None } else { Some(a.value) });
+        }
+        self.outward_box(&a.scope, &a.value).await.map(Some)
+    }
+
+    /// A box inside a frame as the window shows it.
+    async fn outward_box(&self, scope: &Scope, inner: &Value) -> Result<Value> {
+        let n = |k: &str| inner[k].as_f64().unwrap_or(0.0);
+        let out = self.page.outward(scope, n("x"), n("y"), false).await?;
+        Ok(json!({"x": out.x, "y": out.y, "width": n("width") * out.scale.0, "height": n("height") * out.scale.1}))
     }
 
     pub async fn scroll_into_view_if_needed(&self) -> Result<()> {
@@ -422,9 +496,20 @@ impl Locator {
     /// Runs a function in the page with the array of every matching element (no strictness, no waiting), such as
     /// `(els, n) => els.length + n`.
     pub async fn evaluate_all(&self, function: &str, arg: Option<Value>) -> Result<Value> {
-        self.page.peek(&self.steps, json!({"name": "holdAll"}), &self.describe()).await.map_err(|e| self.prefixed("evaluate_all", e))?;
-        let expr = format!("({function})(globalThis.__periscopeTest.heldAll, {})", arg.map(|a| a.to_string()).unwrap_or_default());
-        Ok(self.page.inner.page.evaluate_trusted(&expr, self.limit()).await?)
+        let (seen, scope) = self.page.peek(&self.steps, json!({"name": "holdAll"}), &self.describe()).await.map_err(|e| self.prefixed("evaluate_all", e))?;
+        let all = if seen["status"] == "gone" { "[]" } else { "globalThis.__periscopeTest.heldAll" };
+        let expr = format!("({function})({all}, {})", arg.map(|a| a.to_string()).unwrap_or_default());
+        Ok(self.page.inner.page.evaluate_trusted_in(scope.frame.as_ref(), &expr, self.limit()).await?)
+    }
+
+    /// The frame of the iframe this locator names.
+    pub fn content_frame(&self) -> FrameLocator {
+        FrameLocator::new(self.clone())
+    }
+
+    /// The frame of an iframe inside this element.
+    pub fn frame_locator(&self, selector: &str) -> FrameLocator {
+        self.locator(selector).content_frame()
     }
 
     /// Either this locator's matches or `other`'s, both read from the document.
@@ -449,7 +534,19 @@ impl Locator {
     /// A PNG of the element, once it is visible and stable.
     pub async fn screenshot(&self) -> Result<Vec<u8>> {
         let need = Need { visible: true, stable: true, ..READ };
-        let r = self.act("screenshot", need, json!({"name": "rect"})).await?.value;
+        // Within a frame only what the frame shows can be captured, so the element is scrolled into its view first.
+        let framed = self.steps.iter().any(|s| matches!(s, Step::Frame | Step::Or { .. }));
+        let need = Need { scroll: framed, ..need };
+        let a = self.act("screenshot", need, json!({"name": "rect"})).await?;
+        let mut r = a.value;
+        if a.scope.in_frame() {
+            let inner = json!({"x": r["viewX"], "y": r["viewY"], "width": r["width"], "height": r["height"]});
+            r = self.outward_box(&a.scope, &inner).await?;
+            let top = self.page.evaluate("() => [scrollX, scrollY]", None).await?;
+            for (k, i) in [("x", 0), ("y", 1)] {
+                r[k] = json!(r[k].as_f64().unwrap_or(0.0) + top[i].as_f64().unwrap_or(0.0));
+            }
+        }
         let n = |k: &str| r[k].as_f64().unwrap_or(0.0);
         Ok(self.page.inner.page.screenshot_clip(n("x"), n("y"), n("width"), n("height")).await?)
     }

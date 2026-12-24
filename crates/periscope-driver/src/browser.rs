@@ -4,9 +4,11 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use crate::conn::{Conn, CLOSED_EVENT};
+use crate::downloads::Downloads;
 use crate::engine::{Engine, Protocol};
 use crate::error::{Error, Result};
 use crate::page::Page;
+use crate::popups::Popups;
 use crate::types::{ConnectOptions, Cookie, OriginStorage, StorageState};
 
 const STORAGE_JS: &str = include_str!("../js/storage.js");
@@ -37,7 +39,7 @@ pub const ONE_SESSION: &str = "this engine holds one session at a time; use anot
 
 impl Browser {
     pub(crate) fn build(conn: Arc<Conn>, engine: Engine, opts: ConnectOptions, version: String) -> Browser {
-        Browser { inner: Arc::new(BrowserInner { conn, engine, opts, version, pages: Mutex::default(), ctxs: Mutex::default() }) }
+        Browser { inner: Arc::new(BrowserInner { conn, engine, opts, version, pages: Mutex::default(), ctxs: Mutex::default(), popups: Popups::default(), downloads: Downloads::default() }) }
     }
 }
 
@@ -50,6 +52,8 @@ pub(crate) struct BrowserInner {
     pub pages: Mutex<HashMap<String, Page>>,
     /// Browser contexts this handle created.
     pub ctxs: Mutex<HashSet<String>>,
+    pub popups: Popups,
+    pub downloads: Downloads,
 }
 
 #[derive(Clone)]
@@ -59,9 +63,9 @@ pub struct Browser {
 
 #[derive(Clone)]
 pub struct Context {
-    browser: Arc<BrowserInner>,
+    pub(crate) browser: Arc<BrowserInner>,
     /// `None` = the browser's default context.
-    ctx: Option<String>,
+    pub(crate) ctx: Option<String>,
 }
 
 /// Maps the permission names suites use to the Chromium protocol names.
@@ -307,6 +311,7 @@ impl Context {
             let _ = p.close().await;
         }
         self.browser.ctxs.lock().unwrap().remove(c);
+        self.browser.popups.forget(c);
         self.browser.conn.call("Target.disposeBrowserContext", json!({"browserContextId": c}), None).await.map(|_| ())
     }
 

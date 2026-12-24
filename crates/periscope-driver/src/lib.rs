@@ -4,11 +4,13 @@
 mod bidi;
 mod browser;
 mod conn;
+mod downloads;
 mod engine;
 mod error;
 mod http;
 mod input;
 mod page;
+mod popups;
 mod snapshot;
 mod types;
 
@@ -24,8 +26,10 @@ mod tests_cdp_gaps;
 mod tests_test_support;
 
 pub use browser::{connect, connect_with, Browser, Context, ONE_SESSION};
+pub use downloads::DownloadEnd;
 pub use engine::{Engine, Protocol};
 pub use error::{Error, Result};
-pub use page::{NavigationResponse, Page, PageEvent, PageEvents, Screencast, WALKER_JS};
+pub use page::{FrameLookup, FrameRef, NavigationResponse, Page, PageEvent, PageEvents, Screencast, WALKER_JS};
+pub use popups::Popup;
 pub use snapshot::{snapshot_diff, Node, Snapshot};
 pub use types::{ConnectOptions, Cookie, Frame, JsError, LayoutMode, MouseButton, OriginStorage, StorageState};

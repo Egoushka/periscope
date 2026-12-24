@@ -32,8 +32,11 @@ A locator is a page plus a list of steps, resolved afresh on every attempt, so i
 | `locator.locator(css)`, `get_by_*` | narrows inside the parent |
 | `filter_has_text`, `filter_has_text_matching`, `filter_has_not_text` | keeps or drops by text |
 | `first()`, `last()`, `nth(i)` | by position; negative `i` counts from the end |
+| `page.frame_locator(css)`, `locator.frame_locator(css)`, `locator.content_frame()` | a `FrameLocator`: its `locator` and `get_by_*` look inside that iframe |
 
 `get_by_*` with a `&str` matches by part and ignores case (Playwright's default). A `TextMatch` is `exact`, `contains` or `regex(pattern, flags)`, with `ignoring_case()`; a bare `&str` given to an `expect` is an exact match.
+
+A `FrameLocator` has no element of its own. The iframe is found again on every attempt, so a call waits for a frame that is still to come and goes on when the frame loads another document. An absent frame counts as no match: `to_be_hidden` holds and `count()` is 0. Same-origin, `srcdoc`, nested and cross-origin frames work; boxes and pointer input are translated to the top window. `or`, `and` and `filter` take locators of the same frame only.
 
 ## Page, context, browser
 
@@ -48,6 +51,13 @@ A locator is a page plus a list of steps, resolved afresh on every attempt, so i
 | `page.url()` / `title()` | | `String` |
 | `page.evaluate(function, arg)` | the returned promise | JSON value; `function` is source such as `(a) => a.x`; a page error keeps its own message (kind `script`) |
 | `page.screenshot()` | | PNG bytes of the viewport |
+| `page.popups()` / `context.popups()` | | a queue; `next(limit)` waits for a page opened by this page / by any page of the context |
+| `page.downloads()` | | a queue; `next(limit)` gives a `Download`: `url()`, `suggested_filename()`, `path()` and `failure()` (wait for the end), `save_as(path)`, `cancel()` |
+| `page.clock()` | the page to be open | `Clock`; `install`, `set_fixed_time`, `set_system_time`, `run_for`, `fast_forward`, `pause_at`, `resume` set and move the page's dates and timers, also for documents loaded later; an error a callback throws during a move is the move's error |
+| `page.route_web_sockets()` | the page to have the stand-in | `Sockets`; `next(limit)` gives each report of a WebSocket the page makes from then on; `page.answer_sockets(document, &[message])` says what it does |
+| `page.file_choosers()` | | a queue; `next(limit)` gives a `FileChooser`: `is_multiple()`, `set_files(&[InputFile])` |
+
+Make a queue before the click that causes the event. Downloads and file choosers are reported once something asks for them; the files of a context's downloads are deleted when it closes.
 
 ## Locator calls
 
@@ -57,11 +67,13 @@ A locator is a page plus a list of steps, resolved afresh on every attempt, so i
 | `click_with(&ClickOptions)` / `dblclick()` | as `click` | `()`; button, click count, hold delay, position, modifiers; `force` skips the checks, `trial` skips the press |
 | `tap()` | as `click` | `()`; touch events; kind `invalid` unless touch is on (`hasTouch`) |
 | `hover()` | attached, visible, stable, receives events | `()` |
+| `drag_to(&target)` / `drag_to_with(&target, &DragOptions)` | source as `hover`; target visible and not covered | `()`; press, move, release; a page that starts an HTML5 drag gets `dragenter`, `dragover` and `drop`, any other gets pointer and mouse events; source and target position, `steps`, `force`, `trial` |
 | `fill(text)` | attached, visible, stable, enabled, editable | `()`; replaces content; works on inputs, textareas and contenteditable; other elements fail with kind `invalid` |
 | `type_text(text)` | attached, visible, enabled | `()`; one key per letter or digit, inserted text for the rest |
 | `press(key)` | attached, visible, enabled | `()`; `Enter`, `Tab`, `Control+a` and so on |
 | `check()` / `uncheck()` / `set_checked(b)` | as `click` | `()`; clicks only when the state differs |
 | `select_option(&[values])` | attached, visible, enabled, and the options to exist | the selected values; matches value or label |
+| `set_input_files(&[InputFile])` | attached | `()`; an `InputFile` is a path or content with a name and MIME type; the element is a file input or a label of one, hidden or not; an empty list clears it |
 | `text_content()` | attached | `Option<String>` |
 | `inner_text()` | attached | `String` |
 | `get_attribute(name)` | attached | `Option<String>` |
@@ -119,7 +131,7 @@ Timeouts on the wire: `{ "launchMs": n, "navigationMs": n, "actionMs": n, "expec
 
 A `TextMatch` is `{ "kind": "exact" | "contains" | "regex", "value": "...", "ignoreCase": false, "flags": "" }`. Where `expected` is a text, a bare string means exact.
 
-A step is tagged by `kind`: `css {selector}`, `role {role, name?, level?, checked?, disabled?, expanded?, pressed?, selected?, includeHidden?}`, `text {text}`, `label {text}`, `placeholder {text}`, `testId {id}`, `hasText {text, negate?}`, `nth {index}`.
+A step is tagged by `kind`: `css {selector}`, `role {role, name?, level?, checked?, disabled?, expanded?, pressed?, selected?, includeHidden?}`, `text {text}`, `label {text}`, `placeholder {text}`, `testId {id}`, `hasText {text, negate?}`, `nth {index}`, `frame` (the steps after it look inside the iframe the steps before it name).
 
 | Method | Params | Result |
 | --- | --- | --- |
@@ -129,6 +141,10 @@ A step is tagged by `kind`: `css {selector}`, `role {role, name?, level?, checke
 | `context.new` | | `{context}` |
 | `context.grantPermissions` | `context`, `permissions` | `{}` (Playwright names mapped to Chromium permissions) |
 | `context.cookies` / `context.close` | `context` | `{cookies}` / `{}` |
+| `context.listen` | `context`, `kind: "page"` | `{}`; then each page the context's pages open arrives as `{event: "context.page", context, page, opener}` and is held until `page.resume` |
+| `page.resume` | `page`, `calls` (`[{method, params}]`, applied before its first request) | `{url, failed}`; `failed` has the errors of the calls |
+| `download.end` / `download.cancel` | `context`, `guid` | `{path}` or `{failure}` / `{}` |
+| `filechooser.setFiles` | `page`, `node`, `files` | `{}`; a file is `{path}` or `{name, mimeType, base64}` |
 | `request.new` | `context?` | `{request}`; a fresh jar optionally linked to a browser context |
 | `request.fetch` | `request`, `url`, `method?`, `headers?`, `body?`/`bodyBase64?`, `timeoutMs?`, `maxRedirects?` | `{url,status,statusText,ok,headers,bodyBase64,bytes,trace}`; `headers` omits `Set-Cookie`, `trace` is scrubbed request metadata |
 | `request.dispose` | `request` | `{}` |
@@ -147,14 +163,18 @@ A step is tagged by `kind`: `css {selector}`, `role {role, name?, level?, checke
 | `page.setExtraHeaders` | `page`, `headers` | `{}` |
 | `page.setOffline` | `page`, `offline` | `{}` |
 | `page.mouseMove`, `page.mouseDown`, `page.mouseUp`, `page.mouseWheel` | `page`, coordinates/button/deltas | `{}` |
-| `page.listen` | `page`, `kind` (`console`, `pageerror`, `request`, `route`, `response`, `requestfinished`, `requestfailed`) | `{}` |
+| `page.clock` | `page`, `steps`: `{type, at, value?}` with `type` `install`, `setFixedTime`, `setSystemTime`, `runFor`, `fastForward`, `pauseAt`, `resume`, `at` the real time and `value` a time or length, all in milliseconds; `past?`: the steps were taken before this page opened | `{}` |
+| `page.answerSockets` | `page`, `document`, `messages`: `{socket, type}` with `type` `passthrough`, `connect`, `open`, `toPage`/`toServer` (`text` or `base64`), `closePage`/`closeServer` (`code?`, `reason?`) | `{}` |
+| `page.listen` | `page`, `kind` (`console`, `pageerror`, `request`, `route`, `response`, `requestfinished`, `requestfailed`, `websocket`, `wsroute`, `navigation`, `worker`, `load`, `domcontentloaded`, `download`, `filechooser`) | `{}`; a page that is gone sends `page.closed` unasked |
 | `page.routePatterns` / `page.routeAnswer` | `page`, patterns / request answer | `{}` |
 | `locator.create` | `parent` (a page or locator id), `step` | `{locator}` |
 | `locator.describe` | `locator` | `{description}` |
 | `handle.release` | `id` | `{}` |
 | `locator.click`, `hover`, `check`, `uncheck` | `locator`, `timeoutMs?` | `{}` |
+| `locator.dragTo` | `locator`, `target` (a locator), `sourcePosition?`, `targetPosition?`, `steps?`, `force?`, `trial?`, `timeoutMs?` | `{}` |
 | `locator.fill`, `type` | `locator`, `text` | `{}` |
 | `locator.press` | `locator`, `key` | `{}` |
+| `locator.setInputFiles` | `locator`, `files` | `{}` |
 | `locator.setChecked` | `locator`, `checked` | `{}` |
 | `locator.selectOption` | `locator`, `values` | `{values}` |
 | `locator.textContent`, `innerText`, `inputValue`, `isVisible`, `isChecked`, `count` | `locator` | `{value}` |
@@ -172,11 +192,15 @@ A step is tagged by `kind`: `css {selector}`, `role {role, name?, level?, checke
 ## Limits
 
 - Chromium over CDP only. Firefox is not built.
-- No frame or iframe locators.
+- In Rust there are no `Frame` objects; in TypeScript a `Frame` from `page.frames()` has only `url()` and `evaluate()`, and there is no `page.frame(name)`. Use a frame locator. Init scripts do not run in a frame Chromium puts in another process, and `toBeInViewport` in such a frame does not see clipping by the page around it.
 - No list form of `to_have_text` (one element per assertion).
 - An action does not wait for a navigation it started; follow it with an `expect` or `wait_for`.
 - A scroll into view uses one alignment (centre).
-- No `page.routeWebSocket`, `page.clock`, `frameLocator`, `setInputFiles`, `dragTo`, or `waitForEvent` for a popup, download or file chooser.
+- `page.clock` moves the page and the frames of its own origin; a cross-origin frame and workers keep real time. Moves of a page with a paused clock run the page's own callbacks, so an animation frame or timer never comes by itself there; actions and `expect` still wait in real time.
+- `page.routeWebSocket` does not reach a worker's sockets, or a frame Chromium puts in another process. Two behaviours differ from Playwright: `send` on a closing or closed routed socket does nothing, as in a real browser, and an `onClose` handler is not called a second time for the close it answers. An error in a handler is printed and does not fail the test.
+- `page.mouse` cannot start an HTML5 drag inside a cross-origin frame; `drag_to` can.
+- A file chooser opened with `showOpenFilePicker`, or inside a frame Chromium puts in another process, is not reported. `fileChooser.element()` is an error.
+- No `dialog` event: a page's `alert`, `confirm` or `prompt` is not reported.
 - `Page::evaluate` takes the source of a function, not a closure.
 - `Locator::evaluate` on an element removed between the lookup and the call fails with kind `script`.
 - The engine's clipboard is shared, so copy, cut and paste chords are dropped by the driver.
@@ -199,12 +223,16 @@ extensionless relative TypeScript imports the way the suites' bundler/tsconfig d
   slow/step`, `test.describe.configure`, and `devices` presets. `beforeAll`/`afterAll` run
   once per worker for each suite that has tests. `test.use()` sets defaults for live and
   newly created pages; `test.info()` exposes `project.name`, `outputPath()` and `attach()`.
-- `Page`, `Locator`, `Context`, `Request`, `Response`, `Route`, `Dialog`, keyboard, mouse
+- `Page`, `Locator`, `FrameLocator`, `Context`, `Request`, `Response`, `Route`, `Download`, `FileChooser`, keyboard, mouse
   (including `down`/`up` and stepped `move`), screenshots, navigation, `evaluate`,
   `waitForFunction/URL/Response/Request`, `waitForLoadState`, events (`page.on('request'|
-  'response'|'requestfinished'|'requestfailed'|'console'|'pageerror'|'dialog'|
-  'framenavigated'|'load')`), `Response.body/text/json`, `page.route/unroute`,
-  `addInitScript`, `context.cookies`, `context.setOffline`, `context.grantPermissions`
+  'response'|'requestfinished'|'requestfailed'|'console'|'pageerror'|
+  'framenavigated'|'load'|'domcontentloaded'|'popup'|'download'|'filechooser'|'close')`),
+  `page.waitForEvent` for the same events, `context.on`/`waitForEvent('page')`, `setInputFiles`,
+  `dragTo`, `page.dragAndDrop`, `page.routeWebSocket`/`context.routeWebSocket` (glob, RegExp or
+  URL predicate; `connectToServer`), WebSocket `framesent`/`framereceived` (a binary frame is a `Buffer`), `Response.body/text/json`, `page.route/unroute`,
+  `page.clock`/`context.clock` (one clock per context: `install`, `setFixedTime`, `setSystemTime`,
+  `runFor`, `fastForward`, `pauseAt`, `resume`), `addInitScript`, `context.cookies`, `context.setOffline`, `context.grantPermissions`
   (via `newContext({ permissions })`), `context.newPage`, `page.setViewportSize`,
   `emulateMedia`/`setColorScheme`/`setReducedMotion`, `extraHTTPHeaders`, `AxeBuilder`
   (also exported as `@periscope/test/axe`), and legacy element aliases such as
@@ -212,7 +240,8 @@ extensionless relative TypeScript imports the way the suites' bundler/tsconfig d
   `locator.allTextContents/allInnerTexts`.
 - `browser.newContext(options)` honors `viewport`, `deviceScaleFactor`, `isMobile`,
   `hasTouch`, `userAgent`, `screen`, `colorScheme`, `reducedMotion`, `javaScriptEnabled`,
-  `permissions`, `extraHTTPHeaders` and `offline` for each page it creates. Options left out
+  `permissions`, `extraHTTPHeaders` and `offline` for each page it creates and each page those open;
+  a popup gets them, and the context's routes and init scripts, before its first request. Options left out
   come from the config and `test.use()`, as in Playwright. `devices`
   exports `Desktop Chrome`, `Pixel 5`, `Pixel 7` and `iPhone 12` presets.
 - `chromium.launch()` / `chromium.executablePath()` for scripts that use Playwright as a
