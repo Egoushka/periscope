@@ -56,7 +56,7 @@ async function configMode(configPath: string) {
     for (const [k, v] of Object.entries(process.env)) {
       if (v !== undefined && beforeEnv[k] !== v) envDiff[k] = v;
     }
-    const payload = cfg && typeof cfg === 'object' && !Array.isArray(cfg) ? { ...cfg, __periscopeEnv: envDiff } : cfg;
+    const payload = cfg && typeof cfg === 'object' && !Array.isArray(cfg) ? { ...cfg, __periscopeEnv: envDiff, __periscopeGlobalSetup: !!cfg.globalSetup } : cfg;
     process.stdout.write(`${JSON.stringify(payload, configReplacer)}\n`);
     process.exit(0);
   } catch (e: any) {

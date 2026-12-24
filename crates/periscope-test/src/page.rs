@@ -62,6 +62,12 @@ impl Page {
         self.inner.page.id()
     }
 
+    /// How many protocol calls the page's browser was sent so far.
+    #[doc(hidden)]
+    pub fn calls_sent(&self) -> u64 {
+        self.inner.page.calls_sent()
+    }
+
     pub fn has_touch(&self) -> bool {
         self.inner.touch.load(Ordering::SeqCst)
     }

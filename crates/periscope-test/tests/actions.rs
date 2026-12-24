@@ -303,3 +303,23 @@ async fn and_keeps_only_elements_both_locators_match() {
     assert_eq!(both.get_attribute("id").await.unwrap().as_deref(), Some("off"));
     assert_eq!(f.page.locator("button").and(&f.page.locator("input")).count().await.unwrap(), 0);
 }
+
+/// `body` is often taller than the window. Its centre is then far from a point near its top, and scrolling to the centre
+/// put the point out of the window for good.
+#[tokio::test]
+async fn a_click_at_a_position_scrolls_to_the_point_and_not_to_the_element() {
+    let f = Fixture::open(
+        r#"<body style="margin:0;height:5000px" onclick="window.at = [event.pageX, event.pageY]">
+<div id="box" style="position:absolute;top:0;left:400px;width:200px;height:200px;overflow:auto" onclick="event.stopPropagation()">
+<div id="tall" style="height:3000px" onclick="window.inside = event.offsetY">tall</div></div></body>"#,
+    )
+    .await;
+    let limit = Duration::from_secs(5);
+    let body = f.page.locator("body");
+    for y in [300.0, 4800.0, 20.0] {
+        body.with_timeout(limit).click_with(&ClickOptions { position: Some((50.0, y)), ..Default::default() }).await.unwrap();
+        assert_eq!(f.page.evaluate("() => window.at", None).await.unwrap(), json!([50, y as i64]));
+    }
+    f.page.locator("#tall").with_timeout(limit).click_with(&ClickOptions { position: Some((10.0, 2500.0)), ..Default::default() }).await.unwrap();
+    assert_eq!(f.page.evaluate("() => window.inside", None).await.unwrap(), json!(2500));
+}

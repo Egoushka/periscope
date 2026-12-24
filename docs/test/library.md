@@ -355,7 +355,11 @@ page changes (reverses, encodes in base64) is not recognised, and a screenshot s
   URL, reuses it when `reuseExistingServer` is true and the URL answers, and kills the whole
   group on exit so no preview/browser process is left behind.
 - Worker count precedence: `--workers N`, then config `workers`, then `PERISCOPE_WORKERS`, then
-  half the logical cores (1–12, so a 24-core box uses 12 by default).
+  half the logical cores (1–12, so a 24-core box uses 12 by default), at most one per GiB of
+  free memory (file cache counts as free), and half of that when the load is 3 per core or more.
+  Never more workers than there are files to run, or tests with `fullyParallel`.
+- Worker 1 lists the tests and starts running them; the others start side by side and join when
+  ready. Without a `globalSetup` in the config no process starts for it.
 - Spawns up to the worker count Node workers running `ts/src/worker.ts`; each worker spawns one
   `periscope-test serve` child (stdin/stdout JSON lines) that owns the request kernel and
   browser; Chromium starts only when a test or hook uses `page`/`context`. The runner

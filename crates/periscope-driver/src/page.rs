@@ -533,6 +533,12 @@ impl Page {
         self.cdp(method, params).await
     }
 
+    /// How many calls the page's browser was sent so far, by every page of it. For tests that keep an action from
+    /// growing more round trips.
+    pub fn calls_sent(&self) -> u64 {
+        self.inner.browser.conn.calls_sent()
+    }
+
     /// The protocol events of this page's session from now on, with the page's own close as the end of the stream.
     pub fn events(&self) -> PageEvents {
         PageEvents { rx: self.inner.browser.conn.subscribe(), session: self.inner.session.clone() }
