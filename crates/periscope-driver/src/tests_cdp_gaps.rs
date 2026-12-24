@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::testutil::{cdp_handler, start, Reply};
-use crate::{connect, snapshot_diff, Cookie, Engine, Error, OriginStorage, Snapshot, StorageState};
+use crate::{connect, snapshot_diff, Cookie, Engine, Error, FrameLookup, OriginStorage, Snapshot, StorageState};
 
 #[tokio::test]
 async fn screencast_frames_are_acked_and_dropped_when_slow() {
@@ -270,4 +270,30 @@ async fn an_isolated_context_never_falls_back_to_context_less_cookie_calls() {
     assert!(matches!(ctx.set_cookies(&[c]).await, Err(Error::Protocol { .. })));
     assert!(fake.calls_of("Network.getAllCookies").is_empty());
     assert!(fake.calls_of("Network.setCookies").is_empty());
+}
+
+/// Chromium swaps a frame's first empty document for the one it loads whenever that arrives, also between our two calls.
+#[tokio::test]
+async fn a_frame_whose_document_changes_while_it_is_entered_is_not_ready_yet() {
+    let base = cdp_handler(|_| Ok(Value::Null));
+    let resolved = Arc::new(Mutex::new(0));
+    let fake = start(move |c| match c.method.as_str() {
+        "Runtime.evaluate" if c.params["expression"] == "theFrame" => (Reply::ok(json!({"result": {"type": "object", "objectId": "E1"}})), vec![]),
+        "DOM.describeNode" => (Reply::ok(json!({"node": {"nodeName": "IFRAME", "frameId": "F1", "contentDocument": {"backendNodeId": 7}}})), vec![]),
+        "DOM.resolveNode" => {
+            let mut n = resolved.lock().unwrap();
+            *n += 1;
+            match *n {
+                1 => (Reply::Err(-32000, "Node with given id does not belong to the document"), vec![]),
+                _ => (Reply::ok(json!({"object": {"objectId": "D2"}})), vec![]),
+            }
+        }
+        _ => base(c),
+    })
+    .await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let p = b.default_context().new_page().await.unwrap();
+    let limit = Duration::from_secs(20);
+    assert!(matches!(p.enter_frame(None, "theFrame", limit).await, Ok(FrameLookup::NotReady)));
+    assert!(matches!(p.enter_frame(None, "theFrame", limit).await, Ok(FrameLookup::Entered(_))));
 }

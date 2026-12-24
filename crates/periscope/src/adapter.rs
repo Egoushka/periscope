@@ -222,7 +222,10 @@ impl PageDriver for DriverPage {
         self.page.take_blocked()
     }
     async fn close(&self) -> DriverResult<()> {
-        if let Some(c) = self.cast.lock().await.take() {
+        // Never wait for this lock: `next_frame` holds it until a frame comes, and a still page sends none. A viewer
+        // that holds it lets go when it is told that the session closed.
+        let cast = self.cast.try_lock().ok().and_then(|mut c| c.take());
+        if let Some(c) = cast {
             c.stop().await;
         }
         let closed = self.page.close().await;

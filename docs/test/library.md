@@ -137,6 +137,9 @@ A step is tagged by `kind`: `css {selector}`, `role {role, name?, level?, checke
 | --- | --- | --- |
 | `browser.launch` | `timeouts`, `testIdAttribute?`, `bin?`, `args?` | `{version}` |
 | `browser.connect` | `endpoint`, `timeouts`, `testIdAttribute?` | `{version}` |
+| `trace.start` | `dir`, `trace?`, `screenshot?`, `attempt?`, `test: {file, title, project}` | `{file, screenshot: {passed, failed}}`; `file` is null when this attempt is not recorded |
+| `trace.attach` | `name`, `contentType`, `base64` or `omitted` | `{}` |
+| `trace.stop` | `status`, `error?`, `timedOut?` | `{file}`; null when it was not kept |
 | `browser.close` | | `{}` |
 | `context.new` | | `{context}` |
 | `context.grantPermissions` | `context`, `permissions` | `{}` (Playwright names mapped to Chromium permissions) |
@@ -260,13 +263,68 @@ extensionless relative TypeScript imports the way the suites' bundler/tsconfig d
   and context/page creation happen only when a test body or hook asks for those fixtures.
   A test timeout rejects the body and closes its context and request handle. Hooks run in
   Playwright order (`beforeEach`, `test`, `afterEach`).
-- When trace is enabled (`test.use({ trace })`, config `use.trace`, or config `trace`, including
-  `retain-on-failure`), request events are written as JSON lines to
-  `test-results/<sanitized-file>-<index>/trace.jsonl` (or under `outputDir`): `{type:"request",
-  method, url, status, durationMs, bytes, tokens, fromCache}`. `url` is audit-scrubbed
-  (origin and redacted path, no query/fragment secrets) and `tokens` is the bytes/4 estimate;
-  headers and bodies are never written. Trace events are also included on the worker result
-  and passed through by the JSON reporter.
+- `testInfo.attach(name, {path | body, contentType?})` lists the file in `testInfo.attachments` and copies it
+  into the trace.
+- Each `request.fetch` adds `{type:"request", method, url, status, durationMs, bytes, tokens, fromCache}` to
+  `trace` on the worker's result, which the JSON reporter passes on. `url` is scrubbed; `tokens` is bytes/4.
+
+## Traces
+
+`trace` and `screenshot` are read from `test.use`, a project's `use`, the config's `use`, or the config itself.
+Each is a name or an object with a `mode`. An unknown value, `true` included, ends the run with exit code 2 before
+any test starts; in `test.use` it fails the test.
+
+| `trace` | Records | Keeps |
+|---|---|---|
+| `off` | nothing | |
+| `on` | every attempt | always |
+| `retain-on-failure` | every attempt | a failed attempt |
+| `on-first-retry` | the first retry | always |
+| `on-all-retries` | every retry | always |
+| `retain-on-first-failure` | the first attempt | when it failed |
+| `retain-on-failure-and-retries` | every attempt | a failed attempt, and every retry |
+
+`screenshot` is `off`, `on`, `only-on-failure` or `on-first-failure`: a PNG of each open page at the end of the test,
+as `test-failed-N.png` or `test-finished-N.png`.
+
+Files go to `<outputDir>/<file>-<index>[-<project>][-retry<N>]/`. A trace is `trace.jsonl`, readable by its owner
+only. An attempt first removes what an earlier run left there under these names. A trace that is not kept is deleted
+with the directories made for it.
+
+`periscope-test trace check <file>` prints a summary and says whether the trace is whole. Exit code 0: whole. 1: cut,
+changed, of another version, or without the failing action, its two screenshots or its requests. 2: no such file.
+
+### Format, version 1
+
+One JSON object a line, written as the test runs. `at` is milliseconds since the start.
+
+| `type` | Fields |
+|---|---|
+| `trace` (first line) | `format: "periscope-trace"`, `version`, `test: {file, title, project}`, `attempt`, `mode`, `startedAt` |
+| `begin` | `action` (its number), `method`, `page`, `target`, `params` |
+| `end` | `action`, `durationMs`, `ok`, `error?: {kind, message}`; `unfinished: true` when the test ended first |
+| `request` | `source` (`page` or `api`), `method`, `url`, `resource`, `status`, `durationMs`, `bytes`, `failure?`, `route?` (`fulfilled`, `aborted`, `continued`) |
+| `console`, `pageerror` | `page`, `level`, `text` |
+| `attachment` | `name`, `contentType`, and `text`, `base64` or `omitted` with the reason (over 5 MB, or it holds a secret) |
+| `screenshot` | `action`, `when` (`before`, `after`), `jpeg`, or `missing` with the reason |
+| `end-of-trace` (last line) | `status`, `error`, `failingAction` or `reason`, counts of `lines`, `actions`, `requests` and `dropped`, `sha256` |
+
+- The failing action is the one whose error failed the test, or the one still running when its time ran out. When a
+  plain assertion or a client-side wait such as `waitForResponse` failed, there is none: `reason` says so, and the
+  trace has one screenshot, of the end.
+- `route: "continued"` also covers a request that a handler was asked about and did not match.
+- A worker killed in the middle of a test leaves the trace up to its last step, without screenshots and without a
+  last line. The result's error names the file, or says that there is none.
+- The hash finds damage and edits. It is not a signature.
+- After 20,000 events the rest are counted in `dropped`, and `check` refuses the trace.
+- Before each action the recorder takes a screenshot and keeps it in memory, which slows the test. A page that does
+  not draw within 3 s is not asked again.
+
+What is never written: page script and its arguments, request and response headers and bodies, and typed text (only
+its length). Addresses go through `safety::redact_url`, also inside messages. Values seen in `Cookie`, `Set-Cookie` and
+`Authorization`, and text typed into a password or one-time-code field, are replaced by `[redacted]` in every text,
+attachments too. Limits: a cookie value under 6 characters is hidden only together with its name, a secret that the
+page changes (reverses, encodes in base64) is not recognised, and a screenshot shows what the page shows.
 
 ## Runner: `periscope-test run`
 
@@ -289,15 +347,13 @@ extensionless relative TypeScript imports the way the suites' bundler/tsconfig d
   asks each worker for its test list, then dispatches tests across the pool, applies
   `retries`, and reports in list format or the JSON shape `{durationMs, passed, failed,
   skipped, results:[{file, project, title, titlePath, status, durationMs, error, trace?,
-  traceFile?}]}`.
+  traceFile?, screenshots?}]}`.
   Positional filters are case-insensitive substrings matched against the full title path.
 - Exit code is `0` when no test failed, `1` when tests failed, `2` for usage/setup errors.
   `--reporter json` writes only JSON to stdout (progress goes to stderr).
 - `PERISCOPE_TEST_PACKAGE` overrides the `ts/` package location; `NODE` overrides the Node
   binary.
-- `trace` config/use enables request trace files (`trace.jsonl` with scrubbed URLs and token
-  counts); suite screenshots, actions and full trace format (T4) remain future work.
-- Limits today: no full trace format/checker (T4), no sharding, no JUnit, no `--project`
+- Limits today: no trace viewer, no sharding, no JUnit, no `--project`
   filter, no `--grep` flag (use a title substring positional filter), and `--last-failed`/UI
   mode are not built.
 
@@ -326,3 +382,16 @@ extensionless relative TypeScript imports the way the suites' bundler/tsconfig d
 Node 22.18 or 23.6 and later: earlier versions do not run a TypeScript spec without a flag.
 
 `npm test` in `ts/` needs a built runner (`cargo build -p periscope-test`, or `PERISCOPE_TEST_BIN`) and Linux: it reads `/proc` to check that no process outlives a run.
+
+## Suites Periscope runs on itself
+
+- `ts/test/workers.test.ts`: at every worker count from 1 to 4 (or the core count, if lower), all workers write cookies, web storage, IndexedDB, caches and a service worker on one origin at the same moment, and each sees only its own. Each also listens on its own port, `base + testInfo.parallelIndex`. Two runs that share a context or a port on purpose must fail. `PERISCOPE_WORKER_COUNTS=24 npm test` picks other counts.
+- `ui/e2e/`: the web UI against the real control plane and one Chromium: sign-in, the session list, the new session form, the live view, take over and hand back. CI job `test-ui`. On your machine, from the repo root:
+
+```sh
+(cd ts && npm ci) && (cd ui && npm ci && npm run build)
+cargo build -p periscope-test -p periscope
+target/debug/periscope-test run --config ui/e2e/periscope.config.ts
+```
+
+Which of our other browser scripts could move to Periscope Test: [adoption.md](adoption.md).

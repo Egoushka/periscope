@@ -47,6 +47,22 @@ fn content(name: &str, bytes: &[u8]) -> InputFile {
     InputFile::Content { name: name.into(), mime_type: "text/plain".into(), bytes: bytes.to_vec() }
 }
 
+/// The browser lists a directory after it has answered the call that sets it.
+#[tokio::test]
+async fn a_directory_is_on_the_input_when_the_call_returns() {
+    let f = Fixture::open(FORM).await;
+    let d = Dir::new("many");
+    for i in 0..400 {
+        d.file(&format!("{i}.txt"), "x");
+    }
+    f.page.locator("#dir").set_input_files(&[InputFile::Path(d.0.clone())]).await.unwrap();
+    assert_eq!(f.page.evaluate("() => document.getElementById('dir').files.length", None).await.unwrap(), json!(400));
+
+    let empty = Dir::new("empty");
+    f.page.locator("#dir").set_input_files(&[InputFile::Path(empty.0.clone())]).await.unwrap();
+    assert_eq!(f.page.evaluate("() => document.getElementById('dir').files.length", None).await.unwrap(), json!(0));
+}
+
 #[tokio::test]
 async fn files_are_set_from_paths_and_from_content() {
     let f = Fixture::open(FORM).await;

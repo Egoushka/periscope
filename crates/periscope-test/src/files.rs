@@ -30,6 +30,8 @@ const SET: &str = "function(files) {
   this.dispatchEvent(new Event('change', { bubbles: true }));
 }";
 
+const CHANGED: &str = "function() { return new Promise((done) => this.addEventListener('change', () => done(), { once: true })); }";
+
 impl Page {
     /// Puts `files` on the input that `object` refers to, as if a person had chosen them.
     async fn put_files(&self, frame: Option<&FrameRef>, object: &str, files: &[InputFile]) -> Result<()> {
@@ -77,7 +79,15 @@ impl Page {
             on(SET, json!([{"value": contents}])).await?;
         } else {
             // The browser reads the files itself and tells the page (`input`, `change`).
-            page.protocol_call_in(frame, "DOM.setFileInputFiles", json!({"objectId": object, "files": paths})).await?;
+            let set = page.protocol_call_in(frame, "DOM.setFileInputFiles", json!({"objectId": object, "files": paths}));
+            if directory {
+                // The browser lists a directory after it has answered: the files are there once `change` fires. The
+                // listener's call is sent first, so it cannot miss the event.
+                let changed = page.protocol_call_in(frame, "Runtime.callFunctionOn", json!({"functionDeclaration": CHANGED, "objectId": object, "awaitPromise": true}));
+                tokio::try_join!(biased; changed, set)?;
+            } else {
+                set.await?;
+            }
         }
         Ok(())
     }
