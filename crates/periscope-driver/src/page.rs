@@ -907,7 +907,7 @@ impl Page {
     }
 
     /// Navigates back one history entry and waits for the load, returning the new URL. `None` when there is
-    /// no entry to go back to (Playwright's `goBack` resolves null then).
+    /// no entry to go back to (the TypeScript `goBack` resolves null then).
     pub async fn go_back(&self) -> Result<Option<String>> {
         self.history_go(-1).await
     }

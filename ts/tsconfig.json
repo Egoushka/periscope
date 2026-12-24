@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": ["es2024", "dom", "dom.iterable"],
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "types": ["node"],
+    "strict": true,
+    "noImplicitOverride": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "paths": {
+      "@periscope/test": ["./src/index.ts"],
+      "@playwright/test": ["./src/index.ts"],
+      "@axe-core/playwright": ["./src/axe.ts"]
+    }
+  },
+  "include": ["src", "test"]
+}

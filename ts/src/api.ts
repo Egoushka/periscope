@@ -314,8 +314,9 @@ export class APIRequestContext {
     if (!this._requestId) {
       const params: any = {};
       if (this._contextId) params.context = this._contextId;
-      const r = await this._rpc.call('request.new', params);
+      const r: { request: string } = await this._rpc.call('request.new', params);
       this._requestId = r.request;
+      return r.request;
     }
     return this._requestId;
   }
@@ -1427,7 +1428,7 @@ export class Locator {
     this.steps = steps;
   }
 
-  private get _loc() {
+  get _loc() {
     return { page: this.page.pageId, steps: this.steps };
   }
 
@@ -1901,7 +1902,7 @@ function pollMatchers(fn: Function, negated: boolean, options?: any) {
     for (;;) {
       try {
         const value = await fn();
-        const m = genericMatchers(value, negated);
+        const m: Record<string, (...args: any[]) => void> = genericMatchers(value, negated);
         m[name](...args);
         return;
       } catch (e) {
