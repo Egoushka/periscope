@@ -32,8 +32,9 @@ impl Default for Downloads {
 /// Limits on what one session's pages may leave on the engine's disk.
 pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 pub const MAX_FILES: usize = 20;
-/// Downloads whose end was not seen yet, over all sessions of the browser.
-const MAX_PENDING: usize = 1000;
+pub const MAX_ALL_BYTES: u64 = 200 * 1024 * 1024;
+/// Downloads running at once over all sessions of the browser: the event of a starting one does not say whose it is.
+pub const MAX_RUNNING: usize = 5;
 const MAX_NAME_CHARS: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +79,7 @@ impl Context {
         let (found, dir, weak) = (files.clone(), dir.to_path_buf(), Arc::downgrade(&self.browser));
         let task = tokio::spawn(async move {
             let mut names: HashMap<String, String> = HashMap::new();
+            let mut kept = 0.0;
             loop {
                 let ev = match rx.recv().await {
                     Ok(ev) if ev.method == CLOSED_EVENT => break,
@@ -89,7 +91,9 @@ impl Context {
                 let Some(guid) = ev.params["guid"].as_str().map(String::from) else { continue };
                 match ev.method.as_str() {
                     "Browser.downloadWillBegin" => {
-                        if names.len() < MAX_PENDING {
+                        if names.len() >= MAX_RUNNING {
+                            cancel(&browser, &ctx, &guid).await;
+                        } else {
                             names.insert(guid, ev.params["suggestedFilename"].as_str().unwrap_or("").chars().take(MAX_NAME_CHARS).collect());
                         }
                     }
@@ -99,10 +103,11 @@ impl Context {
                             // The event names no context, but the file lies in the folder only this context writes to.
                             let ours = ev.params["filePath"].as_str().is_some_and(|f| Path::new(f) == dir.join(&guid));
                             if ours {
+                                kept += ev.params["receivedBytes"].as_f64().unwrap_or(0.0);
                                 let full = {
                                     let mut f = found.lock().unwrap();
                                     f.push(QuarantinedFile { guid, name });
-                                    f.len() >= MAX_FILES
+                                    f.len() >= MAX_FILES || kept >= MAX_ALL_BYTES as f64
                                 };
                                 if full {
                                     let _ = deny(&browser, &ctx).await;
@@ -116,7 +121,7 @@ impl Context {
                             let over = ["receivedBytes", "totalBytes"].iter().any(|k| ev.params[*k].as_f64().unwrap_or(0.0) > MAX_FILE_BYTES as f64);
                             // Whose download it is cannot be told yet, and no session may pass the limit.
                             if over {
-                                let _ = browser.conn.call("Browser.cancelDownload", json!({"guid": guid, "browserContextId": ctx}), None).await;
+                                cancel(&browser, &ctx, &guid).await;
                             }
                         }
                     },
@@ -154,6 +159,11 @@ impl Context {
         let p = json!({"guid": guid, "browserContextId": self.ctx});
         self.browser.conn.call("Browser.cancelDownload", p, None).await.map(|_| ())
     }
+}
+
+/// Works only for a download of `ctx`; the browser refuses it for any other, whose own quarantine then does it.
+async fn cancel(browser: &BrowserInner, ctx: &str, guid: &str) {
+    let _ = browser.conn.call("Browser.cancelDownload", json!({"guid": guid, "browserContextId": ctx}), None).await;
 }
 
 async fn deny(browser: &BrowserInner, ctx: &str) -> Result<()> {

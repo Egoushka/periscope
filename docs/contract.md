@@ -33,7 +33,7 @@ Proxy and cookie callers are always Owner, and every non-GET request and WebSock
 
 ## MCP: `/mcp` Streamable HTTP; tools exactly as in the spec. Every tool except session_open takes `session`. Action results carry a snapshot diff by default; `snapshot(session, full?)`; `screenshot` only on request, downscaled. Page text is wrapped in `<untrusted-page-content>`.
 
-Tools: `session_open`, `navigate`, `snapshot`, `click`, `type`, `select`, `fill_form`, `screenshot`, `wait_for`, `tabs`, `back`, `handoff`, `session_close`, `request`, `search`.
+Tools: `session_open`, `navigate`, `snapshot`, `click`, `type`, `select`, `fill_form`, `screenshot`, `wait_for`, `tabs`, `downloads`, `back`, `handoff`, `session_close`, `request`, `search`.
 
 ## Request kernel (`request` tool)
 - Params: `session`; `url` (absolute http/https, no user info); `method?` (HTTP token, default `GET`); `headers?` (object; caller may not set `Host`, `Cookie`, `Authorization`, `Proxy-Authorization`, `Set-Cookie`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `Trailer`, `TE`, `Keep-Alive` or `Proxy-Connection`); `body?` (text); `auth?` (credential reference id); `mode?` (`http` default, `auto`, `render`); `extract?` (`auto` default, `text`, `html`, `json`, `links`, `feed`, `select:<field path>`); `timeout_ms?` (positive, clamped to server limit); `max_body?` (positive, clamped to server limit); `max_redirects?` (clamped to server limit). Unknown mode/extract/method, bad header and invalid URL are named errors. `mode: "http"` never renders; `mode: "auto"` tries HTTP first and escalates a successful `GET` marked `needsRender` (JS shell: `<noscript>`, empty root or script-only body) or `needsPerson` (status 401/403, password/card/one-time-code field or captcha marker) to the session's page; `mode: "render"` renders directly. Explicit `render` requires a browser engine (`render mode is not available on the HTTP request kernel` on the fetch tier or any engine without a renderer) and a plain `GET` without caller headers, body or auth reference (`render mode supports only GET requests without caller headers, body or auth references`); `auto` with those options or on the fetch tier returns the HTTP resource unrendered.
@@ -86,9 +86,9 @@ A session records the token tier that opened it. The Agent tier may touch (MCP t
 - Every successful MCP tool result except `session_close` ends with one extra text block: `tokens: ~N (estimate, bytes/4); page total: ~M`. N is an estimate, not a tokenizer count: UTF-8 bytes of the result's text (image: base64 length) divided by 4, rounded up, excluding that line. M is the running sum for the session's current page URL; navigating to a different URL restarts it. The REST snapshot reports the same as `tokens` and `pageTokens`.
 
 ## Domain policy and predicate hand-back
-- `session_open(allow?, deny?)`: host lists (exact `bank.example`, or `*.example` for subdomains only; it does not match the apex). Deny beats allow. Enforced on every request (redirects and subresources included) by the driver's request filter, not only on `navigate`. No lists means no change.
+- `session_open(allow?, deny?)`: host lists (exact `bank.example`, or `*.example` for subdomains only; it does not match the apex). Deny beats allow. Held at the engine's exit proxy, by an address that serves this session only (see Session proxy); the driver's request filter still runs in front of it and names the blocked host. No lists means no change.
 - A refused request fails with `BlockedByClient`; the next `navigate`/view result starts with a note naming the blocked hosts, and the audit trail gets a `blocked_request` entry.
-- The fetch tier cannot enforce a policy, so opening or escalating with a policy fails closed (open refused; escalation refused). Engines whose page driver has no filter (BiDi/Firefox) are `Unsupported`, so open fails closed too.
+- The fetch tier cannot enforce a policy, so opening or escalating with a policy fails closed (open refused; escalation refused). So do Firefox and Lightpanda, whose proxy cannot tell the session of every connection: a pinned open is refused before the engine is connected, `auto` passes over them, and a session with lists is never escalated or taken over onto Firefox. Without lists both open as before.
 - `handoff(done_when?: {url_matches?, text_contains?})`: while the person has the session, the call re-checks the page; when it holds, control returns to the agent without a hand-back click (audited as `done_when`, result says "Control returned to you because the page condition was met"). `url_matches` is a regex, validated at call time (bad regex is an error). `text_contains` is skipped on blocked or sensitive pages.
 - Unverified live: the real CDP `Fetch.requestPaused` path is covered only by the driver's cdp-gaps test against a fake endpoint.
 
@@ -101,7 +101,7 @@ No agent-supplied or page-initiated request may reach a non-public address or a 
 - Real engines: `navigate` refuses other schemes (file, chrome, about except about:blank, data, javascript, view-source), non-public IP literals, and names that resolve to non-public addresses, before the driver is called. Where the CDP Fetch filter is installed (Chromium family), it now always runs, so page-initiated requests to non-public IP literals and engine service names are denied by default.
 - Gap: Firefox (BiDi) has no request filter, so only the navigate-time check applies; redirects and subrequests of a Firefox page are not checked. Engines also resolve names themselves, so a hostname that resolves to a private address only on a later lookup, or in a subrequest, is not caught (the filter sees names, not addresses).
 - Local development and tests only: `PERISCOPE_ALLOW_PRIVATE_HOSTS` is a comma list of `host[:port]` exempt from these rules. Default empty.
-- The page filter refuses `localhost`, `*.localhost`, loopback literals in every notation, and the engine service names; on Chromium-family engines it does not see WebSocket upgrades, and Firefox has no page filter (the egress proxy closes both).
+- The page filter refuses `localhost`, `*.localhost`, loopback literals in every notation, and the engine service names; on Chromium-family engines it does not see WebSocket upgrades, and Firefox has no page filter (the exit proxy refuses the addresses in both cases).
 
 ## Exit proxy
 
@@ -113,6 +113,38 @@ No agent-supplied or page-initiated request may reach a non-public address or a 
 - `PERISCOPE_EGRESS=off` disables the proxy and starts engines unproxied, with a warning in the log; it is refused (exit 2) unless `PERISCOPE_ENGINE_INSECURE=1` is also set. Allow-list entries take `host`, `host:port`, `[v6]`, `[v6]:port` or a bare IPv6 address.
 - Scope: TCP only; UDP does not pass an HTTP proxy, so each engine is told not to send any: Chromium `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` and `--disable-quic`, Firefox prefs `media.peerconnection.enabled=false`, `network.http.http3.enable=false`, `network.dns.disablePrefetch=true`, `network.trr.mode=5`; moli and lightpanda have no WebRTC or QUIC and no such switch. `NO_PROXY`/`no_proxy` are set empty in every engine's environment. Compose cannot filter UDP by destination: blocking private ranges for the engine networks needs host firewall rules.
 - Load: the proxy keeps accepting after an accept error (backs off, retries), closes new connections past a cap of a quarter of the process's file-descriptor limit (two descriptors per tunnel), and drops a dial or a request head that takes longer than its timeout (defaults 10 s and 15 s). moli and lightpanda take `--http-proxy` (checked on the pinned binaries); whether each sends every connection through it is proven only by the real-engine tests.
+
+## Session proxy
+
+A session with `allow` or `deny` lists gets an exit proxy address of its own; every rule above still applies to it, and the lists can only refuse more.
+
+- `POST /session` on :9223 (engine token; a request with an `Origin` is refused) takes lines of `allow HOST` and `deny HOST`; one line that cannot be read refuses the whole request. The answer stays open. Its first line is `{proxy, probe, quarantine, key}`; `proved` follows when the probe name is asked for through that proxy. When the connection ends, for any reason, the address stops answering, open tunnels are cut and the quarantine folder is deleted. An address (`127.64.0.0/10`) is never reused while the process lives.
+- The control plane creates the browser context with that `proxyServer`, then loads the probe in a throwaway page before any profile is imported. If the proxy did not see it, the session is refused: an engine that ignores the setting cannot run with the lists silently off.
+- No lease means no session when there are lists.
+
+| Engine | `allow`/`deny` | What is held, measured by `periscope-e2e` `shield` |
+| --- | --- | --- |
+| chromium | enforced | fetch, XHR, images, scripts, styles, frames, redirects, WebSocket, EventSource, beacons, workers (WebSockets in them too), popups |
+| moli | enforced | the same, for the features it has |
+| lightpanda | refused | 1.0.7 honours a per-context proxy for requests but sends WebSockets through the engine-wide proxy, which cannot tell the session |
+| firefox | refused | one proxy for the whole browser |
+| fetch | refused | no browser network |
+
+Not held, on any engine:
+
+- Inside a TLS tunnel the proxy sees the host and port that were asked for, not the content. A server on an allowed host that forwards elsewhere (domain fronting, an open relay) is not detected.
+- An allowed site can itself pass data on; the lists limit where a page connects, not what it says there.
+- The proxy is a setting of the engine, not a network rule around it: code that took over the engine process could connect directly.
+- Without lists a page reaches any public host, as before.
+- Chromium resolves no names itself (`--host-resolver-rules` maps all but `127.*` to nothing), so a DNS prefetch cannot carry data out. The flag is checked by a unit test, not by watching DNS on a real engine.
+
+## Downloads
+
+- Chromium only. Each session's downloads go to its own folder on the engine's scratch (mode 0700, `noexec` tmpfs in the shipped compose file), named by the browser's id for them. Nothing opens them. They are deleted when the session closes. Other engines, and a session whose engine gives no lease, keep refusing downloads.
+- Limits: a download over 100 MB is cancelled once the browser reports the size; after 20 finished files or 200 MB in total the session refuses more; at most 5 downloads run at once per engine, all sessions together, because the browser does not say whose a starting download is. The scratch is a tmpfs, so these bytes are memory: about 700 MB for one session at worst.
+- The agent's `downloads` tool gives name (wrapped as untrusted), size and SHA-256. Once a person has driven the session it gives the count only.
+- `GET /api/sessions/{id}/downloads` and `/downloads/{file}` are for a person signed in from a browser: any bearer token gets 403, the owner's included. A file is always sent as an `application/octet-stream` attachment, and each fetch is in the audit trail. Someone who holds the owner token can still sign in with it, so give agents the agent token.
+- Links to other programs: only http, https, ws, wss, about, data and blob addresses pass the page policy, so `mailto:`, `tel:` and app links are refused.
 
 ## Engine boundary
 
@@ -143,7 +175,7 @@ Closing or evicting a session also drops its stored snapshot, request cache, in-
 - Every URL in the action log, in a notification or in an error stored as an outcome is cut to scheme, host, port and path (`handoff::scrub_urls`); queries and fragments are never kept.
 - After a hand-off for a card or password, the page content is withheld from the agent and a screenshot returns no image.
 - The action log directory is mode 0700 and its files 0600; profile files and their directory likewise, and profile contents are age-encrypted.
-- New browser contexts deny geolocation, camera, microphone, notifications, clipboard access and downloads. The copy, cut and paste key chords (Ctrl or Cmd with C, X or V, Ctrl+Insert, Shift+Insert, Shift+Delete, and the Copy, Cut and Paste keys) are dropped before they reach the engine, from the live view and from any agent call: the engine has one clipboard for every session on it, so what one person copied could be pasted by another.
+- New browser contexts deny geolocation, camera, microphone, notifications, clipboard access and, outside the quarantine, downloads. The copy, cut and paste key chords (Ctrl or Cmd with C, X or V, Ctrl+Insert, Shift+Insert, Shift+Delete, and the Copy, Cut and Paste keys) are dropped before they reach the engine, from the live view and from any agent call: the engine has one clipboard for every session on it, so what one person copied could be pasted by another.
 - Typed text is sent only when the element the agent named itself holds focus; otherwise nothing is sent and the call is refused. An isolated session never reads or writes cookies through a call that carries no session context.
 - While the person drives or a hand-off is pending, an Agent-tier caller gets no snapshot, screenshot or action log, on REST as on MCP; the session view it sees carries origin and path only, never a query string.
 - Error text returned to a caller or written to the action log carries no typed or chosen value and no internal address or resolved IP.

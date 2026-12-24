@@ -95,7 +95,7 @@ To run real browsers and the live view, use Docker Compose (`chromium`, `firefox
 - **Saved profiles.** The owner can save a session's cookies and storage, encrypted with an age key
   (`PERISCOPE_PROFILE_KEY`), and start later sessions from it.
 - **Limits on what an agent can reach.** `read` sessions cannot type or submit; `allow` and `deny` host lists are
-  enforced on every request on the browser engines; addresses that are not public are refused
+  enforced on every connection on Chromium and moli and refused elsewhere; addresses that are not public are refused
   ([Safety rules](docs/guide/safety.md)).
 
 ## Measured
@@ -116,7 +116,7 @@ What is not measured yet:
 - It does not give an agent your passwords or card numbers. Password, card, and one-time-code fields are refused for the agent; the agent calls `handoff` instead.
 - It does not publish a port or handle TLS (the encryption used by HTTPS). Put a reverse proxy in front of the control plane.
 - It does not block private networks for UDP (a network protocol used by some real-time browser features). Compose cannot filter UDP by destination; use host firewall rules.
-- The `fetch` tier runs no scripts and cannot enforce `allow`/`deny` host lists. Use a browser engine when a page needs scripts or host policy.
+- The `fetch` tier runs no scripts. `allow`/`deny` host lists are enforced on `chromium` and `moli`; `firefox`, `lightpanda` and `fetch` refuse a session that has them.
 - It is not a hosted service. You run it yourself.
 - Firefox has no request filter, so only the check at navigation time applies to it; page-initiated requests are not filtered the same way as on Chromium-family engines ([Safety rules](docs/guide/safety.md)).
 

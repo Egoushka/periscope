@@ -17,7 +17,7 @@ pub async fn connect_with(endpoint: &str, engine: Engine, opts: ConnectOptions) 
 
 ## Types
 
-- `Browser` (Clone): `engine()`, `protocol()`, `version()`, `default_context()`, `new_context().await`, `disconnect().await`.
+- `Browser` (Clone): `engine()`, `protocol()`, `version()`, `default_context()`, `new_context().await`, `new_context_through(proxy).await` (an exit proxy of its own; `Unsupported` over BiDi), `disconnect().await`.
 - `Context` (Clone): `id()`, `isolated()` (false when the engine has no isolated contexts and the default one is shared), `new_page`, `pages`, `cookies`, `set_cookies(&[Cookie])`, `storage_export() -> StorageState`, `storage_import(&StorageState)`, `close`.
 - `StorageState { cookies: Vec<Cookie>, origins: Vec<OriginStorage{origin, local_storage: Vec<(k,v)>, indexed_db: Value}> }`, serde (camelCase). Cookies come from CDP `Storage.getCookies` / BiDi `storage.getCookies` (fallback `Network.getCookies` through a page where `Storage` is missing); local storage and IndexedDB through `evaluate` on every http(s) origin open in the context. Import opens a temporary page on `<origin>/robots.txt` per origin.
 - `Page` (Clone):

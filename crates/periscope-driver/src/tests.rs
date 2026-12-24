@@ -53,7 +53,7 @@ async fn a_context_gets_its_own_proxy_or_none_at_all() {
 
 #[tokio::test]
 async fn the_quarantine_keeps_its_own_files_only_and_holds_its_limits() {
-    use crate::downloads::{MAX_FILES, MAX_FILE_BYTES};
+    use crate::downloads::{MAX_ALL_BYTES, MAX_FILES, MAX_FILE_BYTES, MAX_RUNNING};
     let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
     let b = connect(&fake.http, Engine::Chromium).await.unwrap();
     let c = b.new_context().await.unwrap();
@@ -73,6 +73,10 @@ async fn the_quarantine_keeps_its_own_files_only_and_holds_its_limits() {
 
     begin("big");
     progress(json!({"guid": "big", "state": "inProgress", "receivedBytes": MAX_FILE_BYTES + 1, "totalBytes": 0}));
+    progress(json!({"guid": "big", "state": "canceled"}));
+    (0..MAX_RUNNING).for_each(|i| begin(&format!("run{i}")));
+    begin("one-too-many");
+    (0..MAX_RUNNING).for_each(|i| progress(json!({"guid": format!("run{i}"), "state": "canceled"})));
     begin("other");
     progress(json!({"guid": "other", "state": "completed", "filePath": "/q/two/other"}));
     begin("nopath");
@@ -89,9 +93,17 @@ async fn the_quarantine_keeps_its_own_files_only_and_holds_its_limits() {
     let files = q.files();
     assert_eq!(files.len(), MAX_FILES);
     assert_eq!((files[0].guid.as_str(), files[0].name.as_str()), ("g0", "g0.txt"));
-    let cancelled = fake.calls_of("Browser.cancelDownload");
-    assert_eq!(cancelled.len(), 1);
-    assert_eq!(cancelled[0].params["guid"], "big");
+    let cancelled: Vec<Value> = fake.calls_of("Browser.cancelDownload").iter().map(|c| c.params["guid"].clone()).collect();
+    assert_eq!(cancelled, ["big", "one-too-many"]);
+
+    let two = c.quarantine_downloads(std::path::Path::new("/q/two")).await.unwrap();
+    let before = denies();
+    begin("heavy");
+    progress(json!({"guid": "heavy", "state": "completed", "filePath": "/q/two/heavy", "receivedBytes": MAX_ALL_BYTES}));
+    let calls = fake.calls.clone();
+    let denied = move || calls.lock().unwrap().iter().filter(|c| c.method == "Browser.setDownloadBehavior" && c.params["behavior"] == "deny").count();
+    assert!(eventually(Box::new(move || denied() > before)).await, "the total is not bounded");
+    assert_eq!(two.files().len(), 1);
 }
 
 #[tokio::test]
