@@ -48,6 +48,9 @@ fn v6_forbidden(a: Ipv6Addr) -> bool {
         || (s[0] & 0xffc0) == 0xfe80
         || (s[0] & 0xffc0) == 0xfec0
         || (s[0] == 0x2001 && s[1] == 0x0db8)
+        // Local-use NAT64 (RFC 8215) and Teredo: the network's own translator or relay picks the IPv4 address reached.
+        || s[..3] == [0x64, 0xff9b, 1]
+        || (s[0] == 0x2001 && s[1] == 0)
 }
 
 /// Names that never leave this host's trust zone: single labels (sibling service names), the reserved
@@ -204,6 +207,12 @@ mod tests {
             ("NAT64 of a private address", "64:ff9b::a9fe:a9fe", true),
             ("6to4 of a private address", "2002:a00:1::", true), // control plane
             ("6to4 of loopback", "2002:7f00:1::1", true),        // control plane
+            ("local-use NAT64 of metadata", "64:ff9b:1::a9fe:a9fe", true), // both
+            ("local-use NAT64, last address", "64:ff9b:1:ffff:ffff:ffff:ffff:ffff", true), // both
+            ("Teredo", "2001::1", true),                                  // both
+            ("Teredo, last address", "2001:0:ffff:ffff:ffff:ffff:ffff:ffff", true), // both
+            ("next to local-use NAT64", "64:ff9b:2::1", false),
+            ("next to Teredo", "2001:1::1", false),
             ("public v4", "1.1.1.1", false),
             ("next to carrier NAT", "100.128.0.1", false),
             ("public v6", "2606:4700:4700::1111", false),
