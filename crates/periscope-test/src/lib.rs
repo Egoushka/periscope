@@ -22,6 +22,7 @@ mod script;
 mod session;
 mod sockets;
 mod steps;
+pub mod trace;
 
 pub use browser::{Browser, Context};
 pub use clock::Clock;

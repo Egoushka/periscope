@@ -52,3 +52,8 @@ fn sockets() {
 fn clock() {
     run("clock");
 }
+
+#[test]
+fn routing() {
+    run("routing");
+}

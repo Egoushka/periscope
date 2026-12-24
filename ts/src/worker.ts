@@ -2,8 +2,8 @@
 // through a per-worker `periscope-test serve` process, and reports results as JSON lines.
 
 import { readFileSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname, extname, resolve } from 'node:path';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
 import { installResolveHooks } from './hooks.ts';
@@ -163,23 +163,30 @@ function fixtureNeeds(test: any, cfg: WorkerConfig): { browser: boolean; page: b
   return { browser, page, context, request };
 }
 
-function traceEnabled(setting: any): boolean {
-  if (setting === true) return true;
-  const s = String(setting ?? '').toLowerCase();
-  return s === 'on' || s === 'all' || s === 'retain-on-failure' || s === 'on-first-retry';
-}
+const contentTypes: Record<string, string> = {
+  '.css': 'text/css', '.csv': 'text/csv', '.gif': 'image/gif', '.html': 'text/html', '.jpeg': 'image/jpeg', '.jpg': 'image/jpeg', '.js': 'text/javascript',
+  '.json': 'application/json', '.log': 'text/plain', '.md': 'text/markdown', '.pdf': 'application/pdf', '.png': 'image/png', '.svg': 'image/svg+xml',
+  '.txt': 'text/plain', '.webm': 'video/webm', '.webp': 'image/webp', '.xml': 'application/xml', '.zip': 'application/zip',
+};
 
-function traceRetained(setting: any, status: string, attempt = 0): boolean {
-  if (!traceEnabled(setting)) return false;
-  const s = String(setting ?? '').toLowerCase();
-  if (s === 'retain-on-failure') return status === 'failed';
-  if (s === 'on-first-retry') return attempt > 0;
-  return true;
-}
+// The trace holds a copy of an attachment up to this size, the limit `serve` has too.
+const attachmentLimit = 5 * 1024 * 1024;
 
-function tracePath(outDir: string, test: any): string {
-  const file = String(test.file ?? 'test').replace(/[^a-zA-Z0-9._-]+/g, '_');
-  return resolve(outDir, `${file}-${test.index ?? 0}`, 'trace.jsonl');
+/** `testInfo.attach`: lists the attachment and hands its content to `record`. */
+async function attach(info: any, record: (params: any) => Promise<unknown>, name: string, options: { path?: string; body?: string | Buffer; contentType?: string } = {}) {
+  const { path, body } = options;
+  if ((path === undefined) === (body === undefined)) throw new Error('testInfo.attach: exactly one of "path" and "body" must be given');
+  const contentType = options.contentType
+    ?? (path !== undefined ? contentTypes[extname(path).toLowerCase()] ?? 'application/octet-stream' : typeof body === 'string' ? 'text/plain' : 'application/octet-stream');
+  let bytes: Buffer | undefined;
+  let omitted: string | undefined;
+  if (path !== undefined) {
+    const { size } = await stat(path);
+    if (size > attachmentLimit) omitted = `${size} bytes is over the limit of ${attachmentLimit}`;
+    else bytes = await readFile(path);
+  } else bytes = Buffer.from(body as any);
+  info.attachments.push({ name, contentType, ...(path !== undefined ? { path: resolve(path) } : { body: bytes }) });
+  await record({ name, contentType, ...(bytes ? { base64: bytes.toString('base64') } : { omitted }) });
 }
 
 async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: string) {
@@ -257,7 +264,7 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
     }));
   }
 
-  async function runOne(testId: string, projectUse: any = {}, projectName = '') {
+  async function runOne(testId: string, projectUse: any = {}, projectName = '', attempt = 0) {
     const test = registry.tests.find((t) => t.id === testId);
     if (!test) {
       emit({ type: 'result', test: testId, status: 'failed', error: `unknown test ${testId}`, durationMs: 0 });
@@ -298,8 +305,13 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
     const outputDir = testCfg.outputDir ?? cfg.outputDir ?? 'test-results';
     const outputBase = resolve(
       outputDir,
-      `${String(test.file ?? 'test').replace(/[^a-zA-Z0-9._-]+/g, '_')}-${test.index ?? 0}`,
+      `${String(test.file ?? 'test').replace(/^\.\//, '').replace(/[^a-zA-Z0-9._-]+/g, '_')}-${test.index ?? 0}`,
     );
+    // Its own directory for each project and attempt, so that none overwrites another's.
+    const artifactDir = `${outputBase}${projectName ? `-${projectName.replace(/[^a-zA-Z0-9._-]+/g, '_')}` : ''}${attempt ? `-retry${attempt}` : ''}`;
+    let traceFile: string | undefined;
+    let shots = { passed: false, failed: false };
+    const screenshots: string[] = [];
     const testInfo: any = {
       title: test.title,
       titlePath: test.titlePath,
@@ -326,7 +338,9 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
       timeout: timeoutMs,
       snapshotDir: testCfg.snapshotDir ?? 'test-results',
       outputPath: (name = '') => resolve(outputBase, name),
-      attach: async () => {},
+      attach: (name: string, options?: any) => attach(testInfo, async (params) => {
+        if (traceFile) await rpcClient.call('trace.attach', params).catch(() => {});
+      }, name, options),
     };
     const setTestTimeout = (ms: number) => {
       timeoutMs = Math.max(1, Number(ms) || baseTimeout);
@@ -347,6 +361,20 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
     };
 
     try {
+      const settings = { trace: testCfg.trace ?? cfg.trace, screenshot: testCfg.screenshot ?? cfg.screenshot };
+      if (Object.values(settings).some((v) => v && v !== 'off')) {
+        const recording = await rpcClient.call('trace.start', {
+          ...settings,
+          attempt,
+          dir: artifactDir,
+          test: { file: test.file, title: test.title, project: projectName },
+        });
+        shots = recording.screenshot;
+        if (recording.file) {
+          traceFile = recording.file;
+          emit({ type: 'trace', file: traceFile });
+        }
+      }
       let hookFixtures: any = { baseURL: testCfg.baseURL, browserName: 'chromium' };
       if (needed.browser) {
         browserObj = await ensureBrowser();
@@ -442,6 +470,24 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
       if (timer) clearTimeout(timer);
       state.currentTest = null;
       state.traceSink = undefined;
+      const bounded = (work: Promise<any>, ms: number) => Promise.race([work, new Promise<undefined>((r) => setTimeout(r, ms))]);
+      if (traceFile) {
+        const kept = await bounded(rpcClient.call('trace.stop', { status, error, timedOut }).catch((e: any) => ({ error: errorText(e) })), 15000);
+        if (kept && !kept.error) traceFile = kept.file ?? undefined;
+        else process.stderr.write(`the trace was not finished: ${kept?.error ?? 'no answer in 15000 ms'}\n`);
+      }
+      if (status !== 'skipped' && (status === 'failed' ? shots.failed : shots.passed)) {
+        const open = [...(browserObj?._testContexts ?? [])].flatMap((c) => c.pages()).filter((p: any) => !p._closed);
+        for (const p of open) {
+          const path = join(artifactDir, `test-${status === 'failed' ? 'failed' : 'finished'}-${screenshots.length + 1}.png`);
+          const png = await bounded(p.screenshot().catch(() => undefined), 5000);
+          if (!png) continue;
+          await mkdir(artifactDir, { recursive: true });
+          await writeFile(path, png);
+          screenshots.push(path);
+          testInfo.attachments.push({ name: 'screenshot', contentType: 'image/png', path });
+        }
+      }
       if (apiRequest) {
         const disposing = apiRequest.dispose().catch(() => {});
         await Promise.race([disposing, new Promise((r) => setTimeout(r, 1500))]);
@@ -468,19 +514,6 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
       }
     }
 
-    const traceSetting = (testCfg as any).trace ?? (cfg as any).trace;
-    let traceFile: string | undefined;
-    if (traceEvents.length > 0 && traceRetained(traceSetting, status, 0)) {
-      const outDir = (testCfg as any).outputDir ?? (cfg as any).outputDir ?? 'test-results';
-      traceFile = tracePath(outDir, test);
-      try {
-        await mkdir(dirname(traceFile), { recursive: true });
-        await writeFile(traceFile, `${traceEvents.map((e) => JSON.stringify(e)).join('\n')}\n`);
-      } catch {
-        traceFile = undefined;
-      }
-    }
-
     emit({
       type: 'result',
       test: test.id,
@@ -490,6 +523,7 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
       skipMessage,
       ...(traceEvents.length ? { trace: traceEvents } : {}),
       ...(traceFile ? { traceFile } : {}),
+      ...(screenshots.length ? { screenshots } : {}),
     });
   }
 
@@ -509,7 +543,7 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
         if (cmd.cmd === 'list') {
           emit({ type: 'tests', tests: await listTests() });
         } else if (cmd.cmd === 'run') {
-          await runOne(cmd.test, cmd.use ?? {}, cmd.project ?? '');
+          await runOne(cmd.test, cmd.use ?? {}, cmd.project ?? '', cmd.attempt ?? 0);
         } else if (cmd.cmd === 'exit') {
           await leaveSuites(new Set(), {
             ...(browserFixture ? { browser: browserFixture } : {}),
