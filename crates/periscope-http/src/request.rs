@@ -1362,12 +1362,27 @@ fn default_cookie_path(path: &str) -> String {
     }
 }
 
+/// Whether a browser takes a prefixed cookie from this address: https, or this machine.
+fn is_trustworthy(url: &Url) -> bool {
+    url.scheme() == "https"
+        || match url.host() {
+            Some(url::Host::Domain(d)) => d == "localhost" || d.ends_with(".localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        }
+}
+
 /// Parse one `Set-Cookie` value in the context of the URL that answered. Values that are not
 /// valid cookies, or whose domain does not match the answer host, are ignored.
 ///
 /// A `Domain` widens the cookie to that domain and its subdomains, as in a browser, unless it is a public suffix
 /// (`com`, `co.uk`, `github.io`): then the cookie is refused, or stays with the host when the host is that suffix.
-/// Addresses and single-label hosts have no wider domain. The list is compiled in, so it is as old as the build.
+/// Addresses and single-label hosts have no wider domain. The list is compiled in, so it is as old as the
+/// `psl` version in `Cargo.lock`.
+///
+/// A name that starts with `__Host-` or `__Secure-`, in any case, is a promise about how the cookie was set; a cookie
+/// that breaks it is refused.
 pub fn parse_set_cookie_header(raw: &str, request_url: &Url) -> Option<Cookie> {
     let valid = |s: &str| {
         !s.bytes()
@@ -1387,6 +1402,7 @@ pub fn parse_set_cookie_header(raw: &str, request_url: &Url) -> Option<Cookie> {
         .trim_end_matches('.')
         .to_ascii_lowercase();
     let mut domain = host.clone();
+    let mut has_domain = false;
     let mut path: Option<String> = None;
     let mut expires: Option<f64> = None;
     let mut max_age: Option<i64> = None;
@@ -1404,6 +1420,7 @@ pub fn parse_set_cookie_header(raw: &str, request_url: &Url) -> Option<Cookie> {
         };
         match key.as_str() {
             "domain" => {
+                has_domain = true;
                 let d = val
                     .trim_start_matches('.')
                     .trim_end_matches('.')
@@ -1443,6 +1460,14 @@ pub fn parse_set_cookie_header(raw: &str, request_url: &Url) -> Option<Cookie> {
             }
             _ => {}
         }
+    }
+    let prefix = name.to_ascii_lowercase();
+    let host_only = prefix.starts_with("__host-");
+    if (host_only || prefix.starts_with("__secure-")) && !(secure && is_trustworthy(request_url)) {
+        return None;
+    }
+    if host_only && (has_domain || path.as_deref() != Some("/")) {
+        return None;
     }
     let now = util::unix_now() as f64;
     if let Some(seconds) = max_age {
@@ -3269,6 +3294,35 @@ mod tests {
         }
         let url = Url::parse("https://api.x.test/x").unwrap();
         assert_eq!(parse_set_cookie_header("s=1", &url).unwrap().domain, "api.x.test");
+    }
+
+    #[test]
+    fn a_cookie_that_breaks_the_promise_of_its_name_prefix_is_refused() {
+        for (from, cookie, kept) in [
+            ("https://api.x.test/a/b", "__Host-s=1; Secure; Path=/", true),
+            ("https://api.x.test/a/b", "__hOST-s=1; path=/; secure; HttpOnly", true),
+            ("https://api.x.test/a/b", "__Host-s=1; Path=/", false),
+            ("https://api.x.test/a/b", "__host-s=1; Path=/", false),
+            ("https://api.x.test/a/b", "__Host-s=1; Secure; Path=/a", false),
+            ("https://api.x.test/", "__Host-s=1; Secure", false),
+            ("https://api.x.test/", "__Host-s=1; Secure; Path=/; Domain=x.test", false),
+            ("https://api.x.test/", "__HOST-s=1; Secure; Path=/; Domain=api.x.test", false),
+            ("https://github.io/", "__Host-s=1; Secure; Path=/; Domain=github.io", false),
+            ("https://api.x.test/", "__Secure-s=1; Secure; Domain=x.test; Path=/a", true),
+            ("https://api.x.test/", "__Secure-s=1", false),
+            ("https://api.x.test/", "__sECURE-s=1; Domain=x.test", false),
+            // An answer over plain http can be forged on the way; this machine's own cannot.
+            ("http://api.x.test/", "__Secure-s=1; Secure; Domain=x.test", false),
+            ("http://api.x.test/", "__Host-s=1; Secure; Path=/", false),
+            ("http://localhost:3000/", "__Host-s=1; Secure; Path=/", true),
+            ("http://127.0.0.1:3000/", "__Secure-s=1; Secure", true),
+            // Only the whole prefix counts.
+            ("https://api.x.test/", "__Hosts=1", true),
+            ("https://api.x.test/", "x__Secure-s=1", true),
+        ] {
+            let got = parse_set_cookie_header(cookie, &Url::parse(from).unwrap());
+            assert_eq!(got.is_some(), kept, "{from} sets {cookie}");
+        }
     }
 
     #[tokio::test]
