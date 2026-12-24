@@ -70,18 +70,7 @@ pub struct RenderedPage {
     pub headers: Vec<(String, String)>,
 }
 
-/// Client input on the live socket (contract: click|move|down|up|key|text|scroll).
-#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
-pub struct InputEvent {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub x: Option<f64>,
-    pub y: Option<f64>,
-    pub key: Option<String>,
-    pub text: Option<String>,
-    pub dx: Option<f64>,
-    pub dy: Option<f64>,
-}
+pub use periscope_core::wire::InputEvent;
 
 /// One engine connection that can hold several isolated contexts.
 #[async_trait]

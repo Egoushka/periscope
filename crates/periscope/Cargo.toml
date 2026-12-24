@@ -13,6 +13,7 @@ name = "periscope"
 path = "src/main.rs"
 
 [dependencies]
+periscope-core = { path = "../periscope-core" }
 periscope-driver = { path = "../periscope-driver" }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "tracing", "ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs", "signal", "io-util"] }

@@ -1,18 +1,10 @@
 //! Pure session-driver state machine plus the "withheld pages" rule for card and password hand-offs.
 use std::collections::HashSet;
 
-use serde::Serialize;
 use url::Url;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum State {
-    Starting,
-    Agent,
-    Human,
-    NeedsYou,
-    Closed,
-}
+/// Who drives the session, as the live socket and the session list say it.
+pub use periscope_core::wire::TabState as State;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("cannot {action} while the session is {state:?}")]

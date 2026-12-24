@@ -1,0 +1,62 @@
+# `xcodegen generate` makes Periscope.xcodeproj from this; the project file is not kept in git.
+name: Periscope
+options:
+  bundleIdPrefix: dev.egoushka
+  deploymentTarget: { macOS: '14.0' }
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: '5.0'
+    MARKETING_VERSION: '0.1.0'
+    CURRENT_PROJECT_VERSION: '1'
+    # Signed for the Mac it is built on. A Developer ID and notarisation come with updates (slice B-j).
+    CODE_SIGN_IDENTITY: '-'
+    CODE_SIGN_STYLE: Manual
+    DEVELOPMENT_TEAM: ''
+    # The Rust library is built for this Mac's processor only.
+    ONLY_ACTIVE_ARCH: 'YES'
+    ENABLE_USER_SCRIPT_SANDBOXING: 'YES'
+targets:
+  Periscope:
+    type: application
+    platform: macOS
+    sources: [App, Generated/periscope_mac.swift]
+    info:
+      path: Generated/Info.plist
+      properties:
+        CFBundleDisplayName: Periscope
+        LSApplicationCategoryType: public.app-category.productivity
+        NSHighResolutionCapable: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.egoushka.periscope
+        ENABLE_HARDENED_RUNTIME: 'YES'
+        SWIFT_INCLUDE_PATHS: $(SRCROOT)/Generated/ffi
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/Generated
+        OTHER_LDFLAGS: -lperiscope_mac -framework Security -framework SystemConfiguration -framework CoreFoundation
+  PeriscopeTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [Tests]
+    dependencies: [{ target: Periscope }]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: 'YES'
+        SWIFT_INCLUDE_PATHS: $(SRCROOT)/Generated/ffi
+  PeriscopeUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    sources: [UITests]
+    dependencies: [{ target: Periscope }]
+    info:
+      path: Generated/UITests-Info.plist
+      properties:
+        # The fake hub's control port, on this machine.
+        NSAppTransportSecurity: { NSAllowsLocalNetworking: true }
+schemes:
+  Periscope:
+    build: { targets: { Periscope: all } }
+    run: { config: Debug }
+    test:
+      config: Debug
+      targets: [PeriscopeTests, PeriscopeUITests]

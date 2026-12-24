@@ -4,7 +4,7 @@ A browser that an AI agent drives over MCP while a person watches live and can t
 
 ## Layout
 
-`crates/periscope` control plane (REST, WebSocket, MCP at `/mcp`) | `crates/periscope-driver` CDP and WebDriver BiDi, page script in `js/walker.js` | `crates/periscope-engined` engine supervisor and exit proxy | `crates/periscope-e2e` end-to-end tests on real engines | `ui/` Angular.
+`crates/periscope` control plane (REST, WebSocket, MCP at `/mcp`) | `crates/periscope-driver` CDP and WebDriver BiDi, page script in `js/walker.js` | `crates/periscope-engined` engine supervisor and exit proxy | `crates/periscope-e2e` end-to-end tests on real engines | `crates/periscope-core` wire types shared with the Mac app | `crates/periscope-mac` hub client and in-app control plane for it | `mac/` the Mac app (Swift; built and tested only in the `mac` workflow) | `ui/` Angular.
 
 ## Building and testing
 
