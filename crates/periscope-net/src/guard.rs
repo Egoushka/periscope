@@ -138,11 +138,29 @@ pub struct NetGuard {
     allow_http: bool,
 }
 
+const EXEMPT_VAR: &str = "PERISCOPE_ALLOW_PRIVATE_HOSTS";
+
+/// This guard has never read an IPv6 entry without brackets; doing so now would exempt an address that an existing
+/// setup has refused.
+fn bare_ipv6(entry: &str) -> bool {
+    entry.trim().parse::<std::net::Ipv6Addr>().is_ok()
+}
+
 impl NetGuard {
+    /// The warning a program logs once at start when `PERISCOPE_ALLOW_PRIVATE_HOSTS` holds entries that exempt
+    /// nothing. Apart from [`Self::from_env`], which one process calls several times.
+    pub fn env_warning() -> Option<String> {
+        Self::unread_warning(&std::env::var(EXEMPT_VAR).unwrap_or_default())
+    }
+
+    fn unread_warning(list: &str) -> Option<String> {
+        crate::rules::unread_warning(EXEMPT_VAR, list, |e| !bare_ipv6(e) && Exemptions::parse(e) != Exemptions::default())
+    }
+
     /// Env `PERISCOPE_ALLOW_PRIVATE_HOSTS`: comma list of host[:port]. `PERISCOPE_ALLOW_HTTP=1` lifts HTTPS-only.
     pub fn from_env() -> Self {
         let mut g = Self::default()
-            .with_exempt(&std::env::var("PERISCOPE_ALLOW_PRIVATE_HOSTS").unwrap_or_default());
+            .with_exempt(&std::env::var(EXEMPT_VAR).unwrap_or_default());
         g.allow_http = std::env::var("PERISCOPE_ALLOW_HTTP").is_ok_and(|v| v == "1");
         g
     }
@@ -163,9 +181,7 @@ impl NetGuard {
     }
 
     pub fn with_exempt(mut self, list: &str) -> Self {
-        // This guard has never read an IPv6 entry without brackets; doing so now would exempt an address that
-        // an existing setup has refused.
-        for e in list.split(',').filter(|e| e.trim().parse::<std::net::Ipv6Addr>().is_err()) {
+        for e in list.split(',').filter(|e| !bare_ipv6(e)) {
             self.exempt.extend(Exemptions::parse(e));
         }
         self
@@ -426,6 +442,14 @@ mod tests {
         assert!(g.check_request("http://127.0.0.1/").is_ok());
         assert!(g.check_request("https://127.0.0.1/").is_err());
         assert!(!g.exempt_for("::1", Some(80)), "an IPv6 entry needs brackets");
+    }
+
+    #[test]
+    fn the_warning_names_exactly_the_entries_the_guard_drops() {
+        for e in ["127.1", "nas.local/", "::1", "[localhost]", "nas.local", "[::1]", "10.0.0.1:80"] {
+            let dropped = NetGuard::default().with_exempt(e) == NetGuard::default();
+            assert_eq!(NetGuard::unread_warning(e).is_some_and(|w| w.contains(e)), dropped, "{e}");
+        }
     }
 
     #[test]

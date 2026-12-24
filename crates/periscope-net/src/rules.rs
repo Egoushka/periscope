@@ -123,6 +123,11 @@ impl Exemptions {
         Exemptions(list.split(',').map(str::trim).filter(|e| !e.is_empty()).filter_map(parse_exempt).collect())
     }
 
+    /// The start-up warning for the entries of `list` (the value of the env variable `var`) that exempt nothing.
+    pub fn unread_warning(var: &str, list: &str) -> Option<String> {
+        unread_warning(var, list, |e| parse_exempt(e).is_some())
+    }
+
     pub fn extend(&mut self, other: Exemptions) {
         self.0.extend(other.0);
     }
@@ -135,6 +140,18 @@ impl Exemptions {
             same && (e.port.is_none() || e.port == port)
         })
     }
+}
+
+/// One line naming every entry `read` turns down, quoted so an entry cannot break the log line.
+pub(crate) fn unread_warning(var: &str, list: &str, read: impl Fn(&str) -> bool) -> Option<String> {
+    let unread: Vec<String> =
+        list.split(',').map(str::trim).filter(|e| !e.is_empty() && !read(e)).map(|e| format!("{e:?}")).collect();
+    (!unread.is_empty()).then(|| {
+        format!(
+            "{var}: cannot read {}, which exempts nothing; write host, host:port, [ipv6] or [ipv6]:port, a non-ASCII name as xn--",
+            unread.join(", ")
+        )
+    })
 }
 
 fn parse_exempt(e: &str) -> Option<Exempt> {
@@ -282,6 +299,14 @@ mod tests {
         ] {
             assert!(!Exemptions::parse(list).allows(host, Some(port)), "{list} exempts {host}:{port}");
         }
+    }
+
+    #[test]
+    fn a_warning_names_each_unread_entry_and_only_those() {
+        let w = Exemptions::unread_warning("LIST", "127.1, a.test:80,, b\u{fc}cher.internal, nas.local/, ::1").unwrap();
+        assert!(w.starts_with("LIST: cannot read \"127.1\", \"b\u{fc}cher.internal\", \"nas.local/\", which"), "{w}");
+        assert_eq!(Exemptions::unread_warning("LIST", "a.test, [::1]:80, 10.0.0.1, ::1, chromium:9222"), None);
+        assert_eq!(Exemptions::unread_warning("LIST", ""), None);
     }
 
     #[test]

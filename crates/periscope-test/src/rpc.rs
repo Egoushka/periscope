@@ -64,6 +64,9 @@ pub struct Server {
 impl Default for Server {
     fn default() -> Server {
         let (out, rx) = unbounded_channel();
+        if let Some(w) = NetGuard::env_warning() {
+            eprintln!("warning: {w}");
+        }
         let guard = NetGuard::from_env().with_exempt("127.0.0.1,localhost,::1");
         Server { reg: Mutex::new(Registry::default()), out, events: Mutex::new(Some(rx)), kernel: Kernel::new(guard.clone()), guard }
     }
