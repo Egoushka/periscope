@@ -14,6 +14,10 @@ use crate::input::{self, Mods};
 use crate::snapshot::Snapshot;
 use crate::types::{Frame, JsError, LayoutMode, MouseButton};
 
+mod drag;
+mod frames;
+pub use frames::{FrameLookup, FrameRef};
+
 /// The page script as one expression that evaluates to its object (`roleOf` and `nameOf` among its members).
 pub const WALKER_JS: &str = include_str!("../js/walker.js");
 
@@ -220,9 +224,42 @@ impl Screencast {
 
 impl Page {
     pub(crate) async fn attach(browser: &Arc<BrowserInner>, ctx: Option<String>, target: String) -> Result<Page> {
-        let mut rx = browser.conn.subscribe();
+        let rx = browser.conn.subscribe();
         let r = browser.conn.call("Target.attachToTarget", json!({"targetId": target, "flatten": true}), None).await?;
         let session = r["sessionId"].as_str().ok_or_else(|| Error::protocol("attachToTarget returned no sessionId"))?.to_string();
+        let page = Page::follow(browser, ctx, target.clone(), session, rx);
+        for m in ["Page.enable", "Runtime.enable", "Network.enable", "Log.enable"] {
+            let _ = page.cdp(m, json!({})).await;
+        }
+        let _ = page.cdp("Page.setLifecycleEventsEnabled", json!({"enabled": true})).await;
+        if browser.engine.protocol() == Protocol::Cdp {
+            // Worker script requests start on the page session but finish on the worker's session.
+            // Attach to child targets before they run so their Network events are seen here.
+            let _ = page.cdp("Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true})).await;
+        }
+        browser.pages.lock().unwrap().insert(target, page.clone());
+        Ok(page)
+    }
+
+    /// A page on a session the browser attached itself. The page may still be held, when it answers no call, so its
+    /// set-up is posted.
+    pub(crate) fn adopt(browser: &Arc<BrowserInner>, ctx: Option<String>, target: String, session: String) -> Page {
+        let page = Page::follow(browser, ctx, target.clone(), session, browser.conn.subscribe());
+        for m in ["Page.enable", "Runtime.enable", "Network.enable", "Log.enable"] {
+            page.post(m, json!({}));
+        }
+        page.post("Page.setLifecycleEventsEnabled", json!({"enabled": true}));
+        page.post("Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}));
+        browser.pages.lock().unwrap().insert(target, page.clone());
+        page
+    }
+
+    /// Sends one call on this page's session without waiting for its answer.
+    pub fn post(&self, method: &str, params: Value) {
+        self.inner.browser.conn.post(method, params, Some(&self.inner.session));
+    }
+
+    fn follow(browser: &Arc<BrowserInner>, ctx: Option<String>, target: String, session: String, mut rx: broadcast::Receiver<Event>) -> Page {
         let state = Arc::new(Mutex::new(PageState::default()));
         let (net, _net_rx) = watch::channel(0u64);
         {
@@ -289,18 +326,7 @@ impl Page {
                 }
             });
         }
-        let page = Page { inner: Arc::new(PageInner { browser: browser.clone(), ctx, target: target.clone(), session, state, net }) };
-        for m in ["Page.enable", "Runtime.enable", "Network.enable", "Log.enable"] {
-            let _ = page.cdp(m, json!({})).await;
-        }
-        let _ = page.cdp("Page.setLifecycleEventsEnabled", json!({"enabled": true})).await;
-        if browser.engine.protocol() == Protocol::Cdp {
-            // Worker script requests start on the page session but finish on the worker's session.
-            // Attach to child targets before they run so their Network events are seen here.
-            let _ = page.cdp("Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true})).await;
-        }
-        browser.pages.lock().unwrap().insert(target, page.clone());
-        Ok(page)
+        Page { inner: Arc::new(PageInner { browser: browser.clone(), ctx, target: target.clone(), session, state, net }) }
     }
 
     pub(crate) fn ctx(&self) -> Option<&String> {

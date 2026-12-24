@@ -1,7 +1,12 @@
 // @periscope/test: the Playwright-compatible surface used by the specs, plus the library binding.
 
-export { expect, Page, Locator, Request, Response, Route, Context, Browser, APIRequestContext, APIResponse } from './api.ts';
+export { expect, Page, Locator, FrameLocator, Request, Response, Route, Context, Browser, APIRequestContext, APIResponse } from './api.ts';
 export { AxeBuilder } from './axe.ts';
+export { Download, FileChooser } from './events.ts';
+export type { InputFile } from './events.ts';
+export { Clock } from './clock.ts';
+export { WebSocketRoute } from './sockets.ts';
+export type { WebSocketServerSide } from './sockets.ts';
 export { SkipSignal, PeriscopeError, state } from './state.ts';
 import { existsSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';

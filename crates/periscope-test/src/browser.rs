@@ -3,9 +3,11 @@ use std::sync::{Arc, Mutex};
 use periscope_driver::{connect_with, ConnectOptions, Cookie, Engine, LayoutMode};
 use periscope_engines::{start_chromium, Running, StartError, StartOptions};
 
+use crate::downloads::DownloadDir;
 use crate::error::{Error, ErrorKind, Result};
 use crate::options::{Config, LaunchOptions, Timeouts};
 use crate::page::Page;
+use crate::popups::Popups;
 
 struct BrowserInner {
     driver: periscope_driver::Browser,
@@ -58,7 +60,7 @@ impl Browser {
     /// A fresh, isolated context: its own cookies and storage.
     pub async fn new_context(&self) -> Result<Context> {
         let ctx = self.inner.driver.new_context_for_tests().await?;
-        Ok(Context { ctx, cfg: self.inner.cfg.clone() })
+        Ok(Context { ctx, cfg: self.inner.cfg.clone(), downloads: Arc::default() })
     }
 
     /// Disconnects, and stops the browser process if this library started it.
@@ -76,8 +78,10 @@ impl Browser {
 /// context.
 #[derive(Clone)]
 pub struct Context {
-    ctx: periscope_driver::Context,
-    cfg: Arc<Config>,
+    pub(crate) ctx: periscope_driver::Context,
+    pub(crate) cfg: Arc<Config>,
+    /// Made when the first page listens for downloads, removed when the context closes.
+    pub(crate) downloads: Arc<tokio::sync::Mutex<Option<DownloadDir>>>,
 }
 
 impl Context {
@@ -87,7 +91,7 @@ impl Context {
 
     pub async fn new_page(&self) -> Result<Page> {
         let page = self.ctx.new_page().await?;
-        Page::create(page, self.cfg.clone()).await
+        Page::create(page, self.clone()).await
     }
 
     pub async fn cookies(&self) -> Result<Vec<Cookie>> {
@@ -112,6 +116,13 @@ impl Context {
     }
 
     pub async fn close(&self) -> Result<()> {
-        Ok(self.ctx.close().await?)
+        let closed = self.ctx.close().await;
+        self.downloads.lock().await.take();
+        Ok(closed?)
+    }
+
+    /// The pages this context's pages open from now on.
+    pub async fn popups(&self) -> Result<Popups> {
+        Popups::listen(self, None).await
     }
 }

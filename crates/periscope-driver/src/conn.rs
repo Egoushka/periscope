@@ -123,6 +123,15 @@ impl Conn {
         self.raw_call(method, params, session, timeout).await
     }
 
+    /// Sends one CDP call and drops its answer. Calls posted one after another arrive in that order.
+    pub(crate) fn post(&self, method: &str, params: Value, session: Option<&str>) {
+        let mut msg = json!({"id": self.next_id.fetch_add(1, Ordering::SeqCst), "method": method, "params": params});
+        if let Some(s) = session {
+            msg["sessionId"] = json!(s);
+        }
+        let _ = self.tx.send(Message::text(msg.to_string()));
+    }
+
     pub(crate) fn emit(&self, ev: Event) {
         let _ = self.events.send(ev);
     }

@@ -19,6 +19,7 @@ export class RpcClient {
   private pending = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void }>();
   private listeners = new Set<(msg: any) => void>();
   private closed = false;
+  private gate?: Promise<void>;
 
   constructor() {
     const bin = findBinary();
@@ -84,7 +85,23 @@ export class RpcClient {
     return () => this.listeners.delete(fn);
   }
 
+  /** A call that ends before any later call is sent: what it turns on must see what those calls cause. */
+  first(method: string, params: Record<string, any> = {}): Promise<any> {
+    const done = this.call(method, params);
+    const gate = done.then(() => {}, () => {}).then(() => {
+      if (this.gate === gate) this.gate = undefined;
+    });
+    this.gate = gate;
+    return done;
+  }
+
   call(method: string, params: Record<string, any> = {}): Promise<any> {
+    // The page may be stopped until its route is answered or it is resumed, so those never wait.
+    if (this.gate && method !== 'page.routeAnswer' && method !== 'page.resume') return this.gate.then(() => this.send(method, params));
+    return this.send(method, params);
+  }
+
+  private send(method: string, params: Record<string, any>): Promise<any> {
     if (process.env.PERISCOPE_TRACE) process.stderr.write(`[rpc ${process.pid}] -> ${method} ${JSON.stringify(params).slice(0, 300)}\n`);
     if (this.closed) return Promise.reject(new PeriscopeError('closed', 'runner connection closed'));
     const id = this.nextId++;

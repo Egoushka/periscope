@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use tokio::time::timeout;
 
+use crate::browser::Context;
 use crate::error::{Error, ErrorKind, Result};
 use crate::locator::Locator;
 use crate::options::Config;
@@ -14,10 +15,14 @@ use crate::steps::{RoleOptions, Step, TextMatch};
 pub(crate) struct PageInner {
     pub(crate) page: periscope_driver::Page,
     pub(crate) cfg: Arc<Config>,
+    pub(crate) context: Context,
     pub(crate) install: String,
+    pub(crate) drag: Mutex<crate::drag::Dragging>,
     pub(crate) tokens: AtomicU64,
     /// Whether the page's context has touch enabled (`hasTouch`), so `locator.tap` can be refused.
     pub(crate) touch: AtomicBool,
+    /// How many steps the page's clock has gone through.
+    pub(crate) clock_steps: AtomicU64,
     /// Emulated media features by name (`prefers-color-scheme`, `prefers-reduced-motion`), so setting one keeps the other.
     pub(crate) media: Mutex<BTreeMap<String, String>>,
 }
@@ -29,10 +34,23 @@ pub struct Page {
 }
 
 impl Page {
-    pub(crate) async fn create(page: periscope_driver::Page, cfg: Arc<Config>) -> Result<Page> {
+    pub(crate) async fn create(page: periscope_driver::Page, context: Context) -> Result<Page> {
+        let page = Page::over(page, context);
+        page.inner.page.add_init_script(&page.inner.install).await?;
+        Ok(page)
+    }
+
+    /// A page that has yet to be let go on: it may answer no call, so the engine is posted.
+    pub(crate) fn held(page: periscope_driver::Page, context: Context) -> Page {
+        let page = Page::over(page, context);
+        page.inner.page.post("Page.addScriptToEvaluateOnNewDocument", serde_json::json!({"source": page.inner.install}));
+        page
+    }
+
+    fn over(page: periscope_driver::Page, context: Context) -> Page {
+        let cfg = context.cfg.clone();
         let install = install_source(&cfg.test_id_attribute);
-        page.add_init_script(&install).await?;
-        Ok(Page { inner: Arc::new(PageInner { page, cfg, install, tokens: AtomicU64::new(0), touch: AtomicBool::new(false), media: Mutex::new(BTreeMap::new()) }) })
+        Page { inner: Arc::new(PageInner { page, cfg, context, install, drag: Mutex::default(), tokens: AtomicU64::new(0), touch: AtomicBool::new(false), clock_steps: AtomicU64::new(0), media: Mutex::new(BTreeMap::new()) }) }
     }
 
     pub fn id(&self) -> String {

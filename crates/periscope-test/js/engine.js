@@ -13,6 +13,8 @@
   const FILL_DIRECT = new Set(['date', 'time', 'datetime-local', 'month', 'week', 'color', 'range']);
   const NOT_FILLABLE = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'hidden']);
   const waiters = new Map();
+  // The browser's own frames: a page under `page.clock` has others, which may stand still.
+  const { requestAnimationFrame, cancelAnimationFrame } = globalThis.__periscopeClock?.native ?? globalThis;
 
   class Fail extends Error {
     constructor(kind, message) { super(message); this.kind = kind; }
@@ -84,8 +86,41 @@
     const h = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
     if (w <= 0 || h <= 0) return false;
     const area = r.width * r.height;
-    const seen = area > 0 ? (w * h) / area : 0;
-    return seen >= (ratio || 0);
+    if (area > 0 && (w * h) / area < (ratio || 0)) return false;
+    return shownByFrames(Math.max(r.left, 0), Math.max(r.top, 0), w, h, area * (ratio || 0));
+  }
+
+  // Whether the frames around this document leave at least `least` of the box on screen. A cross-origin parent
+  // cannot be read; what it clips is not seen here.
+  function shownByFrames(x, y, w, h, least) {
+    for (let win = window, owner; (owner = frameOwner(win)); win = win.parent) {
+      const at = project(owner, x, y);
+      const vw = win.parent.innerWidth, vh = win.parent.innerHeight;
+      x = Math.max(at.x, 0);
+      y = Math.max(at.y, 0);
+      w = Math.min(at.x + w * at.sx, vw) - x;
+      h = Math.min(at.y + h * at.sy, vh) - y;
+      least *= at.sx * at.sy;
+      if (w <= 0 || h <= 0 || w * h < least) return false;
+    }
+    return true;
+  }
+
+  function frameOwner(win) {
+    try { return win.frameElement; } catch (e) { return null; }
+  }
+
+  // A point of an iframe's document in the coordinates of the document that holds the iframe.
+  function project(frame, x, y) {
+    const r = frame.getBoundingClientRect();
+    const cs = frame.ownerDocument.defaultView.getComputedStyle(frame);
+    const sx = frame.offsetWidth ? r.width / frame.offsetWidth : 1;
+    const sy = frame.offsetHeight ? r.height / frame.offsetHeight : 1;
+    return {
+      x: r.left + (frame.clientLeft + (parseFloat(cs.paddingLeft) || 0) + x) * sx,
+      y: r.top + (frame.clientTop + (parseFloat(cs.paddingTop) || 0) + y) * sy,
+      sx, sy,
+    };
   }
 
   // Hidden from the accessibility tree: what getByRole leaves out unless asked.
@@ -448,6 +483,26 @@
       case 'fill': return fillPrepare(el, op.text);
       case 'select': return selectOptions(el, op.values);
       case 'hold': api.held = el; return null;
+      case 'fileInput': {
+        const input = (el.tagName === 'LABEL' && el.control) || el;
+        if (input.tagName !== 'INPUT' || input.type !== 'file') throw new Fail('invalid', 'element is not an <input type="file">: ' + describeEl(input));
+        api.held = input;
+        return null;
+      }
+      case 'frame': {
+        if (op.reveal) {
+          const r = el.getBoundingClientRect();
+          const { vw, vh } = viewport();
+          if (r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh) el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        }
+        return null;
+      }
+      case 'project': {
+        const p = project(el, op.x, op.y);
+        if (op.hit) p.blocked = hitBlocker(el, p);
+        return p;
+      }
+      case 'centre': el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); return null;
       case 'scrollIntoView': scrollIfNeeded(el); return null;
       case 'box': {
         if (!isVisible(el)) return null;
@@ -456,7 +511,7 @@
       }
       case 'rect': {
         const r = el.getBoundingClientRect();
-        return { x: r.left + scrollX, y: r.top + scrollY, width: r.width, height: r.height };
+        return { x: r.left + scrollX, y: r.top + scrollY, viewX: r.left, viewY: r.top, width: r.width, height: r.height };
       }
       case 'hit': {
         const why = hitBlocker(el, { x: op.x, y: op.y });
@@ -498,14 +553,14 @@
     const frame = () => {
       if (stopped) return;
       onTick(true);
-      if (!stopped) raf = requestAnimationFrame(frame);
+      if (!stopped) raf = requestAnimationFrame.call(globalThis, frame);
     };
-    raf = requestAnimationFrame(frame);
+    raf = requestAnimationFrame.call(globalThis, frame);
     return () => {
       stopped = true;
       mo.disconnect();
       document.removeEventListener('visibilitychange', vis);
-      cancelAnimationFrame(raf);
+      cancelAnimationFrame.call(globalThis, raf);
     };
   }
 
@@ -683,6 +738,16 @@
     });
   }
 
+  // The assertion against no element at all: what a locator in an absent frame finds.
+  function judgeNone(spec) {
+    try {
+      const r = judge(spec, []);
+      return r.pass !== !!spec.not ? { status: 'ok' } : { status: 'waiting', last: r };
+    } catch (e) {
+      return failure(e);
+    }
+  }
+
   function cancel(token) {
     const w = waiters.get(token);
     if (!w) return { last: null };
@@ -706,6 +771,6 @@
     }
   }
 
-  const api = { v: 1, held: null, heldAll: null, waitAct, waitAssert, cancel, peek };
+  const api = { v: 1, held: null, heldAll: null, waitAct, waitAssert, judgeNone, cancel, peek };
   Object.defineProperty(globalThis, NS, { value: api, enumerable: false, configurable: true, writable: false });
 })
