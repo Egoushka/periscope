@@ -3,7 +3,7 @@
 
 import { readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { dirname, extname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
 import { installResolveHooks } from './hooks.ts';
@@ -25,7 +25,8 @@ import {
 } from './api.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
-installResolveHooks(resolve(here, 'index.ts'));
+// `.ts` in the repository, `.js` in the built package.
+installResolveHooks(resolve(here, `index${extname(fileURLToPath(import.meta.url))}`));
 
 function emit(msg: any) {
   process.stdout.write(`${JSON.stringify(msg)}\n`);
@@ -303,7 +304,7 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
       title: test.title,
       titlePath: test.titlePath,
       file: test.file,
-      line: test.line ?? 1,
+      line: 1,
       column: 1,
       retry: 0,
       workerIndex: Math.max(0, (Number(workerId) || 1) - 1),

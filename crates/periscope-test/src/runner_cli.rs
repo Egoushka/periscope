@@ -56,12 +56,31 @@ fn parse_run_args(args: &[String]) -> Options {
     o
 }
 
-fn package_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("PERISCOPE_TEST_PACKAGE") {
-        return PathBuf::from(p);
+/// The TypeScript package a suite in `base` runs with: `PERISCOPE_TEST_PACKAGE`, then the nearest installed
+/// `node_modules/@periscope/test`, then the checkout this binary was built from.
+fn package_dir(base: &Path) -> Result<PathBuf, String> {
+    let pkg = match std::env::var("PERISCOPE_TEST_PACKAGE") {
+        Ok(p) => PathBuf::from(p),
+        Err(_) => installed_package(base).unwrap_or_else(|| {
+            let built = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ts");
+            built.canonicalize().unwrap_or(built)
+        }),
+    };
+    if worker_script(&pkg).exists() {
+        return Ok(pkg);
     }
-    let built = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ts");
-    built.canonicalize().unwrap_or(built)
+    Err(format!("TS package not found at {} (install @periscope/test or set PERISCOPE_TEST_PACKAGE)", pkg.display()))
+}
+
+fn installed_package(base: &Path) -> Option<PathBuf> {
+    base.ancestors().map(|d| d.join("node_modules/@periscope/test")).find(|p| worker_script(p).exists())
+}
+
+/// A checkout runs its sources, so an old build next to them is never used. A published package has only the build:
+/// Node does not strip types under `node_modules`.
+fn worker_script(pkg: &Path) -> PathBuf {
+    let source = pkg.join("src/worker.ts");
+    if source.exists() { source } else { pkg.join("dist/worker.js") }
 }
 
 fn node_bin() -> String {
@@ -96,7 +115,7 @@ fn with_config_env(cmd: &mut Command) {
 }
 
 fn load_config(pkg: &Path, config_path: &Path, base: &Path) -> Result<Value, String> {
-    let worker = pkg.join("src/worker.ts");
+    let worker = worker_script(pkg);
     let out = std::process::Command::new(node_bin())
         .arg(&worker)
         .arg("config")
@@ -218,7 +237,7 @@ impl Worker {
         specs: &[PathBuf],
         bin: &Path,
     ) -> Result<Worker, String> {
-        let worker_script = pkg.join("src/worker.ts");
+        let worker_script = worker_script(pkg);
         let config_text = serde_json::to_string(config).unwrap_or_else(|_| "{}".into());
         let specs_text = serde_json::to_string(&specs.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>()).unwrap_or_else(|_| "[]".into());
         let mut cmd = Command::new(node_bin());
@@ -332,7 +351,7 @@ struct GlobalSetup {
 
 impl GlobalSetup {
     async fn start(pkg: &Path, base: &Path, config_path: &Path, workers: usize, bin: &Path) -> Result<Option<GlobalSetup>, String> {
-        let worker_script = pkg.join("src/worker.ts");
+        let worker_script = worker_script(pkg);
         let mut cmd = Command::new(node_bin());
         cmd.arg(&worker_script)
             .arg("global-setup")
@@ -490,12 +509,9 @@ struct Task {
 
 async fn run_suite(opts: Options) -> Result<i32, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
-    let pkg = package_dir();
-    if !pkg.join("src/worker.ts").exists() {
-        return Err(format!("TS package not found at {} (set PERISCOPE_TEST_PACKAGE)", pkg.display()));
-    }
     let config_path = find_config(&cwd, opts.config.as_ref())?;
     let base = config_path.parent().unwrap_or(&cwd).to_path_buf();
+    let pkg = package_dir(&base)?;
     let cfg = load_config(&pkg, &config_path, &base)?;
     let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
 
@@ -1378,12 +1394,9 @@ async fn run_bench(raw: &[String]) -> Result<i32, String> {
     if !suite.is_dir() {
         return Err(format!("suite is not a directory: {}", suite.display()));
     }
-    let pkg = package_dir();
-    if !pkg.join("src/worker.ts").exists() {
-        return Err(format!("TS package not found at {} (set PERISCOPE_TEST_PACKAGE)", pkg.display()));
-    }
     let config_path = find_config(&suite, opts.config.as_ref())?;
     let base = config_path.parent().unwrap_or(&suite).to_path_buf();
+    let pkg = package_dir(&base)?;
     let cfg = load_config(&pkg, &config_path, &base)?;
     let test_dir = cfg
         .get("testDir")

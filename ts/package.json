@@ -4,9 +4,40 @@
   "private": true,
   "type": "module",
   "description": "Playwright-compatible test API on periscope-test's own Rust runner and browser driver",
+  "license": "MIT",
+  "homepage": "https://github.com/Egoushka/periscope#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Egoushka/periscope.git",
+    "directory": "ts"
+  },
+  "engines": {
+    "node": "^22.18.0 || >=23.6.0"
+  },
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.ts",
-    "./axe": "./src/axe.ts",
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./axe": {
+      "types": "./dist/axe.d.ts",
+      "default": "./dist/axe.js"
+    },
     "./package.json": "./package.json"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "check": "tsc -p tsconfig.json",
+    "test": "node --test --test-concurrency=1 \"test/*.test.ts\"",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "22.18.0",
+    "axe-core": "4.14.1",
+    "typescript": "7.0.2"
   }
 }

@@ -47,8 +47,19 @@ function axeSource(custom?: string): string {
   }
   if (!source) throw new Error('@periscope/test: axe-core is not installed in this suite');
   cachedSource = optimizeAxeSource(source);
+  if (cachedSource === source) {
+    // stderr: the worker's stdout carries the runner's protocol.
+    const version = /\baxe v(\d[\w.-]*)/.exec(source)?.[1] ?? 'of an unknown version';
+    console.warn(
+      `@periscope/test: axe-core ${version} has a build this package does not recognise; axe.run() uses it unmodified (same results, slower colour checks)`,
+    );
+  }
   return cachedSource;
 }
+
+// The whole of `_flattenColors` in the minified build of axe-core 4.14: name, body, Color class, blending helper.
+const LATER_MIN =
+  /function ([\w$]+)\(e,t\)\{((?:(?!function )[^])*?return 0===e\?new ([\w$]+)\(a,o,n,e\):\([^;{}]*\))\}(?=function ([\w$]+)\(e,t,r,n,a\)\{)/g;
 
 // `_flattenColors` runs for every element's background stack in color-contrast. With the default
 // `normal` blend mode the source channel is the blended channel, so the generic blend allocates a
@@ -74,6 +85,21 @@ export function optimizeAxeSource(source: string): string {
         'return 0===s?new O(a,o,i,s):new O(Math.round(a/s),Math.round(o/s),Math.round(i/s),s)}';
       return source.slice(0, a) + renamed + wrapper + source.slice(b + 1);
     }
+  }
+  // Later minified builds rename everything, so the names come from the match; the arithmetic is the same.
+  const later = [...source.matchAll(LATER_MIN)].filter((m) => m[2].includes('.includes(n)?') && m[2].includes(':"normal"'));
+  if (later.length === 1) {
+    const [whole, name, body, color, alpha] = later[0];
+    const at = later[0].index;
+    const wrapper =
+      `function ${name}(e,t){var r=2<arguments.length&&void 0!==arguments[2]?arguments[2]:"normal";` +
+      'if("normal"!==r)return __periscopeFlattenColors(e,t,r);' +
+      `var a=${alpha}(e.red,e.alpha,t.red,t.alpha,255*e.r),o=${alpha}(e.green,e.alpha,t.green,t.alpha,255*e.g),` +
+      `i=${alpha}(e.blue,e.alpha,t.blue,t.alpha,255*e.b),` +
+      's=Math.min(Math.max(e.alpha+t.alpha*(1-e.alpha),0),1);' +
+      `return 0===s?new ${color}(a,o,i,s):new ${color}(Math.round(a/s),Math.round(o/s),Math.round(i/s),s)}`;
+    const renamed = `function __periscopeFlattenColors(e,t){${body}}`;
+    return source.slice(0, at) + renamed + wrapper + source.slice(at + whole.length);
   }
   const plainStart = '    function _flattenColors(sourceColor, backdrop) {';
   const plainEnd = '\n    function simpleAlphaCompositing';

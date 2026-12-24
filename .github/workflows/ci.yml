@@ -1,6 +1,6 @@
 name: ci
 
-# Every pull request runs unit, lean-checks and e2e; a release tag runs them again and gates the image job.
+# Every pull request runs unit, lean-checks, test-package and e2e; a release tag runs them again and gates the image job.
 # GitHub-hosted runners only: e2e and image need docker.
 on:
   push:
@@ -105,6 +105,48 @@ jobs:
           for l in zero skip fail none; do must_fail scripts/check-test-results.sh "$t/$l.log"; done
           echo "self-tests ok"
 
+  # The runner and the npm package as another project meets them: types, a fixture suite through `periscope-test run`,
+  # and a spec in a new project that installed the packed tarball.
+  test-package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: ts/package-lock.json
+      - name: Install and type check
+        working-directory: ts
+        run: |
+          npm ci
+          npm run check
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the runner
+        run: cargo build --locked -p periscope-test
+      # The runner image carries Chrome, so nothing is downloaded.
+      - name: Find Chrome
+        run: |
+          bin="$(command -v google-chrome || command -v chromium)"
+          "$bin" --version
+          echo "CHROMIUM_BIN=$bin" >> "$GITHUB_ENV"
+      - name: Fixture suite, packed package, axe
+        working-directory: ts
+        run: npm test
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.18.0'
+      - name: The same on the oldest Node that package.json allows
+        working-directory: ts
+        run: npm test
+
   e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -187,7 +229,7 @@ jobs:
   # Release tags only: pushes the control plane and the engines image, amd64.
   image:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [unit, lean-checks, e2e]
+    needs: [unit, lean-checks, test-package, e2e]
     runs-on: ubuntu-latest
     permissions:
       contents: read

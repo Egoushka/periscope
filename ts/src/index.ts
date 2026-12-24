@@ -1,14 +1,20 @@
 // @periscope/test: the Playwright-compatible surface used by the specs, plus the library binding.
 
-export { expect, test, Page, Locator, Request, Response, Route, Context, Browser, APIRequestContext, APIResponse } from './api.ts';
+export { expect, Page, Locator, Request, Response, Route, Context, Browser, APIRequestContext, APIResponse } from './api.ts';
 export { AxeBuilder } from './axe.ts';
 export { SkipSignal, PeriscopeError, state } from './state.ts';
 import { existsSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { Browser, APIRequestContext } from './api.ts';
+import { Browser, APIRequestContext, test as untyped } from './api.ts';
 import { RpcClient } from './rpc.ts';
 import { state } from './state.ts';
+import type { TestApi } from './types.ts';
+
+export type { TestConfig } from './api.ts';
+export type { Fixtures, TestApi } from './types.ts';
+
+export const test: TestApi = untyped;
 
 // The same Chromium the Rust driver would start: CHROMIUM_BIN, the Playwright cache, then PATH.
 // Configs that check `existsSync(chromium.executablePath())` to pick a channel keep working.
