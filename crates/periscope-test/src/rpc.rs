@@ -26,11 +26,12 @@ use crate::popups::Opened;
 use crate::sockets::SocketReport;
 use crate::session::{LoadState, RouteAnswer};
 use crate::steps::{Step, TextMatch, WaitState};
+use crate::trace::{Recorder, Started};
 use periscope::manager::estimate_tokens;
 use periscope::netpolicy::{NetGuard, NetPolicy};
 use periscope::request::{audit_method, audit_target, upsert_cookie, Extract, Kernel, Mode, Request as KernelRequest, RequestError, RequestLimits, RequestScope};
 use periscope::safety::Policy;
-use periscope_driver::Cookie;
+use periscope_driver::{Cookie, PageEvent};
 
 /// A standalone API request jar, optionally linked to a browser context so cookies are shared.
 #[derive(Clone, Default)]
@@ -79,13 +80,14 @@ pub struct Server {
     events: Mutex<Option<UnboundedReceiver<Value>>>,
     kernel: Kernel,
     guard: NetGuard,
+    recorder: Arc<Recorder>,
 }
 
 impl Default for Server {
     fn default() -> Server {
         let (out, rx) = unbounded_channel();
         let guard = NetGuard::from_env().with_exempt("127.0.0.1,localhost,::1");
-        Server { reg: Arc::default(), out, events: Mutex::new(Some(rx)), kernel: Kernel::new(guard.clone()), guard }
+        Server { reg: Arc::default(), out, events: Mutex::new(Some(rx)), kernel: Kernel::new(guard.clone()), guard, recorder: Arc::default() }
     }
 }
 
@@ -171,6 +173,18 @@ fn error_message(details: &Value) -> String {
         Some((class, rest)) if class.chars().all(|c| c.is_ascii_alphanumeric()) && class.ends_with("Error") => rest.to_string(),
         _ => first.to_string(),
     }
+}
+
+/// Passes a page's event to the trace, with what a console message or an error says.
+fn record_event(recorder: &Recorder, page: &str, e: &PageEvent) {
+    let p = &e.params;
+    let said = match e.method.as_str() {
+        "Runtime.consoleAPICalled" => Some((p["type"].as_str().unwrap_or("log"), console_text(&p["args"]))),
+        "Log.entryAdded" => Some((p["entry"]["level"].as_str().unwrap_or("info"), p["entry"]["text"].as_str().unwrap_or("").to_string())),
+        "Runtime.exceptionThrown" => Some(("error", error_message(&p["exceptionDetails"]))),
+        _ => None,
+    };
+    recorder.page_event(page, e, said.as_ref().map(|(level, text)| (*level, text.as_str())));
 }
 
 fn request_event(r: &Value, resource_type: Option<&Value>) -> Value {
@@ -278,13 +292,14 @@ impl Server {
         }
     }
 
-    fn forward(out: UnboundedSender<Value>, id: String, page: Page, kinds: Arc<Mutex<HashSet<String>>>) {
+    fn forward(out: UnboundedSender<Value>, id: String, page: Page, kinds: Arc<Mutex<HashSet<String>>>, recorder: Arc<Recorder>) {
         let mut events = page.events();
         tokio::spawn(async move {
             let main_frame = page.main_frame_id().await.unwrap_or_default();
             let mut workers_by_session: HashMap<String, String> = HashMap::new();
             let mut requests: HashMap<String, (Value, Value)> = HashMap::new();
             while let Some(e) = events.next().await {
+                record_event(&recorder, &id, &e);
                 let (kind, mut body) = match e.method.as_str() {
                     "Runtime.bindingCalled" | "Runtime.executionContextDestroyed" | "Runtime.executionContextsCleared" => match SocketReport::of(&e) {
                         Some(r) => ("wsroute", json!({"document": r.document, "message": r.message})),
@@ -473,10 +488,32 @@ impl Server {
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let method = request.get("method").and_then(Value::as_str).unwrap_or("").to_string();
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
-        match self.dispatch(&method, &params).await {
+        self.recorder.observe(&method, &params);
+        let started = self.begin(&method, &params).await;
+        let answer = self.dispatch(&method, &params).await;
+        if let Some(started) = started {
+            self.recorder.finish(started, &answer).await;
+        }
+        match answer {
             Ok(result) => json!({"id": id, "result": result}),
             Err(e) => json!({"id": id, "error": e}),
         }
+    }
+
+    /// Notes a call in the test's trace, if there is one.
+    async fn begin(&self, method: &str, p: &Value) -> Option<Started> {
+        if !self.recorder.wants(method) {
+            return None;
+        }
+        let locator = p.get("locator").and_then(|_| self.locator(p).ok());
+        let page = locator.as_ref().map(|l| l.page.clone()).or_else(|| self.page(p).ok());
+        let page = page.and_then(|page| {
+            let reg = self.reg.lock().unwrap();
+            let id = reg.pages.iter().find(|(_, known)| known.id() == page.id()).map(|(id, _)| id.clone())?;
+            Some((id, page))
+        });
+        let onto = p.get("target").and_then(|t| self.locator(&json!({"locator": t})).ok());
+        self.recorder.begin(method, p, page, locator, onto).await
     }
 
     fn put<T>(&self, prefix: &str, value: T, table: impl FnOnce(&mut Registry) -> &mut HashMap<String, T>) -> String {
@@ -484,13 +521,13 @@ impl Server {
     }
 
     /// Gives a page of `context` its id and starts passing its events on.
-    fn enter(reg: &Mutex<Registry>, out: &UnboundedSender<Value>, page: Page, context: &str) -> String {
+    fn enter(reg: &Mutex<Registry>, out: &UnboundedSender<Value>, recorder: &Arc<Recorder>, page: Page, context: &str) -> String {
         let kinds = Arc::new(Mutex::new(HashSet::new()));
         let mut reg = reg.lock().unwrap();
         let id = reg.put("p", page.clone(), |r| &mut r.pages);
         reg.page_context.insert(id.clone(), context.to_string());
         reg.listening.insert(id.clone(), kinds.clone());
-        Server::forward(out.clone(), id.clone(), page, kinds);
+        Server::forward(out.clone(), id.clone(), page, kinds, recorder.clone());
         id
     }
 
@@ -500,12 +537,12 @@ impl Server {
             return Ok(());
         }
         let mut opened = context.ctx.popups().await?;
-        let (reg, out, id) = (self.reg.clone(), self.out.clone(), id.to_string());
+        let (reg, out, recorder, id) = (self.reg.clone(), self.out.clone(), self.recorder.clone(), id.to_string());
         tokio::spawn(async move {
             while let Some(popup) = opened.recv().await {
                 let opener = popup.opener.clone();
                 let new = Arc::new(Opened::new(popup, &context));
-                let page = Server::enter(&reg, &out, new.page.clone(), &id);
+                let page = Server::enter(&reg, &out, &recorder, new.page.clone(), &id);
                 let opener = {
                     let mut reg = reg.lock().unwrap();
                     reg.held.insert(page.clone(), new);
@@ -577,6 +614,9 @@ impl Server {
 
     async fn dispatch(&self, method: &str, p: &Value) -> Result<Value> {
         match method {
+            "trace.start" => self.recorder.start(p),
+            "trace.attach" => self.recorder.attach(p),
+            "trace.stop" => self.recorder.stop(p).await,
             "browser.launch" => {
                 if self.reg.lock().unwrap().browser.is_some() {
                     return Err(Error::invalid("a browser is already running: call browser.close first"));
@@ -659,7 +699,7 @@ impl Server {
             "request.fetch" => self.fetch_request(p).await,
             "page.new" => {
                 let page = self.context(p)?.new_page().await?;
-                Ok(json!({"page": Server::enter(&self.reg, &self.out, page, text(p, "context")?)}))
+                Ok(json!({"page": Server::enter(&self.reg, &self.out, &self.recorder, page, text(p, "context")?)}))
             }
             "context.listen" => {
                 let kind = text(p, "kind")?;

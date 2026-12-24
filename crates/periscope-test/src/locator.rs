@@ -460,6 +460,12 @@ impl Locator {
         Ok(v["value"].as_u64().unwrap_or(0) as usize)
     }
 
+    /// Answers now, without waiting: whether a match is a password field. `None` when nothing matches.
+    pub(crate) async fn takes_secret(&self) -> Result<Option<bool>> {
+        let (v, _) = self.page.peek(&self.steps, json!({"name": "takesSecret"}), &self.describe()).await?;
+        Ok(v["value"].as_bool())
+    }
+
     /// Runs a function in the page with the element and `arg` as its arguments, such as `(el, n) => el.id + n`,
     /// after waiting for the element to be attached.
     pub async fn evaluate(&self, function: &str, arg: Option<Value>) -> Result<Value> {

@@ -756,12 +756,19 @@
     return { last };
   }
 
+  // Whether text typed into it is a password or a one-time code.
+  function takesSecret(el) {
+    const field = (el.tagName === 'LABEL' && el.control) || el;
+    return field.type === 'password' || /password|one-time-code/.test((field.getAttribute('autocomplete') || '').toLowerCase());
+  }
+
   // Answers at once, without waiting: the number of matches, whether the one match is visible, or an operation on it.
   function peek(steps, what) {
     try {
       const els = resolve(steps);
       if (what.name === 'count') return { status: 'ok', value: els.length };
       if (what.name === 'holdAll') { api.heldAll = els; return { status: 'ok', value: els.length }; }
+      if (what.name === 'takesSecret') return { status: 'ok', value: els.length ? els.some(takesSecret) : null };
       if (els.length > 1) return strict(els);
       if (what.name === 'visible') return { status: 'ok', value: els.length === 1 && isVisible(els[0]) };
       if (els.length === 0) return { status: 'gone' };

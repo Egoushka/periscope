@@ -14,6 +14,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use periscope_test::procgroup::{self, GroupChild};
 use periscope_test::resources;
+use periscope_test::trace;
 
 struct Options {
     config: Option<PathBuf>,
@@ -507,12 +508,31 @@ struct Task {
     attempt: usize,
 }
 
+/// Refuses a `trace` or `screenshot` value nobody knows before any test runs.
+fn check_modes(cfg: &Value) -> Result<(), String> {
+    let projects = cfg["projects"].as_array().into_iter().flatten().map(|p| &p["use"]);
+    for from in [cfg, &cfg["use"]].into_iter().chain(projects) {
+        trace::TraceMode::parse(&from["trace"]).map_err(|e| e.message)?;
+        trace::ScreenshotMode::parse(&from["screenshot"]).map_err(|e| e.message)?;
+    }
+    Ok(())
+}
+
+/// What a worker that died in the middle of a test left behind: `(the note for the error, the file)`.
+fn left_trace(started: Option<String>) -> (String, Option<String>) {
+    match started.filter(|f| Path::new(f).is_file()) {
+        Some(f) => (format!("Its trace stops where the worker did: {f}"), Some(f)),
+        None => ("There is no trace: none had started for this test.".into(), None),
+    }
+}
+
 async fn run_suite(opts: Options) -> Result<i32, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
     let config_path = find_config(&cwd, opts.config.as_ref())?;
     let base = config_path.parent().unwrap_or(&cwd).to_path_buf();
     let pkg = package_dir(&base)?;
     let cfg = load_config(&pkg, &config_path, &base)?;
+    check_modes(&cfg)?;
     let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
 
     let mut webserver = start_web_server(&cfg, &base).await?;
@@ -696,12 +716,14 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
                 };
                 for mut task in batch {
                     loop {
-                        if let Err(e) = worker.send(json!({"cmd": "run", "test": task.test.get("id"), "use": task.project_use, "project": task.project_name})).await {
+                        if let Err(e) = worker.send(json!({"cmd": "run", "test": task.test.get("id"), "use": task.project_use, "project": task.project_name, "attempt": task.attempt})).await {
                             let _ = tx.send(json!({"type": "result", "worker": worker.id, "key": task.key, "task": task.test, "project": task.project_name, "status": "failed", "error": e, "durationMs": 0, "attempt": task.attempt}));
                             break 'worker;
                         }
+                        let mut tracing = None;
                         let msg = loop {
                             match worker.read().await {
+                                Some(m) if m.get("type").and_then(Value::as_str) == Some("trace") => tracing = m["file"].as_str().map(str::to_string),
                                 Some(m) if m.get("type").and_then(Value::as_str) == Some("result") => break Some(m),
                                 Some(m) if m.get("type").and_then(Value::as_str) == Some("fatal") => break Some(m),
                                 Some(_) => continue,
@@ -725,7 +747,12 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
                                 let _ = tx.send(out);
                             }
                             None => {
-                                let _ = tx.send(json!({"type": "result", "worker": worker.id, "key": task.key, "task": task.test, "project": task.project_name, "status": "failed", "error": "worker exited before the test finished", "durationMs": 0, "attempt": task.attempt}));
+                                let (note, file) = left_trace(tracing);
+                                let mut out = json!({"type": "result", "worker": worker.id, "key": task.key, "task": task.test, "project": task.project_name, "status": "failed", "error": format!("worker exited before the test finished\n{note}"), "durationMs": 0, "attempt": task.attempt});
+                                if let Some(file) = file {
+                                    out["traceFile"] = json!(file);
+                                }
+                                let _ = tx.send(out);
                                 break 'worker;
                             }
                         }
@@ -779,6 +806,9 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
                 if !use_json {
                     println!("✗  {done}/{total} {label} ({}ms)", duration);
                     println!("   {}", err.lines().next().unwrap_or(""));
+                    if let Some(file) = msg.get("traceFile").and_then(Value::as_str) {
+                        println!("   trace: {file}");
+                    }
                 }
                 failures.push((label, err));
             }
@@ -797,6 +827,9 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
         }
         if let Some(file) = msg.get("traceFile") {
             row["traceFile"] = file.clone();
+        }
+        if let Some(files) = msg.get("screenshots") {
+            row["screenshots"] = files.clone();
         }
         results_json.push(row);
     }
@@ -1507,6 +1540,38 @@ where
     }
 }
 
+/// `trace check FILE`: 0 for a whole trace, 1 for one that is not, 2 when there is nothing to read.
+fn check_trace(args: &[String]) -> i32 {
+    let [cmd, file] = args else {
+        eprintln!("usage: periscope-test trace check <file>");
+        return 2;
+    };
+    if cmd != "check" {
+        eprintln!("periscope-test trace: unknown command \"{cmd}\"");
+        return 2;
+    }
+    let bytes = match std::fs::read(file) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("periscope-test trace: cannot read {file}: {e}");
+            return 2;
+        }
+    };
+    let found = trace::check(&bytes);
+    if !found.summary.is_empty() {
+        println!("{}\n", found.summary);
+    }
+    if found.problems.is_empty() {
+        println!("The trace is complete.");
+        return 0;
+    }
+    println!("The trace is NOT complete:");
+    for why in &found.problems {
+        println!("  {why}");
+    }
+    1
+}
+
 pub async fn main(args: Vec<String>) -> i32 {
     let Some(cmd) = args.first().map(String::as_str) else {
         eprintln!("usage: periscope-test <serve|run|bench|trace> ...");
@@ -1527,10 +1592,7 @@ pub async fn main(args: Vec<String>) -> i32 {
                 2
             }
         },
-        "trace" => {
-            eprintln!("periscope-test trace: not built yet");
-            2
-        }
+        "trace" => check_trace(&args[1..]),
         other => {
             eprintln!("periscope-test: unknown command \"{other}\"");
             2
