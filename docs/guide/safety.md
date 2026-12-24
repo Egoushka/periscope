@@ -37,7 +37,7 @@ The audit trail records the tool, a short summary and the outcome. Typed text is
 
 ## Browser permissions
 
-New browser contexts deny geolocation, camera, microphone, notifications and clipboard access. On Chromium a download lands in a quarantine folder of its session: the agent learns its name, size and hash, only a person signed in from a browser can fetch it, and it is deleted when the session closes. Other engines refuse downloads.
+New browser contexts deny geolocation, camera, microphone, notifications and clipboard access. On Chromium a download lands in a quarantine folder of its session: the agent learns its name, size and hash, only a person signed in from a browser can fetch it, and it is deleted when the session closes. At most 5 downloads run at once per engine, and all of them together may fill half of the engine's scratch disk. Other engines refuse downloads.
 
 ## Not verified
 

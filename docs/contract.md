@@ -22,7 +22,7 @@ Proxy and cookie callers are always Owner, and every non-GET request and WebSock
 - A live socket opened with a cookie sign-in closes when that sign-in ends (logout or expiry); input after that is dropped.
 
 ## REST + WS (UI and tests)
-- `GET /healthz` -> 200 `ok` ; `GET /api/stats` -> `{rssMb}` (control-plane process RSS) ; `GET /api/engines` `[{name, tier:"fetch"|"light"|"full", protocol, configured, available, reason?, footprintMb|null}]`: `available` is true only when the engine answered the control plane just now; otherwise `reason` says why in fixed words (no address). A session that `auto` opened on the fetch tier because browser engines refused carries `degraded` (the same words), and `session_open` prints it as a warning
+- `GET /healthz` -> 200 `ok` ; `GET /api/stats` -> `{rssMb}` (control-plane process RSS) ; `GET /api/engines` `[{name, tier:"fetch"|"light"|"full", protocol, configured, available, reason?, footprintMb|null}]`: `available` is true only when the engine answered the control plane just now; otherwise `reason` says why in fixed words (no address). A session that `auto` opened on the fetch tier because browser engines refused carries `degraded` (the same words), and `session_open` prints it as a warning; so does a session whose lists refused part of its profile (see Session proxy)
 - `GET /api/sessions`, `GET /api/sessions/{id}`; `POST /api/sessions` `{engine:"auto"|<engine>, profile?, purpose, policy:"read"|"act", driver:"agent"|"human"}` -> Session; `DELETE /api/sessions/{id}?saveProfile=<name>`
 - `POST /api/sessions/{id}/takeover`, `POST /api/sessions/{id}/handback` (releases a pending `handoff` call)
 - `GET /api/sessions/{id}/snapshot?ref=&depth=` -> `{url, title, nodes, text, tokens, pageTokens}`; whole page, or only the subtree under `ref` to `depth` levels below it (0 = the element alone); unknown ref -> 404. Never a diff.
@@ -118,14 +118,16 @@ No agent-supplied or page-initiated request may reach a non-public address or a 
 
 A session with `allow` or `deny` lists gets an exit proxy address of its own; every rule above still applies to it, and the lists can only refuse more.
 
-- `POST /session` on :9223 (engine token; a request with an `Origin` is refused) takes lines of `allow HOST` and `deny HOST`; one line that cannot be read refuses the whole request. The answer stays open. Its first line is `{proxy, probe, quarantine, key}`; `proved` follows when the probe name is asked for through that proxy. When the connection ends, for any reason, the address stops answering, open tunnels are cut and the quarantine folder is deleted. An address (`127.64.0.0/10`) is never reused while the process lives.
+- `POST /session` on :9223 (engine token; a request with an `Origin` is refused) takes lines of `allow HOST` and `deny HOST`; one line that cannot be read refuses the whole request. The answer stays open. Its first line is `{proxy, probe, quarantine, quarantineLimit, key}`; `proved` follows when the probe name is asked for through that proxy. When the connection ends, for any reason, the address stops answering, every open connection through it is closed (idle ones and tunnels) and the quarantine folder is deleted. The address is `127.0.0.1` with a port of its own, counted up from 10240 and never reused while the process lives; after the last one (about 55,000 sessions) no lease is given until the container restarts.
 - The control plane creates the browser context with that `proxyServer`, then loads the probe in a throwaway page before any profile is imported. If the proxy did not see it, the session is refused: an engine that ignores the setting cannot run with the lists silently off.
 - No lease means no session when there are lists.
+- An entry is `bank.example`, `*.bank.example` (subdomains only) or an IPv4 address. Both sides compare it with the host as a URL parser spells it, so `bücher.example` becomes `xn--bcher-kva.example`. An entry with no such spelling (a URL, a port, two hosts in one) refuses the session; the error gives its position, never its text. The exit proxy takes only the converted form and refuses the whole request for any other. The lists come from `session_open` and the REST call only; no block-list file is read.
+- Restoring a saved origin loads a page of it, so an origin of the profile that the lists refuse is skipped, never loaded. The session opens; `degraded`, the warning of `session_open` and the audit trail name the skipped origins (scheme, host and port only). Cookies are set for every site: setting one connects to nothing.
 
 | Engine | `allow`/`deny` | What is held, measured by `periscope-e2e` `shield` |
 | --- | --- | --- |
-| chromium | enforced | fetch, XHR, images, scripts, styles, frames, redirects, WebSocket, EventSource, beacons, workers (WebSockets in them too), popups |
-| moli | enforced | the same, for the features it has |
+| chromium | enforced | fetch, XHR, images, scripts, styles, frames, redirects, WebSocket, EventSource, beacons, workers (WebSockets in them too), popups and new tabs from a click |
+| moli | enforced | the same except images, which it does not load, and popups and new tabs: 1.1.31 loads nothing in either |
 | lightpanda | refused | 1.0.7 honours a per-context proxy for requests but sends WebSockets through the engine-wide proxy, which cannot tell the session |
 | firefox | refused | one proxy for the whole browser |
 | fetch | refused | no browser network |
@@ -136,12 +138,14 @@ Not held, on any engine:
 - An allowed site can itself pass data on; the lists limit where a page connects, not what it says there.
 - The proxy is a setting of the engine, not a network rule around it: code that took over the engine process could connect directly.
 - Without lists a page reaches any public host, as before.
-- Chromium resolves no names itself (`--host-resolver-rules` maps all but `127.*` to nothing), so a DNS prefetch cannot carry data out. The flag is checked by a unit test, not by watching DNS on a real engine.
+- DNS on Chromium: `--host-resolver-rules` maps every name and address but `127.0.0.1` to nothing, so that a lookup cannot carry data out. A unit test checks the flag. That no lookup happens was seen once, in the network log of the headless shell behind the proxy (security review of PR #39); no automated test watches DNS. The other engines have no such flag.
 
 ## Downloads
 
-- Chromium only. Each session's downloads go to its own folder on the engine's scratch (mode 0700, `noexec` tmpfs in the shipped compose file), named by the browser's id for them. Nothing opens them. They are deleted when the session closes. Other engines, and a session whose engine gives no lease, keep refusing downloads.
-- Limits: a download over 100 MB is cancelled once the browser reports the size; after 20 finished files or 200 MB in total the session refuses more; at most 5 downloads run at once per engine, all sessions together, because the browser does not say whose a starting download is. The scratch is a tmpfs, so these bytes are memory: about 700 MB for one session at worst.
+- Chromium only. Each session's downloads go to its own folder on the engine's scratch (mode 0700, on a `noexec` tmpfs in the shipped compose file), named by the browser's id for them. Nothing opens them. They are deleted when the session closes. Other engines, and a session whose engine gives no lease, keep refusing downloads.
+- Limits for one session: a download over 100 MB is cancelled once the browser reports the size; after 20 finished files or 200 MB the session refuses more.
+- Limits for one engine, all sessions together: 5 downloads at once, and a total of `quarantineLimit` bytes, running and kept. That is half of the disk the folder is on, at most 1 GiB; `/tmp` is a tmpfs of `PERISCOPE_SCRATCH_SIZE` (default 1 GB) in the shipped compose file, so 512 MB of memory. A page can fill these slots and so keep other sessions of that engine from downloading; closing the session frees them. The limits act on the browser's progress reports, so the total can be passed by what arrives between two of them; the size of the tmpfs is the hard end.
+- An engine that states no limit, or whose disk cannot be read, gets no downloads.
 - The agent's `downloads` tool gives name (wrapped as untrusted), size and SHA-256. Once a person has driven the session it gives the count only.
 - `GET /api/sessions/{id}/downloads` and `/downloads/{file}` are for a person signed in from a browser: any bearer token gets 403, the owner's included. A file is always sent as an `application/octet-stream` attachment, and each fetch is in the audit trail. Someone who holds the owner token can still sign in with it, so give agents the agent token.
 - Links to other programs: only http, https, ws, wss, about, data and blob addresses pass the page policy, so `mailto:`, `tel:` and app links are refused.
