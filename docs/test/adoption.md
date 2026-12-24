@@ -36,6 +36,6 @@ Other references: the website's `ci.yml` installs Chromium with `npx playwright 
 ## What a move needs
 
 - `@periscope/test` is not on npm and does not bring the runner binary. A script outside `periscope-test run` finds it through `PERISCOPE_TEST_BIN` or `PATH`.
-- All three are plain Node programs, so the runner's import mapping does not apply: they would import `@periscope/test` and `AxeBuilder` by name, not `playwright` and the default export of `@axe-core/playwright`.
-- `serviceWorkers: 'block'` is ignored without a message, so a page's service worker still registers. `talk-shots.mjs` is the only one that sets it.
+- All three are plain Node programs, so the runner's import mapping does not apply: they would import `@periscope/test` instead of `playwright`, and `@periscope/test/axe` (with `axe-core` installed) instead of `@axe-core/playwright`.
+- `serviceWorkers: 'block'` is ignored without a message: nothing in `ts/src` reads it. `talk-shots.mjs` is the only one that sets it.
 - Playwright's own selector words are missing: `a:visible` is an error here. None of the three scripts uses one.
