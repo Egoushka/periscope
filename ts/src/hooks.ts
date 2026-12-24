@@ -2,7 +2,7 @@
 // find their .ts/.js file the way the suite's bundler and TypeScript do.
 
 import { registerHooks } from 'node:module';
-import { dirname, resolve } from 'node:path';
+import { dirname, extname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 let installed = false;
@@ -11,7 +11,7 @@ export function installResolveHooks(indexPath: string) {
   if (installed) return;
   installed = true;
   const indexUrl = pathToFileURL(indexPath).href;
-  const axeUrl = pathToFileURL(resolve(dirname(indexPath), 'axe.ts')).href;
+  const axeUrl = pathToFileURL(resolve(dirname(indexPath), `axe${extname(indexPath)}`)).href;
   registerHooks({
     resolve(specifier, context, nextResolve) {
       if (specifier === '@playwright/test' || specifier === '@periscope/test') {

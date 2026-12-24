@@ -314,8 +314,9 @@ export class APIRequestContext {
     if (!this._requestId) {
       const params: any = {};
       if (this._contextId) params.context = this._contextId;
-      const r = await this._rpc.call('request.new', params);
+      const r: { request: string } = await this._rpc.call('request.new', params);
       this._requestId = r.request;
+      return r.request;
     }
     return this._requestId;
   }
@@ -681,10 +682,11 @@ export class Browser {
   isConnected() { return !this._closed; }
   version() { return this._version; }
   contexts() { return [...this._contexts]; }
-  async newContext(options: any = {}): Promise<Context> {
+  async newContext(given: any = {}): Promise<Context> {
+    const options = { ...(state.contextDefaults ?? {}), ...(given ?? {}) };
     const rpc = this._rpc();
     const r = await rpc.call('context.new', {});
-    const ctx = new Context(rpc, r.context, { ...(options ?? {}) });
+    const ctx = new Context(rpc, r.context, options);
     ctx._browser = this;
     this._contexts.add(ctx);
     this._testContexts?.add(ctx);
@@ -1427,7 +1429,7 @@ export class Locator {
     this.steps = steps;
   }
 
-  private get _loc() {
+  get _loc() {
     return { page: this.page.pageId, steps: this.steps };
   }
 
@@ -1901,7 +1903,7 @@ function pollMatchers(fn: Function, negated: boolean, options?: any) {
     for (;;) {
       try {
         const value = await fn();
-        const m = genericMatchers(value, negated);
+        const m: Record<string, (...args: any[]) => void> = genericMatchers(value, negated);
         m[name](...args);
         return;
       } catch (e) {

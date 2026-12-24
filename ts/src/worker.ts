@@ -3,7 +3,7 @@
 
 import { readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { dirname, extname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
 import { installResolveHooks } from './hooks.ts';
@@ -25,7 +25,8 @@ import {
 } from './api.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
-installResolveHooks(resolve(here, 'index.ts'));
+// `.ts` in the repository, `.js` in the built package.
+installResolveHooks(resolve(here, `index${extname(fileURLToPath(import.meta.url))}`));
 
 function emit(msg: any) {
   process.stdout.write(`${JSON.stringify(msg)}\n`);
@@ -303,7 +304,7 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
       title: test.title,
       titlePath: test.titlePath,
       file: test.file,
-      line: test.line ?? 1,
+      line: 1,
       column: 1,
       retry: 0,
       workerIndex: Math.max(0, (Number(workerId) || 1) - 1),
@@ -351,27 +352,29 @@ async function runWorker(cfg: WorkerConfig, specFiles: string[], workerId: strin
         browserObj = await ensureBrowser();
         hookFixtures = { ...hookFixtures, browser: browserObj };
       }
+      // As in Playwright, the config and `test.use` options also apply to contexts a test opens itself.
+      const contextDefaults: any = {
+        viewport: testCfg.viewport === undefined ? { width: 1280, height: 720 } : testCfg.viewport,
+        colorScheme: testCfg.colorScheme ?? 'light',
+        reducedMotion: testCfg.reducedMotion,
+        javaScriptEnabled: testCfg.javaScriptEnabled,
+        extraHTTPHeaders: testCfg.extraHTTPHeaders,
+        offline: testCfg.offline,
+        userAgent: testCfg.userAgent,
+        deviceScaleFactor: testCfg.deviceScaleFactor,
+        isMobile: testCfg.isMobile,
+        hasTouch: testCfg.hasTouch,
+        screen: testCfg.screen,
+        baseURL: testCfg.baseURL,
+        permissions: testCfg.permissions,
+        storageState: testCfg.storageState,
+      };
+      for (const k of Object.keys(contextDefaults)) if (contextDefaults[k] === undefined) delete contextDefaults[k];
+      state.contextDefaults = contextDefaults;
       await ensureBeforeAll(test, hookFixtures);
       if (browserObj) browserObj._testContexts = new Set();
       if (needed.context && browserObj) {
-        const defaults: any = {
-          viewport: testCfg.viewport === undefined ? { width: 1280, height: 720 } : testCfg.viewport,
-          colorScheme: testCfg.colorScheme ?? 'light',
-          reducedMotion: testCfg.reducedMotion,
-          javaScriptEnabled: testCfg.javaScriptEnabled,
-          extraHTTPHeaders: testCfg.extraHTTPHeaders,
-          offline: testCfg.offline,
-          userAgent: testCfg.userAgent,
-          deviceScaleFactor: testCfg.deviceScaleFactor,
-          isMobile: testCfg.isMobile,
-          hasTouch: testCfg.hasTouch,
-          screen: testCfg.screen,
-          baseURL: testCfg.baseURL,
-          permissions: testCfg.permissions,
-          storageState: testCfg.storageState,
-        };
-        for (const k of Object.keys(defaults)) if (defaults[k] === undefined) delete defaults[k];
-        context = await browserObj.newContext(defaults);
+        context = await browserObj.newContext();
         if (needed.page) page = await context.newPage();
       }
       if (needed.request) {

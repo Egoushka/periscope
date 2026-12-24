@@ -212,7 +212,8 @@ extensionless relative TypeScript imports the way the suites' bundler/tsconfig d
   `locator.allTextContents/allInnerTexts`.
 - `browser.newContext(options)` honors `viewport`, `deviceScaleFactor`, `isMobile`,
   `hasTouch`, `userAgent`, `screen`, `colorScheme`, `reducedMotion`, `javaScriptEnabled`,
-  `permissions`, `extraHTTPHeaders` and `offline` for each page it creates. `devices`
+  `permissions`, `extraHTTPHeaders` and `offline` for each page it creates. Options left out
+  come from the config and `test.use()`, as in Playwright. `devices`
   exports `Desktop Chrome`, `Pixel 5`, `Pixel 7` and `iPhone 12` presets.
 - `chromium.launch()` / `chromium.executablePath()` for scripts that use Playwright as a
   library (`T8`), and
@@ -286,3 +287,13 @@ extensionless relative TypeScript imports the way the suites' bundler/tsconfig d
   cases excluded) and stable failures per tool.
 - Writes `docs/measurements/<date>-<suite>.md` (or `--out`); `--name` overrides the suite
   name in the filename. Only `--against playwright` is supported today.
+
+## The npm package
+
+`ts/` is `@periscope/test`: `npm run build` writes JavaScript and types to `ts/dist`, and only that is packed. It is not published yet (`"private": true`).
+
+`periscope-test run` picks the package in this order: `PERISCOPE_TEST_PACKAGE`, the nearest `node_modules/@periscope/test` above the config, the checkout the binary was built from. A checkout runs its sources, a published package its build, because Node does not strip types under `node_modules`.
+
+Node 22.18 or 23.6 and later: earlier versions do not run a TypeScript spec without a flag.
+
+`npm test` in `ts/` needs a built runner (`cargo build -p periscope-test`, or `PERISCOPE_TEST_BIN`) and Linux: it reads `/proc` to check that no process outlives a run.

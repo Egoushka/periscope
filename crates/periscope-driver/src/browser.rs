@@ -64,7 +64,7 @@ pub struct Context {
     ctx: Option<String>,
 }
 
-/// Maps the permission names suites use to the Chromium protocol names, as Playwright does.
+/// Maps the permission names suites use to the Chromium protocol names.
 fn cdp_permission(name: &str) -> &str {
     match name {
         "clipboard-read" => "clipboardReadWrite",
