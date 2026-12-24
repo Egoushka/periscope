@@ -14,4 +14,6 @@ hickory-resolver = { version = "0.26", optional = true }
 url = { version = "2", optional = true }
 
 [dev-dependencies]
+# Turns `guard` on for this crate's own tests, so `cargo test -p periscope-net` alone runs all of them.
+periscope-net = { path = ".", features = ["guard"] }
 tokio = { version = "1", features = ["macros", "rt"] }
