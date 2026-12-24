@@ -1918,7 +1918,6 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "futures-util",
- "hickory-resolver",
  "periscope-driver",
  "periscope-http",
  "periscope-net",

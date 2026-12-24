@@ -851,6 +851,15 @@ pub struct KernelResponse {
     pub body: Vec<u8>,
 }
 
+/// What [`Kernel::fetch_page`] got after the last hop.
+pub struct FetchedPage {
+    pub url: Url,
+    pub content_type: Option<String>,
+    /// The answer is a redirect the transport does not follow.
+    pub unfollowed_redirect: bool,
+    pub bytes: Vec<u8>,
+}
+
 impl Kernel {
     pub fn new(guard: NetGuard) -> Self {
         let resolver = system_resolver().expect("system resolver");
@@ -1083,6 +1092,29 @@ impl Kernel {
             cookies: response_cookies,
             headers: response_headers,
             body: response_body,
+        })
+    }
+
+    /// One GET for the fetch tier: the guard on every hop, no session scope, no extraction. The address and body
+    /// are raw page data, so the caller redacts and wraps them before anything reaches an agent.
+    pub async fn fetch_page(
+        &self,
+        url: Url,
+        user_agent: &str,
+        limits: &RequestLimits,
+    ) -> Result<FetchedPage, RequestError> {
+        let scope = RequestScope::default();
+        let headers = [("user-agent".to_string(), user_agent.to_string())];
+        let fetch = self.fetch_raw(url, "GET", None, &headers, &scope, None, None, limits);
+        let raw = tokio::time::timeout(limits.timeout, fetch)
+            .await
+            .map_err(|_| RequestError::Timeout(limits.timeout))??;
+        Ok(FetchedPage {
+            unfollowed_redirect: (300..400).contains(&raw.status)
+                && raw.headers.contains_key("location"),
+            url: raw.final_url,
+            content_type: raw.content_type,
+            bytes: raw.bytes,
         })
     }
 

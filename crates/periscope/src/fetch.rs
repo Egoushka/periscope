@@ -1,7 +1,6 @@
 //! Tier 0: plain HTTP plus a small HTML-to-text pass. No JavaScript, reading only.
-use crate::netpolicy::{NetGuard, resolve_checked, system_resolver};
-use hickory_resolver::TokioResolver;
-use std::sync::Arc;
+use crate::netpolicy::NetGuard;
+use crate::request::{Kernel, RequestError, RequestLimits};
 use std::time::Duration;
 use url::Url;
 
@@ -29,17 +28,6 @@ pub enum FetchError {
     ReadOnly(String),
     #[error("nothing to go back to")]
     NoHistory,
-}
-
-fn error_chain(e: &dyn std::error::Error) -> String {
-    let mut out = e.to_string();
-    let mut src = e.source();
-    while let Some(s) = src {
-        out.push_str(": ");
-        out.push_str(&s.to_string());
-        src = s.source();
-    }
-    out
 }
 
 struct Loaded {
@@ -85,34 +73,9 @@ impl FetchLimits {
     }
 }
 
-/// Resolves once, refuses if any address is non-public, and hands that same list to the connection,
-/// so a second lookup cannot swap the address (DNS rebinding). Runs for every redirect hop too.
-struct GuardedResolver {
-    guard: NetGuard,
-    resolver: TokioResolver,
-}
-
-impl reqwest::dns::Resolve for GuardedResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let guard = self.guard.clone();
-        let resolver = self.resolver.clone();
-        Box::pin(async move {
-            let host = name.as_str().to_string();
-            let ips = resolve_checked(&host, guard.exempt_name(&host), &resolver)
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
-            let addrs: Vec<std::net::SocketAddr> = ips
-                .into_iter()
-                .map(|ip| std::net::SocketAddr::new(ip, 0))
-                .collect();
-            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
-}
-
 /// One read-only page with back history. Callers bound requests with `tokio::time::timeout`.
 pub struct FetchPage {
-    client: reqwest::Client,
+    kernel: Kernel,
     guard: NetGuard,
     limits: FetchLimits,
     current: Option<Loaded>,
@@ -131,34 +94,8 @@ impl FetchPage {
     }
 
     pub fn with_config(guard: NetGuard, limits: FetchLimits) -> Self {
-        let guard_for_client = guard.clone();
-        let redirects = reqwest::redirect::Policy::custom(move |a| {
-            if a.previous().len() >= MAX_REDIRECTS {
-                return a.error("too many redirects");
-            }
-            if !matches!(a.url().scheme(), "http" | "https") {
-                return a.error("redirect to a non-http(s) scheme");
-            }
-            match guard_for_client.check_request(a.url().as_str()) {
-                Ok(()) => a.follow(),
-                Err(e) => a.error(e),
-            }
-        });
-        let resolver = system_resolver().expect("system resolver");
-        let client = reqwest::Client::builder()
-            .user_agent("periscope-fetch/0.1")
-            // A proxy would resolve the target name itself and skip the resolver check below.
-            .no_proxy()
-            .dns_resolver(Arc::new(GuardedResolver {
-                guard: guard.clone(),
-                resolver,
-            }))
-            .redirect(redirects)
-            .timeout(limits.timeout)
-            .build()
-            .expect("reqwest client");
         FetchPage {
-            client,
+            kernel: Kernel::new(guard.clone()),
             guard,
             limits,
             current: None,
@@ -178,40 +115,30 @@ impl FetchPage {
         self.guard
             .check_request(u.as_str())
             .map_err(FetchError::Refused)?;
-        let mut resp = self
-            .client
-            .get(u)
-            .send()
+        let limits = RequestLimits {
+            timeout: self.limits.timeout,
+            max_body: self.limits.max_body,
+            max_decoded: self.limits.max_body,
+            // The limit counts requests, the transport counts the redirects between them.
+            max_redirects: MAX_REDIRECTS - 1,
+        };
+        let page = self
+            .kernel
+            .fetch_page(u, "periscope-fetch/0.1", &limits)
             .await
-            .map_err(|e| FetchError::Http(error_chain(&e.without_url())))?;
-        if resp.status().is_redirection() && resp.headers().contains_key("location") {
+            .map_err(|e| match e {
+                RequestError::TooLarge(n) => FetchError::TooLarge(n),
+                RequestError::Http(why) => FetchError::Http(why),
+                e => FetchError::Http(e.to_string()),
+            })?;
+        if page.unfollowed_redirect {
             return Err(FetchError::Refused(
                 "redirect to an unsupported target".into(),
             ));
         }
-        let max = self.limits.max_body;
-        if resp.content_length().is_some_and(|n| n > max as u64) {
-            return Err(FetchError::TooLarge(max));
-        }
-        let final_url = resp.url().clone();
-        let is_html = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .map(|c| c.contains("html"))
-            .unwrap_or(true);
-        let mut bytes = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| FetchError::Http(error_chain(&e.without_url())))?
-        {
-            if bytes.len() + chunk.len() > max {
-                return Err(FetchError::TooLarge(max));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let body = String::from_utf8_lossy(&bytes).into_owned();
+        let final_url = page.url;
+        let is_html = page.content_type.is_none_or(|c| c.contains("html"));
+        let body = String::from_utf8_lossy(&page.bytes).into_owned();
         let (title, items) = if is_html {
             parse_html(&body, &final_url)
         } else {
@@ -322,6 +249,7 @@ impl FetchPage {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::Arc;
 
     pub(crate) async fn serve(routes: Vec<(&'static str, String)>) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -501,6 +429,20 @@ pub(crate) mod tests {
         assert!(matches!(e, FetchError::Http(_)), "{e}");
         assert_eq!(first_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(second_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_loop_stops_at_the_hop_limit() {
+        let (base, hits) = serve_raw(|_| "HTTP/1.1 302 Found\r\nlocation: /again\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()).await;
+        let mut p = FetchPage::with_config(
+            NetGuard::default().with_exempt("127.0.0.1"),
+            FetchLimits::default(),
+        );
+        assert!(p.goto(&format!("{base}/")).await.is_err());
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_REDIRECTS
+        );
     }
 
     #[tokio::test]

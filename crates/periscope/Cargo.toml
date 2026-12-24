@@ -40,7 +40,6 @@ url = "2"
 regex = "1"
 png = "0.17"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-hickory-resolver = "0.26"
 ed25519-dalek = { version = "2", optional = true }
 
 [dev-dependencies]

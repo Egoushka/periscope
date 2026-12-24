@@ -182,11 +182,6 @@ impl NetGuard {
         self.exempt.allows(&host, port)
     }
 
-    /// True when the host is exempt for some port, for a client whose resolver sees no port.
-    pub fn exempt_name(&self, host: &str) -> bool {
-        self.exempt.names(&host.trim_end_matches('.').to_ascii_lowercase())
-    }
-
     /// No DNS: refuses non-public IP literals (the URL parser has already folded decimal, hex, octal and IPv4-mapped
     /// forms into one), loopback names and engine service names. Used for page-initiated requests (WebSocket
     /// upgrades included, where the engine reports them) and redirect hops. The text never names the address,

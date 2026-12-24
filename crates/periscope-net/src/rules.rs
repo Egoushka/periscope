@@ -124,11 +124,6 @@ impl Exemptions {
         self.0.extend(other.0);
     }
 
-    /// True when the host is listed for any port. For a caller that cannot know the port; prefer [`Self::allows`].
-    pub fn names(&self, host: &str) -> bool {
-        self.0.iter().any(|e| e.host == host)
-    }
-
     /// `host` without brackets or a trailing dot, in lower case.
     pub fn allows(&self, host: &str, port: Option<u16>) -> bool {
         let v6 = host.parse::<Ipv6Addr>().ok();
