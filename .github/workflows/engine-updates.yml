@@ -1,0 +1,54 @@
+name: engine-updates
+
+# Hourly: does the Chromium pinned on main lack a Critical or High fix that stable already has? One issue, updated in place,
+# closed when the pin catches up. It reads the pin, not the deployed image: a release and a deploy still have to follow.
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: engine-updates
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  chromium:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TITLE: "Chromium is missing security fixes"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # 0 nothing missing, 1 a fix is missing, anything else fails the run: unread posts are not a pass.
+      - name: Compare the pin with stable
+        id: check
+        run: |
+          rc=0
+          python3 scripts/engine-updates.py --body "$RUNNER_TEMP/body.md" || rc=$?
+          [ "$rc" -le 1 ] || exit "$rc"
+          echo "missing=$rc" >> "$GITHUB_OUTPUT"
+      - name: Open, update or close the issue
+        env:
+          MISSING: ${{ steps.check.outputs.missing }}
+        run: |
+          n="$(gh issue list --state open --author 'app/github-actions' --limit 100 --json number,title --jq 'map(select(.title == env.TITLE)) | .[0].number // empty')"
+          if [ "$MISSING" = 1 ]; then
+            if [ -z "$n" ]; then
+              gh issue create --title "$TITLE" --body-file "$RUNNER_TEMP/body.md"
+            elif [ "$(gh issue view "$n" --json body --jq .body)" != "$(cat "$RUNNER_TEMP/body.md")" ]; then
+              gh issue edit "$n" --body-file "$RUNNER_TEMP/body.md"
+            fi
+          elif [ -n "$n" ]; then
+            gh issue close "$n" --comment "The pinned Chromium has every Critical and High fix of stable."
+          fi

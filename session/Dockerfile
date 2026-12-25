@@ -32,9 +32,9 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /dl
 
-# chrome-headless-shell from Chrome for Testing (not full Chrome). The sha256 is of the zip as downloaded on 2026-12-08.
-ARG CHROME_VERSION=158.0.8127.107
-ARG CHROME_SHA256=a471489f6d63a8bf235009d2a74f4465e9adff3c79eb8620602775a284b999af
+# chrome-headless-shell from Chrome for Testing (not full Chrome). The sha256 is of the zip as downloaded on 2026-12-25.
+ARG CHROME_VERSION=159.0.8154.112
+ARG CHROME_SHA256=698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802
 RUN curl --proto '=https' --tlsv1.2 -fsSL -o chs.zip \
       "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chrome-headless-shell-linux64.zip" \
  && echo "${CHROME_SHA256}  chs.zip" | sha256sum -c - \

@@ -6,7 +6,7 @@ One image runs one browser engine per container. The compose file starts four se
 
 | `ENGINE` | Engine | Version | Protocol | Notes |
 | --- | --- | --- | --- | --- |
-| `chromium` | chrome-headless-shell | 158.0.8127.107 | CDP | `--remote-debugging-port`, `--no-sandbox` |
+| `chromium` | chrome-headless-shell | 159.0.8154.112 | CDP | `--remote-debugging-port`, `--no-sandbox` |
 | `firefox` | Firefox | 161.0.1 | WebDriver BiDi (`ws://<host>:9222/session`) | `--headless --no-remote` |
 | `moli` | moli | v1.1.31 | CDP | `serve --layout` |
 | `lightpanda` | Lightpanda | 1.0.7 | CDP | `serve`; AGPL-3.0 |
