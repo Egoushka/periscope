@@ -23,12 +23,15 @@ test('the installed package runs a spec', async ({ page }) => {
 `;
 
 const consumer = `
-import { chromium, defineConfig, expect, test, type Locator, type Page } from '@periscope/test';
+import { chromium, defineConfig, expect, test, type BrowserContext, type Locator, type Page } from '@periscope/test';
 import AxeBuilder from '@periscope/test/axe';
 
 export default defineConfig({ timeout: 1000 });
 export async function use(page: Page): Promise<string | null> {
   const button: Locator = page.getByRole('button', { name: 'Go' });
+  const context: BrowserContext = await (await chromium.launch()).newContext();
+  await context.close();
+  await button.page().mouse.click(1, 1);
   await button.click();
   await expect(button).toBeVisible();
   await new AxeBuilder({ page }).analyze();

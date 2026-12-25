@@ -1,6 +1,7 @@
 // @periscope/test: the Playwright-compatible surface used by the specs, plus the library binding.
 
 export { expect, Page, Locator, FrameLocator, Request, Response, Route, Context, Browser, APIRequestContext, APIResponse } from './api.ts';
+export type { Context as BrowserContext } from './api.ts';
 export { AxeBuilder } from './axe.ts';
 export { Dialog, Download, FileChooser } from './events.ts';
 export type { InputFile } from './events.ts';

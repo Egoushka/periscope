@@ -214,6 +214,12 @@ impl Page {
         }
     }
 
+    /// A press and a release at one point, `clicks` times, as Playwright's `mouse.click` makes them.
+    pub async fn mouse_click(&self, x: f64, y: f64, button: &str, clicks: u32, delay_ms: u64) -> Result<()> {
+        self.press_is_in(None);
+        Ok(self.inner.page.mouse_click_with_options(x, y, Self::mouse_button(button)?, clicks, delay_ms, &[]).await?)
+    }
+
     pub async fn mouse_down(&self, x: f64, y: f64, button: &str) -> Result<()> {
         self.press_is_in(None);
         Ok(self.inner.page.mouse_down(x, y, Self::mouse_button(button)?).await?)

@@ -239,4 +239,5 @@ Success means:
 
 - 2026-12-23: worker process groups, sweep on exit or signal, worker count from free memory, process-tree tests.
 - 2026-12-24: click options, `dblclick`, `tap`, `and`, `dispatchEvent`, `selectText`, `blur`, state readers; per-call `timeout` honoured by the TypeScript locator; `selectOption` matches a label again.
-- Open in Phase 0: `hub-restart-blank.spec.ts` times out at `navigator.serviceWorker.ready`; re-run it on its real fixture with one worker.
+- 2026-12-25: `hub-restart-blank.spec.ts` on wheelhouse's real fixture, one worker: 3 of 3 passed in two runs on f593bb2, peak 0.63 GiB (PSS of the whole process tree), no process left alive. Phase 0 has nothing open.
+- 2026-12-25: frame locators, `setInputFiles`, popup/download/filechooser events, `page.clock` and `routeWebSocket` are on main, each with a file in `crates/periscope-test/tests/specs`. A type check of the owner's suites against the package found `page.mouse.click` and `locator.page()` missing (added) and `locator.evaluateHandle` (one use, wheelhouse `surfaces.spec.ts`; needs element handles in the driver, open).

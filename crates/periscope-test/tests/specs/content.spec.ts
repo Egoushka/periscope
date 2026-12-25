@@ -47,3 +47,23 @@ test('rejects and resolves take every matcher', async () => {
   expect(await failure(expect(no()).rejects.toThrow('other'))).toContain('no such file');
   expect(() => { throw new Error('sync'); }).toThrow('sync');
 });
+
+test('mouse.click and dblclick act at a point, with the button asked for', async ({ page }) => {
+  const html = `<div id=box style="position:fixed;left:0;top:0;width:200px;height:100px"></div><ul></ul>
+    <script>for (const type of ['click', 'dblclick', 'contextmenu']) box.addEventListener(type, (e) => {
+      e.preventDefault();
+      document.querySelector('ul').append(Object.assign(document.createElement('li'), { textContent: type + '@' + e.clientX + ',' + e.clientY }));
+    })</script>`;
+  await page.goto(`data:text/html,${encodeURIComponent(html)}`);
+  await page.mouse.click(20, 30);
+  await page.mouse.dblclick(40, 50);
+  await page.mouse.click(60, 70, { button: 'right' });
+  await expect(page.locator('li')).toHaveText(['click@20,30', 'click@40,50', 'click@40,50', 'dblclick@40,50', 'contextmenu@60,70']);
+});
+
+test('a locator names the page it is on', async ({ page }) => {
+  await page.setContent('<button>Go</button>');
+  expect(page.getByRole('button').page()).toBe(page);
+  expect(page.locator('body').getByRole('button').first().page()).toBe(page);
+  expect(page.frameLocator('iframe').locator('p').page()).toBe(page);
+});

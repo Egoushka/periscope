@@ -887,6 +887,17 @@ impl Server {
                 .mouse_up(typed(p, "x")?, typed(p, "y")?, p.get("button").and_then(Value::as_str).unwrap_or("left"))
                 .await
                 .map(|_| json!({})),
+            "page.mouseClick" => self
+                .page(p)?
+                .mouse_click(
+                    typed(p, "x")?,
+                    typed(p, "y")?,
+                    p.get("button").and_then(Value::as_str).unwrap_or("left"),
+                    typed(p, "clickCount")?,
+                    typed(p, "delay")?,
+                )
+                .await
+                .map(|_| json!({})),
             "page.mouseWheel" => self.page(p)?.mouse_wheel(typed(p, "deltaX")?, typed(p, "deltaY")?).await.map(|_| json!({})),
             "page.routePatterns" => {
                 let patterns: Vec<String> = typed(p, "patterns")?;

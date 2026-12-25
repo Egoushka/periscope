@@ -928,6 +928,14 @@ class Mouse {
   async up(opts?: any) {
     await this.page._rpc().call('page.mouseUp', { page: this.page.pageId, x: this.x, y: this.y, button: opts?.button ?? 'left' });
   }
+  async click(x: number, y: number, opts?: { button?: string; clickCount?: number; delay?: number }) {
+    await this.page._rpc().call('page.mouseClick', { page: this.page.pageId, x, y, button: opts?.button ?? 'left', clickCount: opts?.clickCount ?? 1, delay: opts?.delay ?? 0 });
+    this.x = x;
+    this.y = y;
+  }
+  async dblclick(x: number, y: number, opts?: { button?: string; delay?: number }) {
+    await this.click(x, y, { ...opts, clickCount: 2 });
+  }
   async wheel(deltaX: number, deltaY: number) {
     await this.page._rpc().call('page.mouseWheel', { page: this.page.pageId, deltaX, deltaY });
   }
@@ -1618,58 +1626,60 @@ function pointerParams(opts?: any): any {
 }
 
 export class Locator {
-  page: Page;
+  _page: Page;
   steps: any[];
   constructor(page: Page, steps: any[]) {
-    this.page = page;
+    this._page = page;
     this.steps = steps;
   }
 
+  page(): Page { return this._page; }
+
   get _loc() {
-    return { page: this.page.pageId, steps: this.steps };
+    return { page: this._page.pageId, steps: this.steps };
   }
 
   private async _act(method: string, params: any = {}, opts?: any) {
     if (opts?.timeout !== undefined) params = { ...params, timeoutMs: opts.timeout === 0 ? NO_LIMIT_MS : opts.timeout };
     // Inside a test the limit follows the test's own, which `test.setTimeout` may have moved.
     const timeoutMs = params?.timeoutMs ?? (state.currentTest ? state.actionTimeoutMs : undefined);
-    return this.page._rpc().call(`locator.${method}`, { locator: this._loc, ...params, timeoutMs });
+    return this._page._rpc().call(`locator.${method}`, { locator: this._loc, ...params, timeoutMs });
   }
 
   locator(selector: string, opts?: any): Locator {
-    return new Locator(this.page, [...this.steps, { kind: 'css', selector }, ...(opts ? filterSteps(this, opts) : [])]);
+    return new Locator(this._page, [...this.steps, { kind: 'css', selector }, ...(opts ? filterSteps(this, opts) : [])]);
   }
   getByRole(role: string, opts?: any): Locator {
-    return new Locator(this.page, [...this.steps, roleStep(role, opts)]);
+    return new Locator(this._page, [...this.steps, roleStep(role, opts)]);
   }
   getByText(text: any, opts?: any): Locator {
-    return new Locator(this.page, [...this.steps, { kind: 'text', text: userText(text, !!opts?.exact) }]);
+    return new Locator(this._page, [...this.steps, { kind: 'text', text: userText(text, !!opts?.exact) }]);
   }
   getByLabel(text: any, opts?: any): Locator {
-    return new Locator(this.page, [...this.steps, { kind: 'label', text: userText(text, !!opts?.exact) }]);
+    return new Locator(this._page, [...this.steps, { kind: 'label', text: userText(text, !!opts?.exact) }]);
   }
   getByPlaceholder(text: any, opts?: any): Locator {
-    return new Locator(this.page, [...this.steps, { kind: 'placeholder', text: userText(text, !!opts?.exact) }]);
+    return new Locator(this._page, [...this.steps, { kind: 'placeholder', text: userText(text, !!opts?.exact) }]);
   }
   getByTitle(text: any, opts?: any): Locator {
-    return new Locator(this.page, [...this.steps, { kind: 'title', text: userText(text, !!opts?.exact) }]);
+    return new Locator(this._page, [...this.steps, { kind: 'title', text: userText(text, !!opts?.exact) }]);
   }
   getByAltText(text: any, opts?: any): Locator {
-    return new Locator(this.page, [...this.steps, { kind: 'alt', text: userText(text, !!opts?.exact) }]);
+    return new Locator(this._page, [...this.steps, { kind: 'alt', text: userText(text, !!opts?.exact) }]);
   }
   getByTestId(id: string): Locator {
-    return new Locator(this.page, [...this.steps, { kind: 'testId', id }]);
+    return new Locator(this._page, [...this.steps, { kind: 'testId', id }]);
   }
   first(): Locator { return this.nth(0); }
   last(): Locator { return this.nth(-1); }
-  nth(index: number): Locator { return new Locator(this.page, [...this.steps, { kind: 'nth', index }]); }
-  filter(opts: any): Locator { return new Locator(this.page, [...this.steps, ...filterSteps(this, opts)]); }
+  nth(index: number): Locator { return new Locator(this._page, [...this.steps, { kind: 'nth', index }]); }
+  filter(opts: any): Locator { return new Locator(this._page, [...this.steps, ...filterSteps(this, opts)]); }
   or(other: Locator): Locator {
-    return new Locator(this.page, [{ kind: 'or', left: this.steps, right: other.steps }]);
+    return new Locator(this._page, [{ kind: 'or', left: this.steps, right: other.steps }]);
   }
 
   and(other: Locator): Locator {
-    return new Locator(this.page, [...this.steps, { kind: 'and', right: other.steps }]);
+    return new Locator(this._page, [...this.steps, { kind: 'and', right: other.steps }]);
   }
 
   frameLocator(selector: string): FrameLocator { return this.locator(selector).contentFrame(); }
@@ -1678,7 +1688,7 @@ export class Locator {
   async click(opts?: any) { await this._act('click', pointerParams(opts), opts); }
   async dblclick(opts?: any) { await this._act('click', { ...pointerParams(opts), clickCount: 2 }, opts); }
   async dragTo(target: Locator, opts: any = {}) {
-    if (target.page !== this.page) throw new PeriscopeError('invalid', 'locator.dragTo: the target is on another page');
+    if (target._page !== this._page) throw new PeriscopeError('invalid', 'locator.dragTo: the target is on another page');
     const params: any = { target: target._loc };
     for (const key of ['sourcePosition', 'targetPosition', 'steps', 'force', 'trial']) if (opts[key] !== undefined) params[key] = opts[key];
     await this._act('dragTo', params, opts);
@@ -1795,20 +1805,20 @@ export class FrameLocator {
   constructor(owner: Locator) { this._owner = owner; }
 
   private _in(inner: Locator): Locator {
-    return new Locator(this._owner.page, [...this._owner.steps, { kind: 'frame' }, ...inner.steps]);
+    return new Locator(this._owner._page, [...this._owner.steps, { kind: 'frame' }, ...inner.steps]);
   }
 
   locator(selector: string | Locator, opts?: any): Locator {
-    const inner = selector instanceof Locator ? (opts ? selector.filter(opts) : selector) : this._owner.page.locator(selector, opts);
+    const inner = selector instanceof Locator ? (opts ? selector.filter(opts) : selector) : this._owner._page.locator(selector, opts);
     return this._in(inner);
   }
-  getByRole(role: string, opts?: any): Locator { return this._in(this._owner.page.getByRole(role, opts)); }
-  getByText(text: any, opts?: any): Locator { return this._in(this._owner.page.getByText(text, opts)); }
-  getByLabel(text: any, opts?: any): Locator { return this._in(this._owner.page.getByLabel(text, opts)); }
-  getByPlaceholder(text: any, opts?: any): Locator { return this._in(this._owner.page.getByPlaceholder(text, opts)); }
-  getByTitle(text: any, opts?: any): Locator { return this._in(this._owner.page.getByTitle(text, opts)); }
-  getByAltText(text: any, opts?: any): Locator { return this._in(this._owner.page.getByAltText(text, opts)); }
-  getByTestId(id: string): Locator { return this._in(this._owner.page.getByTestId(id)); }
+  getByRole(role: string, opts?: any): Locator { return this._in(this._owner._page.getByRole(role, opts)); }
+  getByText(text: any, opts?: any): Locator { return this._in(this._owner._page.getByText(text, opts)); }
+  getByLabel(text: any, opts?: any): Locator { return this._in(this._owner._page.getByLabel(text, opts)); }
+  getByPlaceholder(text: any, opts?: any): Locator { return this._in(this._owner._page.getByPlaceholder(text, opts)); }
+  getByTitle(text: any, opts?: any): Locator { return this._in(this._owner._page.getByTitle(text, opts)); }
+  getByAltText(text: any, opts?: any): Locator { return this._in(this._owner._page.getByAltText(text, opts)); }
+  getByTestId(id: string): Locator { return this._in(this._owner._page.getByTestId(id)); }
   frameLocator(selector: string): FrameLocator { return this.locator(selector).contentFrame(); }
   owner(): Locator { return this._owner; }
   first(): FrameLocator { return this._owner.first().contentFrame(); }
@@ -2029,7 +2039,7 @@ function locatorExpect(locator: Locator, negated: boolean) {
     if (options?.timeout !== undefined) params.timeoutMs = options.timeout;
     if (negated) params.not = true;
     try {
-      await locator.page._rpc().call(`expect.${method}`, { locator: locator._loc, ...params });
+      await locator._page._rpc().call(`expect.${method}`, { locator: locator._loc, ...params });
     } catch (e: any) {
       if (e instanceof PeriscopeError) throw new AssertionError(e.message);
       throw e;

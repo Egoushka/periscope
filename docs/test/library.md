@@ -170,6 +170,7 @@ A step is tagged by `kind`: `css {selector}`, `role {role, name?, level?, checke
 | `page.setExtraHeaders` | `page`, `headers` | `{}` |
 | `page.setOffline` | `page`, `offline` | `{}` |
 | `page.mouseMove`, `page.mouseDown`, `page.mouseUp`, `page.mouseWheel` | `page`, coordinates/button/deltas | `{}` |
+| `page.mouseClick` | `page`, `x`, `y`, `button`, `clickCount`, `delay` (ms held) | `{}` |
 | `page.clock` | `page`, `steps`: `{type, at, value?}` with `type` `install`, `setFixedTime`, `setSystemTime`, `runFor`, `fastForward`, `pauseAt`, `resume`, `at` the real time and `value` a time or length, all in milliseconds; `past?`: the steps were taken before this page opened | `{}` |
 | `page.answerSockets` | `page`, `document`, `messages`: `{socket, type}` with `type` `passthrough`, `connect`, `open`, `toPage`/`toServer` (`text` or `base64`), `closePage`/`closeServer` (`code?`, `reason?`) | `{}` |
 | `page.listen` | `page`, `kind` (`console`, `pageerror`, `request`, `route`, `response`, `requestfinished`, `requestfailed`, `websocket`, `wsroute`, `navigation`, `worker`, `load`, `domcontentloaded`, `download`, `filechooser`, `dialog`) | `{}`; a page that is gone sends `page.closed` unasked |
@@ -239,7 +240,7 @@ extensionless relative TypeScript imports the way the suites' bundler/tsconfig d
   A test that runs out of time still fails. `test.setTimeout(ms)` in a test, a group or a file, `testInfo.setTimeout`
   and `test.describe.configure({ timeout })` set the test's limit, counted from its start; 0 is no limit.
   `testInfo.retry` is the number of the attempt, from 0.
-- `Page`, `Locator`, `FrameLocator`, `Context`, `Request`, `Response`, `Route`, `Download`, `FileChooser`, `Dialog`, keyboard, mouse
+- `Page`, `Locator`, `FrameLocator`, `Context`, `Request`, `Response`, `Route`, `Download`, `FileChooser`, `Dialog`, keyboard, mouse (`move`, `down`, `up`, `click`, `dblclick`, `wheel`; `locator.page()` and the `BrowserContext` type name are there too)
   (including `down`/`up` and stepped `move`), screenshots, navigation, `evaluate`,
   `waitForFunction/URL/Response/Request`, `waitForLoadState`, events (`page.on('request'|
   'response'|'requestfinished'|'requestfailed'|'console'|'pageerror'|
