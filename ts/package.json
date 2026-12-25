@@ -1,7 +1,6 @@
 {
   "name": "@periscope/test",
   "version": "0.1.2",
-  "private": true,
   "type": "module",
   "description": "Playwright-compatible test API on periscope-test's own Rust runner and browser driver",
   "license": "MIT",
@@ -26,7 +25,11 @@
     },
     "./package.json": "./package.json"
   },
+  "bin": {
+    "periscope-test": "./bin/periscope-test.js"
+  },
   "files": [
+    "bin",
     "dist",
     "THIRD-PARTY-NOTICES"
   ],

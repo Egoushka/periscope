@@ -49,8 +49,8 @@ export interface Run {
 }
 
 /** `periscope-test run ARGS` in `cwd`. Linux only: it reads /proc. */
-export async function run(cwd: string, args: string[] = [], env: Record<string, string | undefined> = {}): Promise<Run> {
-  const child = spawn(runner, ['run', ...args], { cwd, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+export async function run(cwd: string, args: string[] = [], env: Record<string, string | undefined> = {}, command = runner): Promise<Run> {
+  const child = spawn(command, ['run', ...args], { cwd, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   const known = new Map<string, Proc>();
   const key = (p: Proc) => `${p.pid}:${p.started}`;
   const look = () => {

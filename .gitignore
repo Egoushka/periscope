@@ -1,4 +1,5 @@
 bin/
+!/ts/bin/
 obj/
 scratch/
 /target

@@ -440,11 +440,17 @@ What it does not recognise:
 
 ## The npm package
 
-`ts/` is `@periscope/test`: `npm run build` writes JavaScript and types to `ts/dist`, and only that is packed. It is not published yet (`"private": true`).
+`ts/` is `@periscope/test`: `npm run build` writes JavaScript and types to `ts/dist`, and that and the `bin/` launcher are packed. It is not published yet.
+
+The runner reaches the user as a second package per platform, `@periscope/test-<platform>-<arch>`, that holds the binary, the licence and a `THIRD-PARTY-NOTICES` that names every crate compiled into it with its licence files (`ts/scripts/platform-package.mjs` writes it from a built runner and `cargo metadata`). The release job lists it in `optionalDependencies` of the package it publishes, so `npm install -D @periscope/test` brings the runner and `npx periscope-test run` starts it. Today only `linux-x64` (glibc) is built. On another platform, set `PERISCOPE_TEST_BIN` to a runner you built (`cargo install --git https://github.com/Egoushka/periscope periscope-test`). Chromium is not in either package: the runner uses `CHROMIUM_BIN`, a Playwright browser cache or a Chrome on `PATH`.
+
+A release tag packs both packages, runs the pack-and-install test on the release binary and, when the repository has an `NPM_TOKEN` secret, publishes them.
 
 `periscope-test run` picks the package in this order: `PERISCOPE_TEST_PACKAGE`, the nearest `node_modules/@periscope/test` above the config, the checkout the binary was built from. A checkout runs its sources, a published package its build, because Node does not strip types under `node_modules`.
 
 Node 22.18 or 23.6 and later: earlier versions do not run a TypeScript spec without a flag.
+
+`ts/test/package.test.ts` packs both packages, installs them in an empty project and runs a spec and a plain Node script with no variable pointing back at the checkout.
 
 `npm test` in `ts/` needs a built runner (`cargo build -p periscope-test`, or `PERISCOPE_TEST_BIN`) and Linux: it reads `/proc` to check that no process outlives a run.
 

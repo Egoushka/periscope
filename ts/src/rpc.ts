@@ -3,10 +3,13 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { platformRunner } from './binary.ts';
 import { PeriscopeError } from './state.ts';
 
 function findBinary(): string {
   if (process.env.PERISCOPE_TEST_BIN) return process.env.PERISCOPE_TEST_BIN;
+  const installed = platformRunner();
+  if (installed) return installed;
   const local = resolve(process.cwd(), 'periscope-test');
   if (existsSync(local)) return local;
   return 'periscope-test';

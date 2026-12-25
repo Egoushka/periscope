@@ -4,9 +4,11 @@ Playwright-compatible `test` and `expect` for suites run by `periscope-test`, th
 [Egoushka/periscope](https://github.com/Egoushka/periscope). A spec that imports `@playwright/test` or
 `@periscope/test` gets this package; Chromium is driven by the runner, so no browser binary is downloaded.
 
-The runner is a separate binary: `periscope-test run` in the folder that holds `playwright.config.ts`. It uses the copy
-of this package in the project's `node_modules`, and `PERISCOPE_TEST_PACKAGE` overrides that. `chromium.launch()` outside
-the runner starts the binary named by `PERISCOPE_TEST_BIN`, or `periscope-test` on `PATH`.
+Run `npx periscope-test run` in the folder that holds `playwright.config.ts`. The runner comes with the package on Linux
+x64 (`@periscope/test-linux-x64`); elsewhere set `PERISCOPE_TEST_BIN` to one you built. It uses the copy of this package
+in the project's `node_modules`, and `PERISCOPE_TEST_PACKAGE` overrides that. `chromium.launch()` outside the runner
+starts `PERISCOPE_TEST_BIN`, the installed runner, or `periscope-test` on `PATH`. Chromium itself is not included: set
+`CHROMIUM_BIN`, or have a Playwright browser cache or a Chrome on `PATH`.
 
 `@periscope/test/axe` exports `AxeBuilder`; it needs `axe-core` in the suite.
 

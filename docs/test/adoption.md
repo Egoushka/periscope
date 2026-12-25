@@ -35,5 +35,5 @@ Other references: the website's `ci.yml` installs Chromium with `npx playwright 
 
 ## What a move needs
 
-- `@periscope/test` is not on npm and does not bring the runner binary. A script outside `periscope-test run` finds it through `PERISCOPE_TEST_BIN` or `PATH`.
+- `@periscope/test` is not on npm yet. Installed from its packed tarballs it brings the Linux x64 runner; elsewhere a script outside `periscope-test run` finds one through `PERISCOPE_TEST_BIN` or `PATH`.
 - All three are plain Node programs, so the runner's import mapping does not apply: they would import `@periscope/test` instead of `playwright`, and `@periscope/test/axe` (with `axe-core` installed) instead of `@axe-core/playwright`.
