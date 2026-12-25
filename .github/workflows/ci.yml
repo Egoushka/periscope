@@ -330,9 +330,6 @@ jobs:
     # The oldest hosted image: the binary needs at least the glibc it was built against.
     runs-on: ubuntu-22.04
     timeout-minutes: 30
-    permissions:
-      contents: read
-      id-token: write # npm provenance
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -367,12 +364,36 @@ jobs:
           name: npm-packages
           path: target/npm/*.tgz
           if-no-files-found: error
+
+  # Its own job: the token and the provenance identity never share a machine with `npm ci`, whose packages run code.
+  npm-publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: npm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Holds NPM_TOKEN and lets only v* tags in. Whoever may push a v* tag may publish.
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # npm provenance
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-packages
+          path: ${{ runner.temp }}/packed # outside the checkout, so it cannot replace the check
+      - name: The packages hold what this commit packs, and are written anew for npm
+        run: node ts/scripts/check-tarballs.mjs "$RUNNER_TEMP/packed" "${GITHUB_REF_NAME#v}" "$RUNNER_TEMP/publish"
       # The runner package goes first, so the package that names it never points at a version that is not there.
       # A rerun after a half-done publish skips what the registry already has.
       - name: Publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        working-directory: target/npm
         run: |
           if [ -z "$NODE_AUTH_TOKEN" ]; then
             echo "::warning::not published to npm: the repository has no NPM_TOKEN secret"
@@ -381,12 +402,15 @@ jobs:
           # npm expands the variable itself, so the token is never written to a file.
           npm config set '//registry.npmjs.org/:_authToken' '${NODE_AUTH_TOKEN}'
           version="${GITHUB_REF_NAME#v}"
-          publish() { # NAME TARBALL
-            if npm view "$1@$version" version >/dev/null 2>&1; then
+          # npm reads settings from the directory it runs in, so that one is empty.
+          cd "$(mktemp -d)"
+          to=(--registry=https://registry.npmjs.org/ --strict-ssl=true)
+          publish() { # NAME DIRECTORY
+            if npm view "$1@$version" version "${to[@]}" >/dev/null 2>&1; then
               echo "$1@$version is already published"
             else
-              npm publish "$2" --access public --provenance
+              npm publish "$2" --access public --provenance --ignore-scripts "${to[@]}"
             fi
           }
-          publish @periscope/test-linux-x64 ./periscope-test-linux-x64-*.tgz
-          publish @periscope/test ./periscope-test-[0-9]*.tgz
+          publish @periscope/test-linux-x64 "$RUNNER_TEMP/publish/linux-x64"
+          publish @periscope/test "$RUNNER_TEMP/publish/main"

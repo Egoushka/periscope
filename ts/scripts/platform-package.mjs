@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { platformManifest } from './platform-manifest.mjs';
 
 const [binary, out, platform = process.platform, arch = process.arch] = process.argv.slice(2);
 if (!binary || !out) {
@@ -29,18 +30,7 @@ copyFileSync(binary, join(out, 'periscope-test'));
 chmodSync(join(out, 'periscope-test'), 0o755);
 copyFileSync(here('LICENSE'), join(out, 'LICENSE'));
 writeFileSync(join(out, 'THIRD-PARTY-NOTICES'), `${readFileSync(here('THIRD-PARTY-NOTICES'), 'utf8')}\n${crateNotices()}`);
-writeFileSync(join(out, 'package.json'), `${JSON.stringify({
-  name: `${main.name}-${platform}-${arch}`,
-  version: main.version,
-  description: `The periscope-test runner for ${platform} ${arch}`,
-  license: main.license,
-  repository: main.repository,
-  os: [platform],
-  cpu: [arch],
-  // The Linux builds link glibc.
-  ...(platform === 'linux' ? { libc: ['glibc'] } : {}),
-  files: ['periscope-test', 'THIRD-PARTY-NOTICES'],
-}, null, 2)}\n`);
+writeFileSync(join(out, 'package.json'), `${JSON.stringify(platformManifest(main, platform, arch), null, 2)}\n`);
 
 // Every crate compiled into the runner for this target, with the licence files its source carries.
 function crateNotices() {
