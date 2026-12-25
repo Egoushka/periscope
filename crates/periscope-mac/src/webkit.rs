@@ -359,10 +359,6 @@ impl PageDriver for Page {
         self.gate.set_person(yes);
     }
 
-    fn taken(&self) -> bool {
-        self.gate.person_drives()
-    }
-
     fn view_key(&self) -> Option<String> {
         Some(self.view.clone())
     }
