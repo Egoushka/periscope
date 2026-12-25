@@ -173,6 +173,10 @@ final class LocalTabTests: XCTestCase {
         defer { other.stop() }
         let (id, view) = try await agentsTab("/frames/\(other.port)")
         try await eventually("the frames", view) { $0.contains("other ready") && $0.contains("boxed ready") }
+        for _ in 0..<100 where !other.seen.contains("/form") { try await Task.sleep(for: .milliseconds(50)) }
+        try await Task.sleep(for: .seconds(1))
+        // The frame with the form runs no script, the app's included.
+        _ = try? await views.press(view: view, x: 50, y: 260, token: "t")
 
         for y in [20.0, 140.0] { _ = try await views.press(view: view, x: 50, y: y, token: "t") }
         try await Task.sleep(for: .seconds(1))
@@ -196,6 +200,14 @@ final class LocalTabTests: XCTestCase {
         await page.tell()
         _ = page.web.perform(#selector(NSStandardKeyBindingResponding.insertText(_:)), with: "mine")
         try await eventually("the person's text", view) { $0.contains("other typed mine") }
+
+        // Nothing was sent from the form until the person pressed it.
+        XCTAssertFalse(other.seen.contains { $0.hasPrefix("/sent") }, "\(other.seen)")
+        try await pressAsPerson(view, id, at: CGPoint(x: 50, y: 260))
+        for _ in 0..<100 where !other.seen.contains(where: { $0.hasPrefix("/sent") }) {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(other.seen.contains { $0.hasPrefix("/sent") }, "\(other.seen)")
     }
 
     func testASharedTabOfThePersonsStaysOnTheSiteThatWasShared() async throws {
@@ -509,6 +521,8 @@ private final class Pages: @unchecked Sendable {
                     body = self.page
                 } else if path.hasPrefix("/frames/") {
                     body = Self.frames(of: path.dropFirst("/frames/".count))
+                } else if path == "/form" {
+                    body = Self.form
                 } else if path.hasPrefix("/inner") {
                     body = Self.inner
                 } else {
@@ -527,12 +541,19 @@ private final class Pages: @unchecked Sendable {
     private static func frames(of port: Substring) -> String {
         """
         <!doctype html><meta charset=utf-8><title>Frames</title><body style="margin:0">
-        <p id=said style="position:absolute;top:240px"></p>
+        <p id=said style="position:absolute;top:360px"></p>
         <script>addEventListener('message', e => said.textContent += e.data + '; ')</script>
         <iframe src="http://127.0.0.1:\(port)/inner" style="position:absolute;left:0;top:0;width:400px;height:100px;border:0"></iframe>
         <iframe sandbox="allow-scripts" src="http://127.0.0.1:\(port)/inner?boxed" style="position:absolute;left:0;top:120px;width:400px;height:100px;border:0"></iframe>
+        <iframe sandbox="allow-forms" src="http://127.0.0.1:\(port)/form" style="position:absolute;left:0;top:240px;width:400px;height:100px;border:0"></iframe>
         """
     }
+
+    /// A form that sends without any script of its own.
+    private static let form = """
+        <!doctype html><meta charset=utf-8><title>Form</title><body style="margin:0">
+        <form action="/sent"><button style="position:absolute;left:0;top:0;width:100px;height:40px">Send</button></form>
+        """
 
     private static let inner = """
         <!doctype html><meta charset=utf-8><title>Inner</title><body style="margin:0">
