@@ -46,7 +46,13 @@ pub struct Seen {
 pub struct Page {
     pub seen: Mutex<Seen>,
     changed: Notify,
+    /// The last frame and what it shows. Drawing one takes a quarter second unoptimised, more on a loaded box, and it
+    /// runs inside the hub's live socket, where it holds back the next address.
+    drawn: Mutex<Option<(Picture, Vec<u8>)>>,
 }
+
+/// What of a page shows in its picture: saved, focused and the typed text.
+type Picture = (bool, bool, String);
 
 fn inside([x, y, w, h]: [f64; 4], ev: &InputEvent) -> bool {
     let (px, py) = (ev.x.unwrap_or(-1.0), ev.y.unwrap_or(-1.0));
@@ -80,6 +86,11 @@ impl Page {
 
     fn draw(&self) -> Vec<u8> {
         let s = self.seen.lock().unwrap().clone();
+        let picture = (s.saved, s.focused, s.typed.clone());
+        let mut drawn = self.drawn.lock().unwrap();
+        if let Some((_, jpeg)) = drawn.as_ref().filter(|(of, _)| *of == picture) {
+            return jpeg.clone();
+        }
         let mut px = pixels(if s.saved {
             include_bytes!("saved.png")
         } else {
@@ -110,6 +121,7 @@ impl Page {
         jpeg_encoder::Encoder::new(&mut jpeg, 90)
             .encode(&px, WIDTH as u16, HEIGHT as u16, jpeg_encoder::ColorType::Rgb)
             .expect("jpeg");
+        *drawn = Some((picture, jpeg.clone()));
         jpeg
     }
 }
@@ -180,6 +192,7 @@ impl ContextHost for Host {
         let page = Arc::new(Page {
             seen: Mutex::default(),
             changed: Notify::new(),
+            drawn: Mutex::default(),
         });
         self.0.lock().unwrap().push(page.clone());
         Ok(Box::new(Shown(page)))

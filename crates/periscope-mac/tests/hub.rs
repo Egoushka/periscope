@@ -314,6 +314,8 @@ async fn a_new_address_is_told_at_once_and_an_unknown_one_is_blank() {
     let _tab = paired(&fake).await.watch(id, seen.clone());
     let last = || seen.0.lock().unwrap().moved.last().cloned();
     until("the first address", || last() == Some(address("", "shop.test", ""))).await;
+    // The first frame is drawn inside the hub's live socket and holds the next address back; the clock starts after it.
+    until("the first picture", || !seen.0.lock().unwrap().frames.is_empty()).await;
     fake.go(0, "http://other.test/pay?token=s3cret");
     let since = std::time::Instant::now();
     until("the next address", || last() == Some(address("http://", "other.test", "/pay"))).await;
