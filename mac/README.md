@@ -48,7 +48,7 @@ The `mac` workflow runs the same and keeps the UI test's screenshots.
 
 The app follows this Mac's proxy settings (System Settings, Network, Proxies), also when they are a proxy script (PAC). It asks macOS for the routes to the hub's address for every new connection, so a VPN switched on or off needs no restart. The script sees the hub's origin and no path.
 
-- The routes are tried in the order macOS gives them: SOCKS5 (the proxy resolves the hub's name), an HTTP proxy by `CONNECT`, or direct. Another route is tried only while nothing of a request has been sent.
+- The routes are tried in the order macOS gives them: SOCKS5 (the proxy resolves the hub's name), an HTTP proxy by `CONNECT`, or direct. Another route is tried only while nothing of a request has been sent. Behind the answer of a proxy script macOS lists a direct way of its own, tried last.
 - TLS runs from the app to the hub on every route, and the certificate must name the hub. A wrong certificate ends the try; no other route is tried after it.
 - No password is given to a proxy: one that asks for it is reported.
 - `http_proxy` and the like are not read. A plain `http` address is this Mac itself and is never proxied.

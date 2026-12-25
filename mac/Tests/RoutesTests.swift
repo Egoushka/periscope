@@ -109,7 +109,25 @@ final class RoutesTests: XCTestCase {
         let (listener, at) = try scriptServer(script)
         defer { listener.cancel() }
         let routes = elsewhere { MacRoutes.routes(to: self.hub, settings: self.settings(at)) }
-        XCTAssertEqual(routes, three)
+        // macOS lists a direct way of its own behind a script, for when the script's ways fail.
+        XCTAssertEqual(routes, three + [.direct])
+    }
+
+    /// Scripts name SOCKS5 and then plain SOCKS, for programs that read only one of the two words.
+    func testAScriptThatSaysSOCKS5ThenSOCKS() throws {
+        let answer = "SOCKS5 b.example:1080; SOCKS b.example:1080; DIRECT"
+        let (listener, at) = try scriptServer("function FindProxyForURL(url, host) { return \"\(answer)\"; }")
+        defer { listener.cancel() }
+        let routes = elsewhere { MacRoutes.routes(to: self.hub, settings: self.settings(at)) }
+        let socks = Route.socks(host: "b.example", port: 1080)
+        XCTAssertEqual(routes.first, socks, "\(routes)")
+        XCTAssertTrue(routes.allSatisfy { $0 == socks || $0 == .direct }, "\(routes)")
+    }
+
+    /// The settings of the machine that runs the test, read as the app reads them. A build machine names no proxy.
+    func testTheSystemsOwnSettingsCanBeRead() {
+        let routes = elsewhere { MacRoutes().routes(url: "https://hub.example.net/") }
+        XCTAssertEqual(routes, [.direct])
     }
 
     func testAScriptThatNeverComesIsGivenUp() throws {
