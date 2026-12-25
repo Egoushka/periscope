@@ -248,7 +248,9 @@ async fn the_persons_tab_and_an_agents_do_not_share_sign_ins() {
         .await;
     assert!(!failed(&opened), "{opened}");
     assert!(!web.gate().persons_own());
-    assert!(!control.clone().tabs().await[1].opened_by_person);
+    let tabs = control.clone().tabs().await;
+    let theirs = tabs.iter().find(|t| t.tab.id != mine.tab.id).unwrap();
+    assert!(!theirs.opened_by_person);
     control.stop().await;
 }
 

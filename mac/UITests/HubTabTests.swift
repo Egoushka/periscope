@@ -123,7 +123,7 @@ final class HubTabTests: XCTestCase {
 
         app.menuBars.menuBarItems["Tab"].click()
         app.menuItems["Share with Agents"].click()
-        let confirm = app.buttons["Share"].firstMatch
+        let confirm = app.sheets.buttons["Share"].firstMatch  // the Touch Bar shows the same button
         XCTAssertTrue(confirm.waitForExistence(timeout: 10), app.debugDescription)
         shot("local-share-asks")
         confirm.click()
