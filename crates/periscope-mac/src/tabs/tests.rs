@@ -241,7 +241,9 @@ async fn an_agent_sees_a_tab_of_the_persons_only_once_it_is_shared() {
             ("session_close", serde_json::json!({"session": id})),
         ] {
             let answer = agent.tool(tool, arguments).await;
-            assert!(failed(&answer) && !answer.contains("private.example"), "{tool}: {answer}");
+            // As for a tab that is not there: nothing says who holds it or where it is.
+            assert!(failed(&answer), "{tool}: {answer}");
+            assert!(!answer.contains("the session is") && !answer.contains("private.example"), "{tool}: {answer}");
         }
     };
     hidden().await;
@@ -252,10 +254,12 @@ async fn an_agent_sees_a_tab_of_the_persons_only_once_it_is_shared() {
 
     control.clone().set_shared(id.clone(), true).await.unwrap();
     let answer = agent.tool("tabs", serde_json::json!({"session": id})).await;
-    assert!(!failed(&answer), "{answer}");
+    assert!(answer.contains("the session is Human"), "known to the agent, still the person's: {answer}");
     assert!(web.gate().person_drives(), "sharing alone hands nothing over");
     control.clone().hand_back(id.clone()).await.unwrap();
     assert!(!web.gate().person_drives());
+    let answer = agent.tool("tabs", serde_json::json!({"session": id})).await;
+    assert!(!failed(&answer), "{answer}");
 
     // Taking the sharing back takes the tab first.
     control.clone().set_shared(id.clone(), false).await.unwrap();
