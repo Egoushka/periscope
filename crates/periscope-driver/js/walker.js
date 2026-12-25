@@ -289,6 +289,44 @@
     const [ox, oy] = frameOffset(el);
     return { x: r.left + ox + r.width / 2, y: r.top + oy + r.height / 2, w: r.width, h: r.height };
   };
+  // For recording what a person does: the element with a ref under a point, and the one that has the focus.
+  const ACTS = 'a[href],button,input,select,textarea,label,summary,[role],[onclick],[tabindex],[contenteditable]';
+  function innermost(el, x, y) {
+    while (el) {
+      if (el.shadowRoot) {
+        const inner = el.shadowRoot.elementFromPoint(x, y);
+        if (inner && inner !== el) { el = inner; continue; }
+      }
+      if (el.tagName === 'IFRAME') {
+        try {
+          const r = el.getBoundingClientRect();
+          const inner = el.contentDocument && el.contentDocument.elementFromPoint(x - r.left, y - r.top);
+          if (inner) { x -= r.left; y -= r.top; el = inner; continue; }
+        } catch (e) {}
+      }
+      return el;
+    }
+    return null;
+  }
+  S.refAt = function (x, y) {
+    let el = innermost(document.elementFromPoint(x, y), x, y);
+    while (el && !el.matches(ACTS)) el = el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
+    return el ? el.getAttribute('data-periscope-ref') : null;
+  };
+  S.activeRef = function () {
+    let el = document.activeElement;
+    for (;;) {
+      if (el && el.shadowRoot && el.shadowRoot.activeElement) { el = el.shadowRoot.activeElement; continue; }
+      if (el && el.tagName === 'IFRAME') {
+        try {
+          const d = el.contentDocument;
+          if (d && d.activeElement && d.activeElement !== d.body) { el = d.activeElement; continue; }
+        } catch (e) {}
+      }
+      break;
+    }
+    return el && el !== document.body ? el.getAttribute('data-periscope-ref') : null;
+  };
   S.focus = function (ref, selectAll) {
     const el = selectAll ? field(ref) : need(ref);
     el.focus();

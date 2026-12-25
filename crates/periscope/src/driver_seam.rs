@@ -19,6 +19,18 @@ pub trait PageDriver: Send + Sync {
     async fn click(&self, reference: &str) -> DriverResult<()>;
     async fn type_text(&self, reference: &str, text: &str) -> DriverResult<()>;
     async fn select(&self, reference: &str, value: &str) -> DriverResult<()>;
+    /// Submits the form of this element, as Enter in a field does.
+    async fn submit(&self, _reference: &str) -> DriverResult<()> {
+        Err(Error::Unsupported("this engine cannot submit a form".into()))
+    }
+    /// The ref of the element at a viewport point, for recording what a person clicks.
+    async fn ref_at(&self, _x: f64, _y: f64) -> DriverResult<Option<String>> {
+        Ok(None)
+    }
+    /// The ref of the focused element, for recording what a person types.
+    async fn active_ref(&self) -> DriverResult<Option<String>> {
+        Ok(None)
+    }
     async fn screenshot_png(&self) -> DriverResult<Vec<u8>>;
     /// Uncaught page exceptions since the last navigation.
     async fn js_exception_count(&self) -> DriverResult<u32>;
