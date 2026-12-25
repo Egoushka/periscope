@@ -44,19 +44,19 @@ final class LocalTabTests: XCTestCase {
     func testAnAgentDrivesATabAndThePersonTakesItOver() async throws {
         let opened = try await agent.tool("session_open", ["engine": "webkit", "purpose": "a test", "policy": "act"])
         let id = try XCTUnwrap(opened.after("session: "), opened.all)
-        _ = try await agent.tool("navigate", ["session": id, "url": pages.url("/page")])
+        try await act("navigate", ["session": id, "url": pages.url("/page")])
         var page = try await read(id)
 
         // The page's own world sees nothing of the walker, the guard or the way back to the app.
         XCTAssertTrue(page.contains("page sees undefined undefined undefined undefined"), page)
 
-        let press = try ref(of: "Press", in: page)
-        _ = try await agent.tool("click", ["session": id, "ref": press])
+        let press = try ref(of: "button \"Press", in: page)
+        try await act("click", ["session": id, "ref": press])
         page = try await read(id)
         // A native event: the page is told the press is the user's own.
         XCTAssertTrue(page.contains("Pressed 1 trusted=true"), page)
 
-        _ = try await agent.tool("type", ["session": id, "ref": try ref(of: "Name", in: page), "text": "Ada"])
+        try await act("type", ["session": id, "ref": try ref(of: "textbox \"Name", in: page), "text": "Ada"])
         page = try await read(id)
         XCTAssertTrue(page.contains("typed Ada trusted=true"), page)
 
@@ -71,7 +71,8 @@ final class LocalTabTests: XCTestCase {
         try await Task.sleep(for: .seconds(1))
         let taken = ContinuousClock.now
         try await control.takeOver(id: id)
-        _ = try await waiting.value
+        let cut = try await waiting.value
+        XCTAssertTrue(cut.failed && cut.all.contains("the person took the tab"), cut.all)
         XCTAssertLessThan(ContinuousClock.now - taken, .seconds(5))
 
         let refused = try await agent.tool("click", ["session": id, "ref": press])
@@ -87,10 +88,14 @@ final class LocalTabTests: XCTestCase {
         try await eventually("the person's press", view) { $0.contains("Pressed 2 ") }
 
         try await control.handBack(id: id)
+        // The shared hand-off rule: a page the person acted on stays theirs. The agent goes on from the next one.
         page = try await read(id)
-        _ = try await agent.tool("click", ["session": id, "ref": try ref(of: "Press", in: page)])
+        XCTAssertTrue(page.contains("withheld") && !page.contains("Pressed"), page)
+        try await act("navigate", ["session": id, "url": pages.url("/page2")])
         page = try await read(id)
-        XCTAssertTrue(page.contains("Pressed 3 trusted=true"), page)
+        try await act("click", ["session": id, "ref": try ref(of: "button \"Press", in: page)])
+        page = try await read(id)
+        XCTAssertTrue(page.contains("Pressed 1 trusted=true"), page)
 
         _ = try await agent.tool("session_close", ["session": id])
         XCTAssertNil(views.page(view))
@@ -128,14 +133,14 @@ final class LocalTabTests: XCTestCase {
     func testAnAgentsTabStaysOffPrivateAddresses() async throws {
         let opened = try await agent.tool("session_open", ["engine": "webkit", "purpose": "a test", "policy": "act"])
         let id = try XCTUnwrap(opened.after("session: "), opened.all)
-        _ = try await agent.tool("navigate", ["session": id, "url": pages.url("/page")])
+        try await act("navigate", ["session": id, "url": pages.url("/page")])
         var page = try await read(id)
 
         // A link and a redirect to a name the rules refuse: the server there hears nothing.
-        _ = try await agent.tool("click", ["session": id, "ref": try ref(of: "Out", in: page)])
+        try await act("click", ["session": id, "ref": try ref(of: "link \"Out", in: page)])
         try await Task.sleep(for: .seconds(2))
         page = try await read(id)
-        _ = try await agent.tool("click", ["session": id, "ref": try ref(of: "Hop", in: page)])
+        try await act("click", ["session": id, "ref": try ref(of: "link \"Hop", in: page)])
         try await Task.sleep(for: .seconds(2))
         XCTAssertTrue(pages.seen.contains("/hop"), "\(pages.seen)")
         XCTAssertFalse(pages.seen.contains("/leak"), "\(pages.seen)")
@@ -156,8 +161,15 @@ final class LocalTabTests: XCTestCase {
         try await agent.tool("snapshot", ["session": id, "full": true]).all
     }
 
-    private func ref(of name: String, in snapshot: String) throws -> String {
-        let line = try XCTUnwrap(snapshot.split(separator: "\n").first { $0.contains("\"\(name)") && $0.contains("[ref=") }, snapshot)
+    /// A call that must work; what it answered is said when it did not.
+    private func act(_ tool: String, _ arguments: [String: Any], line: UInt = #line) async throws {
+        let answer = try await agent.tool(tool, arguments)
+        XCTAssertFalse(answer.failed, "\(tool): \(answer.all)", line: line)
+    }
+
+    /// The ref on the snapshot's line for `element`, its role and the start of its name.
+    private func ref(of element: String, in snapshot: String) throws -> String {
+        let line = try XCTUnwrap(snapshot.split(separator: "\n").first { $0.contains(element) && $0.contains("[ref=") }, snapshot)
         let from = try XCTUnwrap(line.range(of: "[ref="))
         return String(line[from.upperBound...].prefix { $0 != "]" })
     }
@@ -380,7 +392,7 @@ private final class Pages: @unchecked Sendable {
             if path == "/hop" {
                 answer = "HTTP/1.1 302 Found\r\nLocation: http://localhost:\(self.port)/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             } else {
-                let body = path == "/page" ? self.page : "<!doctype html><title>Other</title><p>Other</p>"
+                let body = path.hasPrefix("/page") ? self.page : "<!doctype html><title>Other</title><p>Other</p>"
                 answer = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\n"
                     + "Cache-Control: no-store\r\nConnection: close\r\n\r\n\(body)"
             }
