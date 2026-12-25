@@ -11,6 +11,11 @@ use super::{
 };
 use crate::handoff::origin_path;
 
+/// The host of a page a flow can be replayed on; `chrome://newtab` has one too and is not that.
+fn page_host(url: &str) -> Option<String> {
+    host_of(url).filter(|_| url.starts_with("http"))
+}
+
 const PERSON_DID: &str = "a person did this step when the flow was recorded";
 
 /// A field the person is in, to be written down when they leave it.
@@ -161,6 +166,9 @@ impl Recorder {
             return;
         };
         let moved = url != origin_path(&url_before);
+        // What a page says right after a secret may repeat it.
+        let secret = step.method == Method::Person && step.params.secret.is_some();
+        let appeared = appeared.filter(|_| !secret);
         let stays = matches!(
             step.method,
             Method::Fill | Method::SelectOption | Method::Check | Method::Uncheck
@@ -197,6 +205,7 @@ impl Recorder {
 
     fn on_element(&mut self, method: Method, before: &Snapshot, reference: &str) -> Option<Step> {
         let mut step = Step::new(method);
+        step.host = page_host(&before.url);
         step.target = Some(describe(&tidy(before.clone()), reference)?);
         Some(step)
     }
@@ -220,7 +229,9 @@ impl Recorder {
 
     pub fn back(&mut self, before: &Snapshot) {
         self.observe(before);
-        self.add(Step::new(Method::GoBack), before);
+        let mut step = Step::new(Method::GoBack);
+        step.host = page_host(&before.url);
+        self.add(step, before);
     }
 
     pub fn click(&mut self, before: &Snapshot, reference: &str) {
@@ -297,6 +308,7 @@ impl Recorder {
             return;
         }
         let mut step = Step::new(Method::Person);
+        step.host = page_host(&before.url);
         step.params.reason = Some(reason.into());
         step.params.secret = secret;
         self.add(step, before);

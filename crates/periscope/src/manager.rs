@@ -1,4 +1,8 @@
 //! Owns the sessions: open, close, hand-off, escalation, profiles, audit. One context per session.
+
+mod flows;
+pub use flows::RecordingInfo;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -234,6 +238,8 @@ struct Session {
     acted_on: Vec<String>,
     /// The person took control without the agent asking.
     unasked: bool,
+    /// Name, who started it and the steps so far, while the session is recorded.
+    recording: Option<(String, crate::flow::By, crate::flow::capture::Capture)>,
     /// Serializes rendered transports on this session's one page.
     render_lock: Arc<tokio::sync::Mutex<()>>,
     viewers: Arc<AtomicUsize>,
@@ -1782,6 +1788,7 @@ impl Manager {
                 last_activity: now,
                 cost,
                 escalated_from: None,
+                recording: None,
                 degraded,
                 url_at_handoff: String::new(),
                 acted_on: Vec::new(),
@@ -1966,7 +1973,7 @@ impl Manager {
             )));
         }
         s.last_activity = util::unix_now();
-        Ok((s.page.clone(), s.policy))
+        Ok((s.writing_page(), s.policy))
     }
 
     /// Whether a person has driven this session: what was downloaded then is theirs, name included.
@@ -2282,7 +2289,7 @@ impl Manager {
             // The hand-back blocks only the first and last page. Every page the person acts on in between
             // is recorded here, or the agent could go `back` to a page that showed what the person typed.
             (
-                s.page.clone(),
+                s.writing_page(),
                 !matches!(ev.kind.as_str(), "move" | "scroll"),
             )
         };

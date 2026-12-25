@@ -80,6 +80,16 @@ Each picture is a second load of that address, with the screen, pixel ratio, tou
 
 `session_close(session, save_profile?)` closes the session. `save_profile` stores its cookies and storage, encrypted, under that name. Owner token only.
 
+### flow_record, flow_list
+
+A flow is a sequence of steps recorded once, to be replayed without a model. Owner token only.
+
+`flow_record(session, action, name?)`: `start` with a name, use the tools as usual, then `stop` to save or `discard`. What a person does in the session is not part of an agent's recording, and a page withheld from the agent is not read for it. A name in use is refused. Passwords and card fields are never recorded.
+
+`flow_list()` shows each flow's name, sites, step count and variables. Recorded values are not listed.
+
+No tool replays a flow yet. The file format and the replay rules are in [the spec](../specs/2026-12-25-flows.md).
+
 ## Refusals you can expect
 
 | Message starts with | Meaning |

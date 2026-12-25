@@ -109,6 +109,19 @@ fn page(body: String) -> Html<String> {
     Html(format!("<!doctype html><html><head><meta charset=\"utf-8\"><title>fixture</title></head><body>{body}</body></html>"))
 }
 
+// The wizard's controls sit at fixed places, so a person's clicks can be sent by position.
+const WIZARD_STYLE: &str = "<style>body{margin:0}h1{position:absolute;left:400px;top:0}input{position:absolute;left:20px;width:300px;height:30px;top:60px;margin:0}input[type=checkbox]{width:30px}button{position:absolute;left:20px;top:120px;width:120px;height:30px}</style>";
+
+fn wizard_two(q: &HashMap<String, String>) -> Html<String> {
+    let who = escape(q.get("who").map(String::as_str).unwrap_or(""));
+    page(format!("{WIZARD_STYLE}<h1>Terms</h1><form method=\"get\" action=\"/wizard/3\"><input type=\"hidden\" name=\"who\" value=\"{who}\"><input type=\"checkbox\" name=\"terms\" aria-label=\"Accept terms\"><button type=\"submit\">Continue</button></form>"))
+}
+
+fn wizard_three(q: &HashMap<String, String>) -> Html<String> {
+    let held = |k: &str| escape(q.get(k).map(String::as_str).unwrap_or(""));
+    page(format!("{WIZARD_STYLE}<h1>Password</h1><form method=\"post\" action=\"/wizard/done\"><input type=\"hidden\" name=\"who\" value=\"{}\"><input type=\"hidden\" name=\"terms\" value=\"{}\"><input type=\"password\" name=\"password\" aria-label=\"Password\"><button type=\"submit\">Sign in</button></form>", held("who"), held("terms")))
+}
+
 impl Fixture {
     pub async fn start() -> Fixture {
         let submissions: Submissions = Default::default();
@@ -117,7 +130,15 @@ impl Fixture {
         let seen = hits.clone();
         let slow = Arc::new(AtomicUsize::new(0));
         let serving = slow.clone();
+        let done = submissions.clone();
         let app = Router::new()
+            .route("/wizard/1", get(|| async { Html(include_str!("../fixtures/wizard.html")) }))
+            .route("/wizard/2", get(|Query(q): Query<HashMap<String, String>>| async move { wizard_two(&q) }))
+            .route("/wizard/3", get(|Query(q): Query<HashMap<String, String>>| async move { wizard_three(&q) }))
+            .route("/wizard/done", post(move |Form(f): Form<HashMap<String, String>>| async move {
+                done.lock().unwrap().push(f);
+                page("<h1>All done</h1>".into())
+            }))
             .route("/page.html", get(|| async { Html(include_str!("../fixtures/page.html")) }))
             .route("/form.html", get(|| async { Html(include_str!("../fixtures/form.html")) }))
             .route("/login.html", get(|| async { Html(include_str!("../fixtures/login.html")) }))
@@ -208,6 +229,11 @@ impl Fixture {
     /// The URL an engine uses to reach `path` on this server.
     pub fn url(&self, path: &str) -> String {
         format!("http://{}:{}{}", self.host, self.port, path)
+    }
+
+    /// How often `path` was asked for, under either name.
+    pub fn asked(&self, path: &str) -> usize {
+        self.hits.lock().unwrap().iter().filter(|(_, p)| p == path).count()
     }
 
     /// Every form body the server has received so far.
@@ -382,6 +408,16 @@ impl Rig {
         let resp = self.http.post(format!("{}{path}", self.control)).bearer_auth(OWNER_TOKEN).send().await.expect("REST POST");
         let status = resp.status().as_u16();
         (status, resp.json().await.unwrap_or(Value::Null))
+    }
+
+    /// A REST call with the owner token; the status and the body as text.
+    pub async fn rest(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, String) {
+        let mut req = self.http.request(method, format!("{}{path}", self.control)).bearer_auth(OWNER_TOKEN);
+        if let Some(b) = body {
+            req = req.header("content-type", "application/json").body(b.to_string());
+        }
+        let resp = req.send().await.expect("REST call");
+        (resp.status().as_u16(), resp.text().await.unwrap_or_default())
     }
 
     /// Status of a GET made with the agent token.

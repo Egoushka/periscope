@@ -193,6 +193,24 @@ fn a_recorded_password_is_a_person_step_and_is_nowhere_in_the_file() {
 }
 
 #[test]
+fn a_step_on_a_page_names_the_host_it_was_recorded_on() {
+    let flow = person_login();
+    let hosts: Vec<Option<&str>> = flow.steps.iter().map(|s| s.host.as_deref()).collect();
+    assert_eq!(
+        hosts,
+        [
+            None,
+            Some("shop.test"),
+            Some("shop.test"),
+            Some("shop.test")
+        ]
+    );
+    let mut r = Recorder::new("back", By::Agent, vec![], vec![]);
+    r.back(&login_page(""));
+    assert_eq!(r.finish(None).steps[0].host.as_deref(), Some("shop.test"));
+}
+
+#[test]
 fn a_field_once_seen_as_secret_stays_secret() {
     let mut r = Recorder::new("shown", By::Person, vec![], vec![]);
     let hidden = login_page("");
@@ -257,6 +275,10 @@ fn a_bad_file_is_refused() {
         (
             "undeclared variable",
             r#"{"type":"step","method":"locator.fill","target":{"role":"textbox","name":"A"},"params":{"text":"{{nope}}"}}"#,
+        ),
+        (
+            "other host",
+            r#"{"type":"step","method":"locator.click","host":"evil.test","target":{"role":"button","name":"A"}}"#,
         ),
     ] {
         assert!(Flow::parse(&format!("{head}\n{step}\n")).is_err(), "{why}");
@@ -476,5 +498,32 @@ fn a_target_serialises_without_empty_hints() {
     assert_eq!(
         serde_json::to_string(&t).unwrap(),
         r#"{"role":"button","name":"Go"}"#
+    );
+}
+
+#[test]
+fn what_the_page_says_after_a_secret_is_not_kept() {
+    let mut r = Recorder::new("echo", By::Person, vec![], vec![]);
+    let empty = login_page("");
+    r.start(&empty);
+    r.person_click(&empty, Some("e3"));
+    r.person_typing(&empty, Some("e3"));
+    // A hostile or careless page repeats what was entered.
+    let echoed = snap(
+        "https://shop.test/home",
+        vec![heading("e9", &format!("Your password {SECRET} is weak"))],
+    );
+    let flow = r.finish(Some(&echoed));
+    assert!(!flow.to_jsonl().contains(SECRET), "{}", flow.to_jsonl());
+    assert_eq!(
+        flow.steps
+            .last()
+            .unwrap()
+            .expect
+            .as_ref()
+            .unwrap()
+            .url
+            .as_deref(),
+        Some("https://shop.test/home")
     );
 }

@@ -42,6 +42,11 @@ impl NetPolicy {
         })
     }
 
+    /// The `allow` and `deny` entries, as they are compared.
+    pub fn lists(&self) -> (&[String], &[String]) {
+        (&self.allow, &self.deny)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.allow.is_empty() && self.deny.is_empty()
     }
