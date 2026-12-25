@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand::RngCore;
+use rand::TryRng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -83,7 +83,7 @@ impl AgentKey {
         now: u64,
     ) -> Result<Self, String> {
         let mut seed = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut seed);
+        rand::rngs::SysRng.try_fill_bytes(&mut seed).expect("the system has randomness");
         Self::from_seed(person, agent, directory_url, origins, seed, now)
     }
 
@@ -593,7 +593,7 @@ fn jwk_thumbprint(public_x: &str) -> String {
 
 fn random_nonce() -> String {
     let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    rand::rngs::SysRng.try_fill_bytes(&mut bytes).expect("the system has randomness");
     STANDARD.encode(bytes)
 }
 

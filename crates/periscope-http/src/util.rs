@@ -1,7 +1,6 @@
 //! Time, ids and size estimates used by the request code.
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rand::RngCore;
 
 /// ISO-8601 UTC with seconds, computed from the epoch so no date crate is needed.
 pub fn iso_from_unix(secs: u64) -> String {
@@ -38,7 +37,7 @@ pub fn iso_now() -> String {
 
 pub fn random_id(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand::fill(&mut buf[..]);
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 

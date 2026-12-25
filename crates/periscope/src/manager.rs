@@ -474,7 +474,7 @@ fn request_cache_key(req: &Request, scope: &RequestScope) -> Option<String> {
     headers.sort();
     parts.extend(headers);
     let digest = sha2::Sha256::digest(parts.join("\n").as_bytes());
-    Some(format!("{digest:x}"))
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// The one sentence a caller gets when `auto` settled for fetch because the browser engines refused.

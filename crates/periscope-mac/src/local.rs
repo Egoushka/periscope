@@ -11,7 +11,7 @@ use periscope::manager::Manager;
 use periscope::profiles::ProfileStore;
 use periscope::registry::{CostBook, Registry};
 use periscope::routes::{AppState, router};
-use rand::RngCore;
+use rand::TryRng;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 
@@ -93,7 +93,7 @@ impl LocalControl {
         ));
         manager.spawn_sweeper();
         let mut token = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut token);
+        rand::rngs::SysRng.try_fill_bytes(&mut token).expect("the system has randomness");
         let owner: String = token.iter().map(|b| format!("{b:02x}")).collect();
         let state = AppState {
             manager: manager.clone(),

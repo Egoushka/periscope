@@ -2828,7 +2828,7 @@ pub fn scope_fingerprint(scope: &RequestScope) -> String {
         h.update(c.value.as_bytes());
         h.update([b'\n']);
     }
-    format!("{:x}", h.finalize())
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Safe audit target: origin and redacted path, or a fixed phrase when the URL is unusable.
