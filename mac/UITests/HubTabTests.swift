@@ -107,6 +107,30 @@ final class HubTabTests: XCTestCase {
         return live.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: left + x * scale, dy: y * scale))
     }
 
+    /// A local tab needs no hub: it opens private on this Mac, is shared from the menu and closes. The page is the
+    /// fake hub's own log, so nothing outside the runner is asked for.
+    func testALocalTabOpensPrivateIsSharedAndCloses() throws {
+        app.launch()
+        XCTAssertTrue(app.textFields["hub-address"].waitForExistence(timeout: 20))
+        app.typeKey("t", modifierFlags: .command)
+        let address = app.textFields["new-address"]
+        XCTAssertTrue(address.waitForExistence(timeout: 10), app.debugDescription)
+        address.click()
+        address.typeText("http://127.0.0.1:19000/seen\n")
+        wait(text("address-host"), says: "127.0.0.1")
+        wait(text("tab-state"), says: "Private")
+        shot("local-private")
+
+        app.menuBars.menuBarItems["Tab"].click()
+        app.menuItems["Share with Agents"].click()
+        XCTAssertTrue(app.descendants(matching: .any)["drive-bar"].firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+        shot("local-shared")
+
+        app.typeKey("w", modifierFlags: .command)
+        XCTAssertTrue(text("tab-title").waitForNonExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.textFields["hub-address"].waitForExistence(timeout: 10))
+    }
+
     func testSignInWatchTakeOverTypeAndHandBack() throws {
         app.launch()
         let address = app.textFields["hub-address"]
