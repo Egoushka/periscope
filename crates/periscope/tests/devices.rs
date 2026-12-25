@@ -1,0 +1,767 @@
+//! The device key of the Mac app (docs/specs/2026-12-24-device-key.md): pairing, the signed challenge, what a device may do.
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use futures_util::{SinkExt, StreamExt};
+use periscope::adapter::Connector;
+use periscope::auth::{Auth, ProxyConfig};
+use periscope::driver_seam::{ContextHost, DriverResult, InputEvent, PageDriver};
+use periscope::manager::Manager;
+use periscope::netpolicy::NetPolicy;
+use periscope::profiles::{ProfileStore, generate_key};
+use periscope::registry::{CostBook, Engine, Registry};
+use periscope::routes::{AppState, router};
+use periscope_driver::{Snapshot, StorageState};
+use ring::rand::SystemRandom;
+use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const OWNER: &str = "owner-token";
+const AGENT: &str = "agent-token";
+const SECRET: &str = "s3cret";
+const ORIGIN: &str = "https://hub.example";
+
+type Log = Arc<Mutex<Vec<String>>>;
+
+struct FakePage(Log);
+
+#[async_trait]
+impl PageDriver for FakePage {
+    async fn goto(&self, _: &str) -> DriverResult<()> {
+        Ok(())
+    }
+    async fn back(&self) -> DriverResult<()> {
+        Ok(())
+    }
+    async fn url(&self) -> DriverResult<String> {
+        Ok("https://example.org/".into())
+    }
+    async fn snapshot(&self) -> DriverResult<Snapshot> {
+        Ok(Snapshot::default())
+    }
+    async fn click(&self, _: &str) -> DriverResult<()> {
+        Ok(())
+    }
+    async fn type_text(&self, _: &str, _: &str) -> DriverResult<()> {
+        Ok(())
+    }
+    async fn select(&self, _: &str, _: &str) -> DriverResult<()> {
+        Ok(())
+    }
+    async fn screenshot_png(&self) -> DriverResult<Vec<u8>> {
+        Ok(vec![0x89, b'P', b'N', b'G'])
+    }
+    async fn js_exception_count(&self) -> DriverResult<u32> {
+        Ok(0)
+    }
+    async fn close(&self) -> DriverResult<()> {
+        Ok(())
+    }
+    async fn export_state(&self) -> DriverResult<StorageState> {
+        Ok(StorageState {
+            cookies: vec![],
+            origins: vec![],
+        })
+    }
+    async fn input(&self, e: &InputEvent) -> DriverResult<()> {
+        self.0.lock().unwrap().push(format!("input {}", e.kind));
+        Ok(())
+    }
+}
+
+struct FakeHost(Log);
+
+#[async_trait]
+impl ContextHost for FakeHost {
+    async fn new_page(&self, _: Option<&StorageState>, _: &NetPolicy) -> DriverResult<Box<dyn PageDriver>> {
+        Ok(Box::new(FakePage(self.0.clone())))
+    }
+    async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)> {
+        Ok((Some(1 << 20), Some(1 << 30)))
+    }
+}
+
+struct FakeConnector(Arc<FakeHost>);
+
+#[async_trait]
+impl Connector for FakeConnector {
+    async fn host(&self, _: Engine) -> DriverResult<Arc<dyn ContextHost>> {
+        Ok(self.0.clone())
+    }
+}
+
+struct Rig {
+    state: AppState,
+    log: Log,
+    dir: tempfile::TempDir,
+}
+
+fn auth(dir: &Path) -> Auth {
+    Auth::new(Some(OWNER.into()), Some(AGENT.into()))
+        .with_proxy(
+            ProxyConfig::new("Remote-User", "yehor, anna", SECRET)
+                .map(|p| p.with_admins("anna").with_owner("yehor")),
+        )
+        .with_public_url(Some("https://hub.example/"))
+        .with_data_dir(dir)
+}
+
+fn rig() -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let log = Log::default();
+    let mut vars = HashMap::new();
+    vars.insert(
+        "PERISCOPE_ENGINE_CHROMIUM".to_string(),
+        "http://127.0.0.1:1".to_string(),
+    );
+    let manager = Manager::new(
+        Arc::new(Registry::from_vars(&vars)),
+        Arc::new(FakeConnector(Arc::new(FakeHost(log.clone())))),
+        ProfileStore::new(dir.path(), Some(&generate_key())),
+        CostBook::in_memory(),
+        dir.path().to_path_buf(),
+    );
+    let state = AppState {
+        manager: Arc::new(manager),
+        auth: Arc::new(auth(dir.path())),
+        wwwroot: dir.path().join("www"),
+    };
+    Rig { state, log, dir }
+}
+
+/// Who sends a request.
+#[derive(Clone, Copy, Debug)]
+enum As<'a> {
+    Nobody,
+    Bearer(&'a str),
+    /// A person the sign-in proxy names, on a page of this hub.
+    Person(&'a str),
+}
+
+async fn send(
+    st: &AppState,
+    who: As<'_>,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "hub.example");
+    match who {
+        As::Nobody => {}
+        As::Bearer(t) => b = b.header("authorization", format!("Bearer {t}")),
+        As::Person(p) => {
+            b = b
+                .header("remote-user", p)
+                .header("x-periscope-proxy-secret", SECRET)
+                .header("origin", ORIGIN)
+        }
+    }
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    let req = match body {
+        Some(v) => b
+            .header("content-type", "application/json")
+            .body(Body::from(v.to_string()))
+            .unwrap(),
+        None => b.body(Body::empty()).unwrap(),
+    };
+    let resp = router(st.clone()).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+struct Key(EcdsaKeyPair);
+
+impl Key {
+    fn new() -> Self {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        Key(EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap())
+    }
+    fn public(&self) -> String {
+        B64.encode(self.0.public_key().as_ref())
+    }
+    fn sign(&self, message: &str) -> String {
+        B64.encode(self.0.sign(&SystemRandom::new(), message.as_bytes()).unwrap())
+    }
+}
+
+fn pairing_body(key: &Key, name: &str, code: &str) -> Value {
+    json!({"name": name, "publicKey": key.public(), "code": code})
+}
+
+async fn ask_to_pair(st: &AppState, key: &Key, code: &str) -> String {
+    let (s, v) = send(
+        st,
+        As::Nobody,
+        "POST",
+        "/api/devices/pairings",
+        &[],
+        Some(pairing_body(key, "Test Mac", code)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v["id"].as_str().unwrap().to_string()
+}
+
+async fn pairing_status(st: &AppState, key: &Key, origin: &str, id: &str) -> (StatusCode, Value) {
+    let proof = key.sign(&format!("periscope-device-pairing\n{origin}\n{id}"));
+    send(
+        st,
+        As::Nobody,
+        "GET",
+        &format!("/api/devices/pairings/{id}"),
+        &[("x-periscope-device-proof", &proof)],
+        None,
+    )
+    .await
+}
+
+/// Pairs `key` with the person the proxy names; returns the device id.
+async fn pair(st: &AppState, key: &Key, person: &str, code: &str) -> String {
+    let id = ask_to_pair(st, key, code).await;
+    let (s, v) = send(
+        st,
+        As::Person(person),
+        "POST",
+        &format!("/api/devices/pairings/{id}/accept"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v["deviceId"].as_str().unwrap().to_string()
+}
+
+async fn challenge(st: &AppState, device: &str) -> (StatusCode, String) {
+    let (s, v) = send(
+        st,
+        As::Nobody,
+        "POST",
+        &format!("/api/devices/{device}/challenge"),
+        &[],
+        None,
+    )
+    .await;
+    (s, v["challenge"].as_str().unwrap_or_default().to_string())
+}
+
+fn signin_message(origin: &str, device: &str, challenge: &str) -> String {
+    format!("periscope-device-signin\n{origin}\n{device}\n{challenge}")
+}
+
+async fn answer(st: &AppState, device: &str, challenge: &str, signature: &str) -> (StatusCode, Value) {
+    send(
+        st,
+        As::Nobody,
+        "POST",
+        &format!("/api/devices/{device}/signin"),
+        &[],
+        Some(json!({"challenge": challenge, "signature": signature})),
+    )
+    .await
+}
+
+async fn sign_in(st: &AppState, key: &Key, device: &str) -> String {
+    let (s, c) = challenge(st, device).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = answer(st, device, &c, &key.sign(&signin_message(ORIGIN, device, &c))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v["token"].as_str().unwrap().to_string()
+}
+
+/// Opens a tab of the built-in person.
+async fn open_tab(st: &AppState) -> String {
+    let (s, v) = send(
+        st,
+        As::Bearer(OWNER),
+        "POST",
+        "/api/sessions",
+        &[],
+        Some(json!({"engine": "chromium", "policy": "read", "purpose": "test"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    v["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_paired_device_signs_in_with_its_key() {
+    let r = rig();
+    let key = Key::new();
+    let pairing = ask_to_pair(&r.state, &key, "ABCDEFGH").await;
+    let (s, v) = pairing_status(&r.state, &key, ORIGIN, &pairing).await;
+    assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("waiting")));
+
+    let (s, list) = send(&r.state, As::Person("yehor"), "GET", "/api/devices/pairings", &[], None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(list[0]["id"], pairing.as_str());
+    assert_eq!(list[0]["name"], "Test Mac");
+    assert_eq!(list[0]["code"], "ABCDEFGH");
+
+    let (s, v) = send(
+        &r.state,
+        As::Person("yehor"),
+        "POST",
+        &format!("/api/devices/pairings/{pairing}/accept"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let device = v["deviceId"].as_str().unwrap().to_string();
+    let (s, v) = pairing_status(&r.state, &key, ORIGIN, &pairing).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["state"], "accepted");
+    assert_eq!(v["deviceId"], device.as_str());
+
+    let token = sign_in(&r.state, &key, &device).await;
+    let (s, me) = send(&r.state, As::Bearer(&token), "GET", "/api/me", &[], None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(me["tier"], "device");
+    // The proxy user named as the hub's owner is the built-in person.
+    assert_eq!(me["person"], "owner");
+    // Nothing is waiting any more.
+    let (_, list) = send(&r.state, As::Person("yehor"), "GET", "/api/devices/pairings", &[], None).await;
+    assert_eq!(list, json!([]));
+}
+
+#[tokio::test]
+async fn only_the_holder_of_the_key_reads_a_pairing() {
+    let r = rig();
+    let key = Key::new();
+    let id = ask_to_pair(&r.state, &key, "ABCDEFGH").await;
+    let uri = format!("/api/devices/pairings/{id}");
+    for headers in [vec![], vec![("x-periscope-device-proof", "not base64 !")]] {
+        let (s, _) = send(&r.state, As::Nobody, "GET", &uri, &headers, None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+    let (s, _) = pairing_status(&r.state, &Key::new(), ORIGIN, &id).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = pairing_status(&r.state, &key, "https://evil.example", &id).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_bad_signature_or_challenge_is_refused() {
+    let r = rig();
+    let (key, other) = (Key::new(), Key::new());
+    let device = pair(&r.state, &key, "yehor", "ABCDEFGH").await;
+    let second = pair(&r.state, &other, "yehor", "HGFEDCBA").await;
+
+    // Another key.
+    let (_, c) = challenge(&r.state, &device).await;
+    let (s, _) = answer(&r.state, &device, &c, &other.sign(&signin_message(ORIGIN, &device, &c))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "wrong signature");
+    // That attempt used the challenge up.
+    let (s, _) = answer(&r.state, &device, &c, &key.sign(&signin_message(ORIGIN, &device, &c))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "used challenge");
+
+    // A good one works once only.
+    let (_, c) = challenge(&r.state, &device).await;
+    let sig = key.sign(&signin_message(ORIGIN, &device, &c));
+    assert_eq!(answer(&r.state, &device, &c, &sig).await.0, StatusCode::OK);
+    assert_eq!(answer(&r.state, &device, &c, &sig).await.0, StatusCode::UNAUTHORIZED, "replay");
+
+    // A challenge of another device.
+    let (_, c) = challenge(&r.state, &second).await;
+    let (s, _) = answer(&r.state, &device, &c, &key.sign(&signin_message(ORIGIN, &device, &c))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "another device's challenge");
+
+    // A signature for another origin: what a relaying server would get.
+    let (_, c) = challenge(&r.state, &device).await;
+    let sig = key.sign(&signin_message("https://evil.example", &device, &c));
+    assert_eq!(answer(&r.state, &device, &c, &sig).await.0, StatusCode::UNAUTHORIZED, "other origin");
+
+    // A challenge the hub never made, and a device it does not know.
+    let made_up = B64.encode([7u8; 32]);
+    let sig = key.sign(&signin_message(ORIGIN, &device, &made_up));
+    assert_eq!(answer(&r.state, &device, &made_up, &sig).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(challenge(&r.state, "0000").await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(start_paused = true)]
+async fn challenges_pairings_and_sign_ins_run_out() {
+    let r = rig();
+    let key = Key::new();
+    let device = pair(&r.state, &key, "yehor", "ABCDEFGH").await;
+
+    let (_, c) = challenge(&r.state, &device).await;
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let (s, _) = answer(&r.state, &device, &c, &key.sign(&signin_message(ORIGIN, &device, &c))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "old challenge");
+
+    let token = sign_in(&r.state, &key, &device).await;
+    let me = || async { send(&r.state, As::Bearer(&token), "GET", "/api/me", &[], None).await.0 };
+    tokio::time::advance(Duration::from_secs(14 * 60)).await;
+    assert_eq!(me().await, StatusCode::OK);
+    tokio::time::advance(Duration::from_secs(2 * 60)).await;
+    assert_eq!(me().await, StatusCode::UNAUTHORIZED, "old sign-in");
+
+    let waiting = Key::new();
+    let id = ask_to_pair(&r.state, &waiting, "HGFEDCBA").await;
+    tokio::time::advance(Duration::from_secs(5 * 60 + 1)).await;
+    let (s, _) = pairing_status(&r.state, &waiting, ORIGIN, &id).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "old pairing");
+    let (s, _) = send(
+        &r.state,
+        As::Person("yehor"),
+        "POST",
+        &format!("/api/devices/pairings/{id}/accept"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pairing_requests_are_checked_and_limited() {
+    let r = rig();
+    let key = Key::new();
+    let ask = |body: Value| {
+        let st = r.state.clone();
+        async move { send(&st, As::Nobody, "POST", "/api/devices/pairings", &[], Some(body)).await.0 }
+    };
+    let good = pairing_body(&key, "Test Mac", "ABCDEFGH");
+    for (field, value) in [
+        ("name", json!("")),
+        ("name", json!("x".repeat(65))),
+        ("name", json!("Mac\nSafe")),
+        ("name", json!("Mac\u{202e}caM")),
+        ("code", json!("ABCDEFG")),
+        ("code", json!("abcdefgh")),
+        ("code", json!("ABCDEFG1")),
+        ("publicKey", json!("AAAA")),
+        ("publicKey", json!("not base64 !")),
+        ("publicKey", json!(B64.encode([2u8; 33]))),
+    ] {
+        let mut body = good.clone();
+        body[field] = value.clone();
+        assert_eq!(ask(body).await, StatusCode::BAD_REQUEST, "{field} {value}");
+    }
+
+    assert_eq!(ask(good.clone()).await, StatusCode::OK);
+    assert_eq!(
+        ask(pairing_body(&Key::new(), "Twin", "ABCDEFGH")).await,
+        StatusCode::CONFLICT,
+        "two waiting with one code could be mistaken for each other"
+    );
+    for code in ["BBBBBBBB", "CCCCCCCC", "DDDDDDDD", "EEEEEEEE"] {
+        assert_eq!(ask(pairing_body(&Key::new(), "Mac", code)).await, StatusCode::OK);
+    }
+    assert_eq!(
+        ask(pairing_body(&Key::new(), "Mac", "FFFFFFFF")).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "at most five wait"
+    );
+    tokio::time::advance(Duration::from_secs(5 * 60 + 1)).await;
+    assert_eq!(ask(pairing_body(&Key::new(), "Mac", "FFFFFFFF")).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn challenge_requests_are_limited_per_device() {
+    let r = rig();
+    let (key, other) = (Key::new(), Key::new());
+    let device = pair(&r.state, &key, "yehor", "ABCDEFGH").await;
+    let second = pair(&r.state, &other, "yehor", "HGFEDCBA").await;
+    let mut refused = false;
+    for _ in 0..100 {
+        match challenge(&r.state, &device).await.0 {
+            StatusCode::OK => {}
+            StatusCode::TOO_MANY_REQUESTS => {
+                refused = true;
+                break;
+            }
+            s => panic!("{s}"),
+        }
+    }
+    assert!(refused);
+    assert_eq!(challenge(&r.state, &second).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn only_a_signed_in_person_manages_devices() {
+    let r = rig();
+    let key = Key::new();
+    let device = pair(&r.state, &key, "yehor", "ABCDEFGH").await;
+    let token = sign_in(&r.state, &key, &device).await;
+    let waiting = ask_to_pair(&r.state, &Key::new(), "HGFEDCBA").await;
+    let routes = [
+        ("GET", "/api/devices".to_string()),
+        ("GET", "/api/devices/pairings".to_string()),
+        ("POST", format!("/api/devices/pairings/{waiting}/accept")),
+        ("DELETE", format!("/api/devices/{device}")),
+    ];
+    for (method, uri) in &routes {
+        for who in [As::Bearer(OWNER), As::Bearer(AGENT), As::Bearer(&token)] {
+            let (s, _) = send(&r.state, who, method, uri, &[("origin", ORIGIN)], None).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{who:?} {method} {uri}");
+        }
+        let (s, _) = send(&r.state, As::Nobody, method, uri, &[("origin", ORIGIN)], None).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "nobody {method} {uri}");
+    }
+    // A write from another site, or from none, is refused although the proxy named the person.
+    let proxied = [("remote-user", "yehor"), ("x-periscope-proxy-secret", SECRET)];
+    for extra in [vec![], vec![("origin", "https://evil.example")]] {
+        let headers: Vec<_> = proxied.iter().copied().chain(extra).collect();
+        for (method, uri) in routes.iter().filter(|(m, _)| *m != "GET") {
+            let (s, _) = send(&r.state, As::Nobody, method, uri, &headers, None).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{method} {uri} {headers:?}");
+        }
+    }
+    // Another person sees none of it and cannot remove it.
+    let (s, list) = send(&r.state, As::Person("anna"), "GET", "/api/devices", &[], None).await;
+    assert_eq!((s, list), (StatusCode::OK, json!([])));
+    let (s, _) = send(&r.state, As::Person("anna"), "DELETE", &routes[3].1, &[], None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, list) = send(&r.state, As::Person("yehor"), "GET", "/api/devices", &[], None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], device.as_str());
+    assert_eq!(list[0]["name"], "Test Mac");
+    assert!(list[0]["pairedAt"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(list[0]["lastUsed"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
+#[tokio::test]
+async fn a_device_reaches_only_its_tabs() {
+    let r = rig();
+    let key = Key::new();
+    let device = pair(&r.state, &key, "yehor", "ABCDEFGH").await;
+    let token = sign_in(&r.state, &key, &device).await;
+    let tab = open_tab(&r.state).await;
+    let me = As::Bearer(&token);
+
+    let (s, v) = send(&r.state, me, "GET", "/api/sessions", &[], None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v[0]["id"], tab.as_str());
+    for verb in ["takeover", "handback"] {
+        let (s, v) = send(&r.state, me, "POST", &format!("/api/sessions/{tab}/{verb}"), &[], None).await;
+        assert_eq!(s, StatusCode::OK, "{verb} {v}");
+    }
+
+    let s_ = format!("/api/sessions/{tab}");
+    for (method, uri) in [
+        ("GET", "/api/tokens".to_string()),
+        ("POST", "/api/tokens".into()),
+        ("DELETE", "/api/tokens/x".into()),
+        ("GET", "/api/admin/people".into()),
+        ("POST", "/api/admin/people/anna/disable".into()),
+        ("POST", "/api/admin/people/anna/enable".into()),
+        ("DELETE", "/api/admin/people/anna/tokens".into()),
+        ("GET", "/api/stats".into()),
+        ("GET", "/api/engines".into()),
+        ("POST", "/api/sessions".into()),
+        ("GET", s_.clone()),
+        ("DELETE", s_.clone()),
+        ("GET", format!("{s_}/actions")),
+        ("GET", format!("{s_}/snapshot")),
+        ("GET", format!("{s_}/screenshot")),
+        ("GET", format!("{s_}/downloads")),
+        ("GET", format!("{s_}/downloads/f1")),
+        ("GET", "/api/profiles".into()),
+        ("DELETE", "/api/profiles/x".into()),
+        ("POST", format!("/api/profiles/x/save-from/{tab}")),
+        ("GET", "/api/devices".into()),
+        ("GET", "/api/devices/pairings".into()),
+        ("POST", "/api/devices/pairings/x/accept".into()),
+        ("DELETE", format!("/api/devices/{device}")),
+    ] {
+        let (s, _) = send(&r.state, me, method, &uri, &[], Some(json!({}))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+    // A sign-in of a device is not a token for MCP, nor for the login page.
+    let (s, _) = send(&r.state, me, "POST", "/mcp", &[("accept", "application/json, text/event-stream")], Some(json!({}))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = send(&r.state, As::Nobody, "POST", "/api/login", &[("origin", ORIGIN)], Some(json!({"token": token}))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // The tab is still there.
+    let (_, v) = send(&r.state, As::Bearer(OWNER), "GET", "/api/sessions", &[], None).await;
+    assert_eq!(v.as_array().unwrap().len(), 1);
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn watch(st: &AppState, tab: &str, token: &str) -> Ws {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(st.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut req = format!("ws://{addr}/api/sessions/{tab}/live")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    tokio_tungstenite::connect_async(req).await.unwrap().0
+}
+
+/// Whether the hub closes the socket before the deadline.
+async fn closes(ws: &mut Ws) -> bool {
+    use tokio_tungstenite::tungstenite::Message;
+    let f = async {
+        while let Some(Ok(m)) = ws.next().await {
+            if matches!(m, Message::Close(_)) {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), f).await.is_ok()
+}
+
+#[tokio::test]
+async fn removing_a_device_ends_its_sign_ins_and_open_sockets() {
+    use tokio_tungstenite::tungstenite::Message;
+    let r = rig();
+    let (key, other) = (Key::new(), Key::new());
+    let device = pair(&r.state, &key, "yehor", "ABCDEFGH").await;
+    let kept = pair(&r.state, &other, "yehor", "HGFEDCBA").await;
+    let token = sign_in(&r.state, &key, &device).await;
+    let kept_token = sign_in(&r.state, &other, &kept).await;
+    let tab = open_tab(&r.state).await;
+    let mut ws = watch(&r.state, &tab, &token).await;
+    let mut kept_ws = watch(&r.state, &tab, &kept_token).await;
+    // The device takes over and its input reaches the page.
+    let (s, _) = send(&r.state, As::Bearer(&token), "POST", &format!("/api/sessions/{tab}/takeover"), &[], None).await;
+    assert_eq!(s, StatusCode::OK);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !r.log.lock().unwrap().iter().any(|l| l == "input click") {
+        assert!(std::time::Instant::now() < deadline, "input never reached the page");
+        ws.send(Message::Text(r#"{"type":"click","x":1,"y":2}"#.into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (s, _) = send(&r.state, As::Person("yehor"), "DELETE", &format!("/api/devices/{device}"), &[], None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert!(closes(&mut ws).await, "the removed device's socket stayed open");
+    let (s, _) = send(&r.state, As::Bearer(&token), "GET", "/api/me", &[], None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(challenge(&r.state, &device).await.0, StatusCode::NOT_FOUND);
+    // The other device keeps both.
+    let (s, _) = send(&r.state, As::Bearer(&kept_token), "GET", "/api/me", &[], None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), async {
+            while let Some(Ok(m)) = kept_ws.next().await {
+                if matches!(m, Message::Close(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .is_err(),
+        "the kept device's socket closed"
+    );
+}
+
+#[tokio::test]
+async fn a_switched_off_person_loses_their_devices() {
+    let r = rig();
+    let key = Key::new();
+    let device = pair(&r.state, &key, "anna", "ABCDEFGH").await;
+    let token = sign_in(&r.state, &key, &device).await;
+    r.state.auth.disable_person("anna").unwrap();
+    let (s, _) = send(&r.state, As::Bearer(&token), "GET", "/api/me", &[], None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, c) = challenge(&r.state, &device).await;
+    if s == StatusCode::OK {
+        let (s, _) = answer(&r.state, &device, &c, &key.sign(&signin_message(ORIGIN, &device, &c))).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[tokio::test]
+async fn public_keys_are_all_that_is_kept() {
+    let r = rig();
+    let key = Key::new();
+    let device = pair(&r.state, &key, "yehor", "ABCDEFGH").await;
+    let token = sign_in(&r.state, &key, &device).await;
+    let file = r.dir.path().join("devices.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains(&key.public()));
+    for absent in [token.as_str(), "ABCDEFGH", OWNER] {
+        assert!(!text.contains(absent), "{absent} is on disk");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    // A restart keeps the device and drops every sign-in.
+    let restarted = AppState {
+        auth: Arc::new(auth(r.dir.path())),
+        ..r.state.clone()
+    };
+    let (s, _) = send(&restarted, As::Bearer(&token), "GET", "/api/me", &[], None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    sign_in(&restarted, &key, &device).await;
+
+    // A damaged file is refused and left as it is: no device signs in, and pairing does not write over it.
+    std::fs::write(&file, b"{broken").unwrap();
+    let damaged = AppState {
+        auth: Arc::new(auth(r.dir.path())),
+        ..r.state.clone()
+    };
+    assert_eq!(challenge(&damaged, &device).await.0, StatusCode::NOT_FOUND);
+    let id = ask_to_pair(&damaged, &Key::new(), "HGFEDCBA").await;
+    let (s, _) = send(&damaged, As::Person("yehor"), "POST", &format!("/api/devices/pairings/{id}/accept"), &[], None).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(std::fs::read(&file).unwrap(), b"{broken");
+}
+
+#[tokio::test]
+async fn without_a_public_address_only_a_loopback_origin_is_signed() {
+    let r = rig();
+    let st = AppState {
+        auth: Arc::new(
+            Auth::new(Some(OWNER.into()), None)
+                .with_proxy(ProxyConfig::new("Remote-User", "yehor", SECRET))
+                .with_data_dir(r.dir.path()),
+        ),
+        ..r.state.clone()
+    };
+    let key = Key::new();
+    let id = ask_to_pair(&st, &key, "ABCDEFGH").await;
+    let proof = |origin: &str| key.sign(&format!("periscope-device-pairing\n{origin}\n{id}"));
+    let uri = format!("/api/devices/pairings/{id}");
+    for (host, origin, want) in [
+        ("127.0.0.1:8080", "http://127.0.0.1:8080", StatusCode::OK),
+        ("localhost:8080", "http://localhost:8080", StatusCode::OK),
+        ("[::1]:8080", "http://[::1]:8080", StatusCode::OK),
+        // A relay would sign for its own name; only the configured address says which hub this is.
+        ("hub.example", "https://hub.example", StatusCode::NOT_FOUND),
+        ("127.0.0.1.evil.example", "http://127.0.0.1.evil.example", StatusCode::NOT_FOUND),
+    ] {
+        let req = Request::builder()
+            .uri(&uri)
+            .header("host", host)
+            .header("x-periscope-device-proof", proof(origin))
+            .body(Body::empty())
+            .unwrap();
+        let got = router(st.clone()).oneshot(req).await.unwrap().status();
+        assert_eq!(got, want, "{host}");
+    }
+}

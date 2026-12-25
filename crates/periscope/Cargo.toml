@@ -21,7 +21,7 @@ periscope-core = { path = "../periscope-core" }
 periscope-driver = { path = "../periscope-driver" }
 periscope-http = { path = "../periscope-http" }
 periscope-net = { path = "../periscope-net", features = ["guard"] }
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "tracing", "ws"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio", "tracing", "ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs", "signal", "io-util"] }
 tower-http = { version = "0.7", features = ["fs"] }
 rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "server", "transport-streamable-http-server"] }
@@ -36,6 +36,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
 base64 = "0.23"
 sha2 = "0.11"
+ring = "0.17"
 rand = "0.10"
 url = "2"
 regex = "1"
