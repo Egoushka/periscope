@@ -113,3 +113,19 @@ jobs:
           if scripts/closed.sh build/derived/Build/Products/Debug/Periscope.app; then
             echo "the check does not see get-task-allow"; exit 1
           fi
+      # What goes onto a Mac: the app as a zip that keeps its signature, the commit it was built from and its digest.
+      - name: The app to install
+        working-directory: mac
+        run: |
+          mkdir -p build/dist build/check
+          ditto -c -k --keepParent build/Periscope.app build/dist/Periscope.zip
+          git rev-parse HEAD > build/dist/commit
+          (cd build/dist && shasum -a 256 Periscope.zip > Periscope.zip.sha256)
+          ditto -x -k build/dist/Periscope.zip build/check
+          codesign --verify --strict build/check/Periscope.app
+          scripts/closed.sh build/check/Periscope.app
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: periscope-app
+          path: mac/build/dist/
+          if-no-files-found: error

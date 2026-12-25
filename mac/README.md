@@ -18,6 +18,18 @@ Needs Xcode 16 or later, `xcodegen` and Rust.
 mac/scripts/app.sh        # mac/build/Periscope.app, signed for this Mac only
 ```
 
+## Install
+
+The `mac` workflow keeps the app it built as the artifact `periscope-app`: `Periscope.zip`, its digest and the commit. It is for Apple silicon and macOS 14 or later, and signed for no one (ad hoc). Take it from the run of a push to `main`, never from a pull request:
+
+```sh
+run=$(gh run list --repo Egoushka/periscope --workflow mac --branch main --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+gh run download "$run" --repo Egoushka/periscope -n periscope-app -D periscope-app
+(cd periscope-app && shasum -a 256 -c Periscope.zip.sha256) && ditto -x -k periscope-app/Periscope.zip /Applications
+```
+
+`gh` puts no quarantine mark on what it downloads, so macOS opens the app. The same zip fetched with a web browser is marked, and macOS refuses it. A Developer ID signature and notarisation come with updates (slice B-j).
+
 ## Test
 
 ```sh
