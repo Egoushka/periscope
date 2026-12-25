@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fails when APP was signed so that any program of the user may attach to it and read the owner token from its memory.
+# Fails when APP was signed so that any program of the user may attach to it and read its sign-in from its memory.
 set -euo pipefail
 rights=$(codesign -d --entitlements - --xml "$1" 2>/dev/null || true)
 if grep -q get-task-allow <<<"$rights"; then
