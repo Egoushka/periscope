@@ -42,15 +42,24 @@ impl Page {
             return Err(Error::Unsupported("Lightpanda has no screencast".into()));
         }
         let mut cast = self.cast_slot().lock().unwrap();
-        let slot = cast.get_or_insert_with(|| {
-            let slot = Arc::new(Slot::new(None));
-            tokio::spawn(run(self.clone(), slot.clone()));
-            slot
+        let mut frames = join(&mut cast, |slot| {
+            tokio::spawn(run(self.clone(), slot));
         });
-        let mut frames = slot.subscribe();
         frames.mark_changed();
         Ok(Screencast { frames })
     }
+}
+
+/// Adds a viewer to the running screencast, or calls `start` for a new one. The viewer joins first: a task that starts
+/// with nobody watching stops the screencast and starts it again.
+fn join(cast: &mut Option<Arc<Slot>>, start: impl FnOnce(Arc<Slot>)) -> watch::Receiver<Option<Arc<Frame>>> {
+    let slot = cast.clone().unwrap_or_else(|| Arc::new(Slot::new(None)));
+    let frames = slot.subscribe();
+    if cast.is_none() {
+        *cast = Some(slot.clone());
+        start(slot);
+    }
+    frames
 }
 
 /// The only place that starts and stops the page's screencast, one after the other, so no stop follows a newer start.
@@ -88,5 +97,20 @@ async fn follow(page: &Page, events: &mut broadcast::Receiver<Event>, slot: &Slo
                 Err(_) => return false,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_screencast_starts_with_its_first_viewer_already_there_and_only_once() {
+        let mut cast = None;
+        let mut watching = Vec::new();
+        let one = join(&mut cast, |slot| watching.push(slot.receiver_count()));
+        let two = join(&mut cast, |slot| watching.push(slot.receiver_count()));
+        assert_eq!(watching, [1]);
+        drop((one, two));
     }
 }
