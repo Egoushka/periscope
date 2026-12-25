@@ -135,9 +135,21 @@ Requests that arrive by the proxy or the cookie must carry an `Origin` whose hos
 
 ### Pairing a Mac behind a proxy
 
-Set `PERISCOPE_PUBLIC_URL` to the address the Mac app will be given. The proxy then has two jobs:
+Set `PERISCOPE_PUBLIC_URL` to the address the Mac app will be given. Set `PERISCOPE_PROXY_OWNER` to your own proxy user: without it a Mac you accept belongs to that proxy user, who has none of the hub's own tabs. The proxy then has two jobs:
 
 - For the person's browser: sign them in and pass the identity headers above. Pairing and removing a Mac need a proxy or cookie sign-in, so a proxy that adds a token in `Authorization` to every request cannot do it.
-- For the app, which has no browser sign-in: pass through, unchanged and without a sign-in of its own, `POST /api/devices/pairings`, `GET /api/devices/pairings/{id}`, `POST /api/devices/{id}/challenge`, `POST /api/devices/{id}/signin`, and every request whose `Authorization` starts with `Bearer psd_`. It must add no token and no identity header there.
+- For the app, which has no browser sign-in: pass through, without a sign-in of its own, these requests and no other (method and path both checked):
 
-The routes without a sign-in are limited for the hub as a whole, not for each caller: whoever reaches them can fill the five waiting places. Open them on your private network only.
+| Request | `Authorization` |
+|---|---|
+| `POST /api/devices/pairings` | none |
+| `GET /api/devices/pairings/{id}` (with `X-Periscope-Device-Proof`) | none |
+| `POST /api/devices/{id}/challenge` | none |
+| `POST /api/devices/{id}/signin` | none |
+| `GET /api/me`, `GET /api/sessions` | one, starting `Bearer psd_` |
+| `GET /api/sessions/{id}/live` (WebSocket) | one, starting `Bearer psd_` |
+| `POST /api/sessions/{id}/takeover`, `POST /api/sessions/{id}/handback` | one, starting `Bearer psd_` |
+
+On these requests the proxy removes whatever the caller sent in the identity headers, `X-Periscope-Proxy-Secret` and `Cookie`, adds none of its own, and refuses a request with more than one `Authorization` header.
+
+The hub limits the requests without a sign-in as a whole, not for each caller, because it sees only the proxy's address: whoever reaches them can fill the five waiting places or use up a device's 30 challenges a minute. Limit the rate for each caller in the proxy and open these routes on your private network only.

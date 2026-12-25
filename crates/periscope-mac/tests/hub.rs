@@ -4,6 +4,7 @@ mod support;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use periscope::devices::pairing_code;
 use periscope_mac::device::{DeviceKey, Paired, Pairing};
 use periscope_mac::hub::{Address, Drive, Hub, HubError};
 use periscope_mac::live::{Health, Link, LiveInput, LiveObserver};
@@ -135,7 +136,7 @@ async fn pairs_once_and_signs_in_again_with_no_question() {
     let key: Arc<dyn DeviceKey> = Arc::new(SoftKey::new());
     let asking = Pairing::start(fake.address(), "Test Mac".into(), key.clone()).await.unwrap();
     let code = asking.code();
-    assert!(code.len() == 8 && code.bytes().all(|b| b"BCDFGHJKLMNPQRSTVWXZ".contains(&b)), "{code}");
+    assert!(code.len() == 10 && code.bytes().all(|b| b"BCDFGHJKLMNPQRSTVWXZ".contains(&b)), "{code}");
     assert_eq!(asking.page(), format!("{}/devices", fake.address()));
     assert_eq!(asking.clone().check().await, Ok(Paired::Waiting));
     assert!(fake.accept(&code));
@@ -144,7 +145,7 @@ async fn pairs_once_and_signs_in_again_with_no_question() {
     };
     for start in 1..=2 {
         let hub = Hub::new(fake.address(), device.clone(), key.clone()).unwrap();
-        assert_eq!(hub.sign_in().await, Ok(()), "start {start}");
+        assert_eq!(hub.sign_in().await, Ok("owner".into()), "start {start}");
     }
     let hub = Hub::new(fake.address(), device, key).unwrap();
     fake.down();
@@ -175,7 +176,7 @@ async fn a_mac_removed_on_the_hub_is_told_so() {
     let fake = FakeHub::start(0);
     let id = fake.open("Order coffee beans", "https://shop.test/").await;
     let hub = paired(&fake).await;
-    assert_eq!(hub.clone().sign_in().await, Ok(()));
+    assert_eq!(hub.clone().sign_in().await, Ok("owner".into()));
     let seen = Arc::new(Watcher::default());
     let _tab = hub.clone().watch(id, seen.clone());
     until("a first frame", || !seen.0.lock().unwrap().frames.is_empty()).await;
@@ -187,6 +188,63 @@ async fn a_mac_removed_on_the_hub_is_told_so() {
     .await;
     assert_eq!(hub.clone().sessions().await, Err(HubError::Removed));
     assert!(words.contains("removed on the hub"), "{words}");
+}
+
+/// The code is the Mac's own, made from its key: whatever answers cannot choose it, and a second start shows it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_code_is_made_from_this_macs_key() {
+    let fake = FakeHub::start(0);
+    let key: Arc<dyn DeviceKey> = Arc::new(SoftKey::new());
+    let start = || Pairing::start(fake.address(), "Test Mac".into(), key.clone());
+    let first = start().await.unwrap();
+    assert_eq!(first.code(), pairing_code(&key.public_key()));
+    assert_eq!(start().await.unwrap().code(), first.code());
+
+    // A hub that answers for another code changes nothing on this screen.
+    let at = Arc::new(Mutex::new(String::new()));
+    let named = at.clone();
+    let (relay, asked) = scripted(move |_| {
+        ok(&format!(r#"{{"id":"p1","origin":"{}","code":"BBBBBBBBBB"}}"#, named.lock().unwrap()))
+    })
+    .await;
+    *at.lock().unwrap() = relay.clone();
+    let through = Pairing::start(relay, "Test Mac".into(), key.clone()).await.unwrap();
+    assert_eq!(through.code(), pairing_code(&key.public_key()));
+    assert!(!asked.lock().unwrap()[0].contains("\"code\""), "the app sends no code");
+}
+
+/// Whose account this Mac joined, so the person can see that it is theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_says_whose_account_it_is() {
+    for (answer, want) in [
+        (r#"{"tier":"device","person":"anna@home.example"}"#, Ok("anna@home.example".to_string())),
+        (r#"{"tier":"device","person":"anna\nThe hub's owner"}"#, Err(HubError::NotAHub)),
+        (r#"{"tier":"device"}"#, Err(HubError::NotAHub)),
+    ] {
+        let (at, _) = scripted(move |line| signin_answer(line, 900).unwrap_or_else(|| ok(answer))).await;
+        assert_eq!(unpaired(at).sign_in().await, want, "{answer}");
+    }
+}
+
+/// A challenge can be spent before the Mac answers it (the hub restarted, or someone else used up its place), so one
+/// refusal is answered with a fresh challenge; a second one is believed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_challenge_is_tried_once_more() {
+    for (refusals, want, tries) in [(1, Ok("owner".to_string()), 2), (5, Err(HubError::Refused), 2)] {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let (at, asked) = scripted(move |line| {
+            if line.starts_with("post /api/devices/dev1/signin")
+                && calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < refusals
+            {
+                return b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec();
+            }
+            signin_answer(line, 900).unwrap_or_else(|| ok(r#"{"tier":"device","person":"owner"}"#))
+        })
+        .await;
+        assert_eq!(unpaired(at).sign_in().await, want);
+        let challenges = asked.lock().unwrap().iter().filter(|r| r.contains("/challenge ")).count();
+        assert_eq!(challenges, tries, "after {refusals} refusals");
+    }
 }
 
 /// The app is a device or nothing: a route that signs requests in as someone else is refused.
@@ -247,6 +305,45 @@ async fn a_sign_in_that_ran_out_is_renewed_quietly() {
     assert_eq!((count(Link::Lost), count(Link::Connecting)), (0, 1));
 }
 
+/// A renewal that takes long leaves an old picture on the screen, so the window must not go on saying live.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_renewal_is_not_called_live() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let challenges = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        while let Ok((mut s, _)) = l.accept().await {
+            let challenges = challenges.clone();
+            tokio::spawn(async move {
+                let mut head = [0; 4096];
+                let n = s.peek(&mut head).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&head[..n]).to_lowercase();
+                let line = request.lines().next().unwrap_or_default();
+                if let Some(reply) = signin_answer(line, 1) {
+                    let _ = s.read(&mut head).await;
+                    // Every sign-in after the first is slow to come.
+                    if line.contains("/challenge")
+                        && challenges.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0
+                    {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
+                    let _ = s.write_all(&reply).await;
+                } else {
+                    let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let _ = ws.close(None).await;
+                }
+            });
+        }
+    });
+    let seen = Arc::new(Watcher::default());
+    let _tab = unpaired(at).watch("tab".into(), seen.clone());
+    let links = || seen.0.lock().unwrap().links.clone();
+    until("live a second time", || links().iter().filter(|x| **x == Link::Live).count() >= 2).await;
+    assert_eq!(links(), [Link::Connecting, Link::Live, Link::Connecting, Link::Live]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_redirect_is_not_followed() {
     let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -263,11 +360,11 @@ async fn a_redirect_is_not_followed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_larger_than_a_hub_gives_is_dropped() {
     let hub = |pad: usize| async move {
-        let body = format!(r#"{{"tier":"device","pad":"{}"}}"#, "x".repeat(pad));
+        let body = format!(r#"{{"tier":"device","person":"owner","pad":"{}"}}"#, "x".repeat(pad));
         let (at, _) = scripted(move |line| signin_answer(line, 900).unwrap_or_else(|| ok(&body))).await;
         unpaired(at)
     };
-    assert_eq!(hub(1000).await.sign_in().await, Ok(()));
+    assert_eq!(hub(1000).await.sign_in().await, Ok("owner".into()));
     assert_eq!(hub(5 << 20).await.sign_in().await, Err(HubError::NotAHub));
 }
 

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use rand::RngExt;
+use periscope::devices::pairing_code;
 use serde::Deserialize;
 use url::Url;
 
@@ -13,10 +13,6 @@ use crate::on_runtime;
 
 /// The hub's cap on a device name.
 const NAME_MAX: usize = 64;
-/// derive: the spec's code of eight letters
-const CODE_LEN: usize = 8;
-/// RFC 8628 section 6.1: no vowels, so a code spells no word.
-const LETTERS: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ";
 
 /// The P-256 key Swift holds, in the Secure Enclave where the Mac allows it.
 #[uniffi::export(with_foreign)]
@@ -90,16 +86,12 @@ impl Pairing {
         on_runtime(async move {
             let base = parse_address(&address)?;
             let http = client(&base, &tls())?;
-            let code: String = {
-                let mut rng = rand::rng();
-                (0..CODE_LEN)
-                    .map(|_| char::from(LETTERS[rng.random_range(0..LETTERS.len())]))
-                    .collect()
-            };
+            // From this Mac's own key and never from the answer, so a key swapped on the way shows another code.
+            let public_key = key.public_key();
+            let code = pairing_code(&public_key);
             let body = serde_json::json!({
                 "name": shown_name(&name),
-                "publicKey": B64.encode(key.public_key()),
-                "code": code,
+                "publicKey": B64.encode(public_key),
             });
             let r = http
                 .post(url_of(&base, &["devices", "pairings"]))
@@ -132,7 +124,7 @@ impl Pairing {
         .await
     }
 
-    /// The eight letters the person compares with the hub's page.
+    /// The ten letters the person compares with the hub's page.
     pub fn code(&self) -> String {
         self.code.clone()
     }

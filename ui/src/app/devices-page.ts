@@ -1,5 +1,5 @@
 import { HttpErrorResponse } from '@angular/common/http';
-import { Component, ElementRef, Injector, afterNextRender, inject, signal } from '@angular/core';
+import { Component, ElementRef, Injector, afterNextRender, inject, linkedSignal, signal } from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
 import { BehaviorSubject, EMPTY, catchError, forkJoin, switchMap, tap } from 'rxjs';
 import { ApiService, Device, PairingRequest, poll } from './api';
@@ -18,19 +18,20 @@ import { ApiService, Device, PairingRequest, poll } from './api';
     <div class="cols">
     <div class="main">
     @if (state(); as s) {
-      @if (s.waiting.length) {
+      @if (rows().length) {
         <section class="waiting" aria-labelledby="waiting-h">
-          <h2 id="waiting-h">A Mac is asking to pair</h2>
+          <h2 id="waiting-h">{{ rows().length > 1 ? 'More than one Mac is asking to pair' : 'A Mac is asking to pair' }}</h2>
           <p class="warn">Accept only if the Mac is in front of you and shows the same code.</p>
+          @if (rows().length > 1) { <p class="warn">Only one of these can be yours. If no code matches your Mac, accept none.</p> }
           <ul>
-            @for (p of s.waiting; track p.id) {
+            @for (p of rows(); track p.id) {
               <li [attr.data-pairing]="p.id">
                 <div class="what">
                   <span class="name">{{ p.name }}</span>
-                  <span class="asked">asked {{ ago(p.askedAt) }}</span>
+                  <span class="asked">asked {{ ago(p.askedAt) }}{{ p.gone ? ', no longer waiting' : '' }}</span>
                   <span class="code">{{ grouped(p.code) }}</span>
                 </div>
-                <button type="button" class="primary" (click)="accept(p)" [disabled]="busy()" [attr.aria-label]="'Accept ' + p.name + ', code ' + grouped(p.code)">Accept</button>
+                <button type="button" class="primary" (click)="accept(p)" [disabled]="busy() || p.gone" [attr.aria-label]="'Accept ' + p.name + ', code ' + grouped(p.code)">Accept</button>
               </li>
             }
           </ul>
@@ -48,7 +49,10 @@ import { ApiService, Device, PairingRequest, poll } from './api';
               <tbody>
                 @for (d of s.devices; track d.id) {
                   <tr [attr.data-device]="d.id">
-                    <th scope="row"><span class="name">{{ d.name }}</span></th>
+                    <th scope="row">
+                      <span class="name">{{ d.name }}</span>
+                      @if (d.removalUnsaved) { <span class="unsaved">Signed out, but not saved: remove it again</span> }
+                    </th>
                     <td data-label="Last used">@if (d.lastUsed) { <time [attr.datetime]="d.lastUsed" [attr.title]="stamp(d.lastUsed)">{{ ago(d.lastUsed) }}</time> } @else { Never used }</td>
                     <td data-label="Paired"><time [attr.datetime]="d.pairedAt" [attr.title]="stamp(d.pairedAt)">{{ ago(d.pairedAt) }}</time></td>
                     <td class="end">
@@ -121,9 +125,10 @@ import { ApiService, Device, PairingRequest, poll } from './api';
     ul { list-style: none; margin: 0; padding: 0; }
     li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-3) var(--s-5); padding-block: var(--s-3); border-top: 1px solid var(--line); }
     li:first-child { border-top: 0; }
-    .what { flex: 0 1 auto; min-width: 0; display: grid; gap: var(--s-1); overflow-wrap: anywhere; }
+    .what { flex: 0 1 480px; min-width: 0; display: grid; gap: var(--s-1); overflow-wrap: anywhere; }
     .name { font-size: var(--fs-15); line-height: 20px; font-weight: 600; color: var(--text); }
     .asked { font-size: var(--fs-13); line-height: 20px; color: var(--text-2); }
+    .unsaved { display: block; font-size: var(--fs-13); line-height: 20px; color: var(--danger); }
     .code { font-size: var(--fs-28); line-height: 36px; color: var(--text); font-weight: 600; letter-spacing: 0.08em; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
     .scroll { overflow-x: auto; padding: 2px; margin: -2px; }
@@ -195,6 +200,20 @@ export class DevicesPage {
     ),
   );
 
+  /**
+   * What waits, in the order first seen. A request that leaves keeps its place, so the row under the pointer never
+   * turns into another Mac's while one is being compared.
+   */
+  protected readonly rows = linkedSignal<PairingRequest[], (PairingRequest & { gone: boolean })[]>({
+    source: () => this.state()?.waiting ?? [],
+    computation: (waiting, before) => {
+      if (!waiting.length) return [];
+      const seen = before?.value ?? [];
+      const left = seen.map((r) => ({ ...r, gone: !waiting.some((w) => w.id === r.id) }));
+      return [...left, ...waiting.filter((w) => !seen.some((r) => r.id === w.id)).map((w) => ({ ...w, gone: false }))];
+    },
+  });
+
   async copyAddress() {
     try {
       await navigator.clipboard.writeText(this.address);
@@ -205,7 +224,7 @@ export class DevicesPage {
   }
 
   protected grouped(code: string) {
-    return `${code.slice(0, 4)} ${code.slice(4)}`;
+    return `${code.slice(0, 5)} ${code.slice(5)}`;
   }
 
   protected ago(iso: string) {
@@ -253,7 +272,7 @@ export class DevicesPage {
     };
     this.api.removeDevice(d.id).subscribe({
       next: () => settle(`${d.name} removed.`),
-      error: () => settle(`Could not remove ${d.name}. It may already be gone.`),
+      error: () => settle(`Could not remove ${d.name}. It may already be gone; if it is still listed, remove it again.`),
     });
   }
 }

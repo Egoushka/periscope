@@ -58,8 +58,9 @@ final class HubTabTests: XCTestCase {
         XCTFail("\(what): the hub saw \(String(decoding: last, as: UTF8.self))")
     }
 
-    /// Pairs the app as a person does: the code on this screen is the one accepted on the hub.
-    private func pair(shot name: String? = nil) throws {
+    /// Pairs the app as a person does: the code on this screen is the one accepted on the hub, then the account it
+    /// joined is confirmed here.
+    private func pair(shot name: String? = nil, confirm: Bool = true) throws {
         let address = app.textFields["hub-address"]
         XCTAssertTrue(address.waitForExistence(timeout: 20))
         if address.value as? String != hub {
@@ -72,8 +73,13 @@ final class HubTabTests: XCTestCase {
         XCTAssertTrue(code.waitForExistence(timeout: 15), app.debugDescription)
         if let name { shot(name) }
         let shown = (code.value as? String ?? code.label).replacingOccurrences(of: " ", with: "")
-        XCTAssertEqual(shown.count, 8)
+        XCTAssertEqual(shown.count, 10)
         XCTAssertEqual(String(decoding: try ask("accept", "POST", shown), as: UTF8.self), "true", "the hub had no such code")
+        let account = text("pairing-account")
+        XCTAssertTrue(account.waitForExistence(timeout: 15), app.debugDescription)
+        wait(account, says: "the hub's owner")
+        if let name { shot("\(name)-account") }
+        if confirm { app.buttons["confirm-account"].click() }
     }
 
     private func shot(_ name: String) {
@@ -226,6 +232,16 @@ final class HubTabTests: XCTestCase {
         wait(text("bar-title"), says: "An agent is driving")
         shot("c-handed-back")
         XCTAssertEqual(try seen().keys, before.keys, "Hand Back sent a key to the page")
+    }
+
+    func testAnAccountThatIsNotMineSavesNothing() throws {
+        app.launch()
+        try pair(confirm: false)
+        app.buttons["refuse-account"].click()
+        wait(text("sign-in-problem"), says: "Nothing was saved")
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.textFields["hub-address"].waitForExistence(timeout: 20), "the refused pairing was kept")
     }
 
     func testDark() throws {

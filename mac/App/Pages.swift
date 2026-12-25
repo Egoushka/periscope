@@ -7,9 +7,12 @@ final class SignInPage: NSView, NSTextFieldDelegate {
     private let code = label("", Size.page, .bold)
     private let waiting = paragraph("", Size.small, width: 512)
     private let problem = paragraph("", Size.small, Palette.bad11, width: 504)
+    private let account = paragraph("", Size.body, Palette.n12, width: 512)
     private let go = Button("Pair this Mac", icon: "link", look: .ink, big: true, id: "connect")
     private let again = Button("Open the hub's page", icon: "globe", look: .ink, big: true, id: "open-hub-page")
     private let cancel = Button("Cancel", icon: nil, look: .plain, big: true, id: "cancel-pairing")
+    private let keep = Button("Continue", icon: nil, look: .ink, big: true, id: "confirm-account")
+    private let refuse = Button("Not me", icon: nil, look: .plain, big: true, id: "refuse-account")
     private let hubName = label("Your hub", Size.body, .semibold)
 
     init(store: Store) {
@@ -19,6 +22,9 @@ final class SignInPage: NSView, NSTextFieldDelegate {
         go.keyEquivalent = "\r"
         again.act = { [weak self] in self?.store.openPage() }
         cancel.act = { [weak self] in self?.store.cancelPairing() }
+        keep.act = { [weak self] in self?.store.confirmAccount() }
+        refuse.act = { [weak self] in self?.store.refuseAccount() }
+        account.setAccessibilityIdentifier("pairing-account")
         problem.setAccessibilityIdentifier("sign-in-problem")
         code.setAccessibilityIdentifier("pairing-code")
         address.input.delegate = self
@@ -29,8 +35,8 @@ final class SignInPage: NSView, NSTextFieldDelegate {
             stack(.vertical, 12, [title, intro]),
             step(1, "Hub address", "The box that runs your hub tabs.", [address]),
             step(2, "Sign in on the hub", "Its page opens in your browser. You sign in there as usual; this app never asks for a password.", []),
-            step(3, "Check the code", "Accept on the hub only if it shows the same code as this Mac.", [code, waiting]),
-            stack(.vertical, 12, [problem, stack(.horizontal, 12, [go, again, cancel])]),
+            step(3, "Check the code", "Accept on the hub only if it shows the same code as this Mac.", [code, waiting, account]),
+            stack(.vertical, 12, [problem, stack(.horizontal, 12, [go, again, cancel, keep, refuse])]),
         ])
         address.widthAnchor.constraint(equalToConstant: 512).isActive = true
         let columns = stack(.horizontal, 48, [left, diagram()])
@@ -92,15 +98,20 @@ final class SignInPage: NSView, NSTextFieldDelegate {
         problem.words = store.problem ?? ""
         problem.isHidden = store.problem == nil
         let asked = store.waiting
-        // Two groups of four are easier to compare than eight letters in a row.
-        let text = asked.map { "\($0.code.prefix(4)) \($0.code.dropFirst(4))" } ?? ""
+        // Two groups of five are easier to compare than ten letters in a row.
+        let text = asked.map { "\($0.code.prefix(5)) \($0.code.dropFirst(5))" } ?? ""
         code.attributedStringValue = NSAttributedString(
             string: text,
             attributes: [.kern: 4, .font: NSFont.systemFont(ofSize: Size.page, weight: .bold), .foregroundColor: Palette.n12])
         code.isHidden = asked == nil
         waiting.words = asked.map { "Waiting for you to accept it at \($0.page.absoluteString)" } ?? ""
         waiting.isHidden = asked == nil
-        go.isHidden = asked != nil
+        let joined = store.account.map(Store.named)
+        account.words = joined.map { "The hub says this Mac now belongs to \($0). Continue only if that is your account." } ?? ""
+        account.isHidden = joined == nil
+        keep.isHidden = joined == nil
+        refuse.isHidden = joined == nil
+        go.isHidden = asked != nil || joined != nil
         again.isHidden = asked == nil
         cancel.isHidden = asked == nil && store.phase != .connecting
         go.rename(store.phase == .connecting ? "Asking the hub" : "Pair this Mac")

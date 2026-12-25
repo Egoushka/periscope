@@ -33,8 +33,10 @@ const MAX_CHALLENGES_PER_WINDOW: usize = 30;
 const MAX_PER_DEVICE: usize = 8;
 /// derive: 64 characters names any Mac and fits the page's row
 const MAX_NAME: usize = 64;
-/// derive: the spec's code of eight letters
-const CODE_LEN: usize = 8;
+/// derive: ten of twenty letters are 43 bits, out of reach of grinding keys in the 5 minutes; eight (34.6 bits) are not
+const CODE_LEN: usize = 10;
+/// RFC 8628 section 6.1: no vowels, so a code spells no word.
+const CODE_LETTERS: &[u8; 20] = b"BCDFGHJKLMNPQRSTVWXZ";
 /// An uncompressed P-256 point, as `SecureEnclave.P256` exports it (X9.63).
 const PUBLIC_KEY_LEN: usize = 65;
 
@@ -42,8 +44,6 @@ const PUBLIC_KEY_LEN: usize = 65;
 pub enum DeviceError {
     #[error("{0}")]
     Invalid(&'static str),
-    #[error("a pairing with this code is already waiting")]
-    Duplicate,
     #[error("too many requests; wait a few minutes")]
     Busy,
     #[error("not found")]
@@ -65,6 +65,9 @@ struct Record {
     public_key: String,
     paired_at: String,
     last_used: Option<String>,
+    /// Removed, but the file does not say so yet: refused like an unknown device, listed so removing can be repeated.
+    #[serde(skip)]
+    removed: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -80,6 +83,8 @@ pub struct DeviceView {
     pub name: String,
     pub paired_at: String,
     pub last_used: Option<String>,
+    /// Signed out, but it would come back after a restart: the person removes it again.
+    pub removal_unsaved: bool,
 }
 
 /// A pairing that waits for a person, with the code to compare.
@@ -105,7 +110,6 @@ struct Pairing {
     id: String,
     name: String,
     public_key: Vec<u8>,
-    code: String,
     asked_at: String,
     until: Instant,
     accepted: Option<String>,
@@ -133,7 +137,7 @@ impl State {
     }
 
     fn device(&self, id: &str) -> Option<&Record> {
-        self.devices.iter().find(|d| d.id == id)
+        self.devices.iter().find(|d| d.id == id && !d.removed)
     }
 }
 
@@ -168,6 +172,25 @@ fn signed_by(public_key: &[u8], message: &str, signature: &str) -> bool {
             .verify(message.as_bytes(), &s)
             .is_ok()
     })
+}
+
+/// The code a person compares, made from the public key on both sides: the hub from the key it keeps, the app from its
+/// own. A key put in on the way shows another code.
+pub fn pairing_code(public_key: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"periscope-device-code\n");
+    hash.update(public_key);
+    let mut first = [0; 16];
+    first.copy_from_slice(&hash.finalize()[..16]);
+    let mut n = u128::from_be_bytes(first);
+    let letters = CODE_LETTERS.len() as u128;
+    (0..CODE_LEN)
+        .map(|_| {
+            let letter = CODE_LETTERS[(n % letters) as usize];
+            n /= letters;
+            char::from(letter)
+        })
+        .collect()
 }
 
 /// A name a person can compare: visible characters only, so it cannot reorder or hide the text around it.
@@ -225,7 +248,7 @@ impl Devices {
         }
         let io = |e: std::io::Error| DeviceError::Storage(e.to_string());
         let bytes = serde_json::to_vec_pretty(&File {
-            devices: devices.to_vec(),
+            devices: devices.iter().filter(|d| !d.removed).cloned().collect(),
         })
         .map_err(|e| DeviceError::Storage(e.to_string()))?;
         if let Some(dir) = file.parent() {
@@ -236,13 +259,11 @@ impl Devices {
         std::fs::rename(&tmp, file).map_err(io)
     }
 
-    /// Anyone may ask; nothing is granted until a person accepts. Returns the pairing id.
-    pub fn ask(&self, name: &str, public_key: &str, code: &str) -> Result<String, DeviceError> {
+    /// Anyone may ask; nothing is granted until a person accepts. Returns the pairing id. A key that already waits is
+    /// the same request again, so no two rows ever show one code.
+    pub fn ask(&self, name: &str, public_key: &str) -> Result<String, DeviceError> {
         if !name_ok(name) {
             return Err(DeviceError::Invalid("the name must be 1 to 64 visible characters"));
-        }
-        if code.len() != CODE_LEN || !code.bytes().all(|b| b.is_ascii_uppercase()) {
-            return Err(DeviceError::Invalid("the code must be eight capital letters"));
         }
         let key = B64
             .decode(public_key)
@@ -253,8 +274,8 @@ impl Devices {
         let mut s = self.lock();
         s.sweep(now);
         let waiting = |p: &&Pairing| p.accepted.is_none();
-        if s.pairings.iter().filter(waiting).any(|p| p.code == code) {
-            return Err(DeviceError::Duplicate);
+        if let Some(p) = s.pairings.iter().filter(waiting).find(|p| p.public_key == key) {
+            return Ok(p.id.clone());
         }
         if s.pairings.iter().filter(waiting).count() >= MAX_WAITING || s.asked.len() >= MAX_PAIRINGS_PER_WINDOW {
             return Err(DeviceError::Busy);
@@ -265,7 +286,6 @@ impl Devices {
             id: id.clone(),
             name: name.to_string(),
             public_key: key,
-            code: code.to_string(),
             asked_at: iso_now(),
             until: now + PAIRING_LIFE,
             accepted: None,
@@ -294,7 +314,7 @@ impl Devices {
             .map(|p| WaitingView {
                 id: p.id.clone(),
                 name: p.name.clone(),
-                code: p.code.clone(),
+                code: pairing_code(&p.public_key),
                 asked_at: p.asked_at.clone(),
             })
             .collect()
@@ -316,12 +336,14 @@ impl Devices {
             public_key: B64.encode(&s.pairings[p].public_key),
             paired_at: iso_now(),
             last_used: None,
+            removed: false,
         };
         let id = record.id.clone();
         let mut devices = s.devices.clone();
         devices.push(record);
         self.save(&devices)?;
         s.devices = devices;
+        s.devices.retain(|d| !d.removed);
         s.pairings[p].accepted = Some(id.clone());
         Ok(id)
     }
@@ -336,24 +358,28 @@ impl Devices {
                 name: d.name.clone(),
                 paired_at: d.paired_at.clone(),
                 last_used: d.last_used.clone(),
+                removal_unsaved: d.removed,
             })
             .collect()
     }
 
-    /// Ends the device's sign-ins and open sockets at once. It holds even when the file cannot be written.
+    /// Ends the device's sign-ins and open sockets at once. It holds even when the file cannot be written; the device
+    /// then stays listed as removed but not saved, and removing it again writes the file again.
     pub fn remove(&self, id: &str, person: &str) -> Result<(), DeviceError> {
         let mut s = self.lock();
-        if !s.device(id).is_some_and(|d| d.person == person) {
-            return Err(DeviceError::NotFound);
-        }
-        s.devices.retain(|d| d.id != id);
+        s.devices
+            .iter_mut()
+            .find(|d| d.id == id && d.person == person)
+            .ok_or(DeviceError::NotFound)?
+            .removed = true;
         s.pairings.retain(|p| p.accepted.as_deref() != Some(id));
         s.challenges.remove(id);
         s.challenged.remove(id);
         s.signins.retain(|_, (d, _)| d != id);
         let _ = self.removed.send(id.to_string());
-        let devices = s.devices.clone();
-        self.save(&devices)
+        self.save(&s.devices)?;
+        s.devices.retain(|d| !d.removed);
+        Ok(())
     }
 
     /// Fires with the id of each device a person removes.
@@ -379,11 +405,10 @@ impl Devices {
         }
         asked.push(now);
         let challenge = random_id(32);
+        // Nothing live is pushed out, or someone else who knows the id could spoil the Mac's challenge. The list stays
+        // as short as the limit above, because a challenge lives no longer than the window that limit counts.
         let open = s.challenges.entry(id.to_string()).or_default();
         open.retain(|(_, until)| *until > now);
-        if open.len() >= MAX_PER_DEVICE {
-            open.remove(0);
-        }
         open.push((challenge.clone(), now + CHALLENGE_LIFE));
         Ok(challenge)
     }
@@ -407,7 +432,11 @@ impl Devices {
             .position(|(c, _)| c == challenge)
             .ok_or(DeviceError::Refused)?;
         let (_, until) = open.remove(at);
-        let d = s.devices.iter().position(|d| d.id == id).ok_or(DeviceError::Refused)?;
+        let d = s
+            .devices
+            .iter()
+            .position(|d| d.id == id && !d.removed)
+            .ok_or(DeviceError::Refused)?;
         let key = B64.decode(&s.devices[d].public_key).map_err(|_| DeviceError::Refused)?;
         if until <= now || !allowed(&s.devices[d].person) || !signed_by(&key, message, signature) {
             return Err(DeviceError::Refused);
@@ -427,9 +456,9 @@ impl Devices {
         s.signins
             .insert(digest(&token), (id.to_string(), now + SIGNIN_LIFE));
         s.devices[d].last_used = Some(iso_now());
-        let devices = s.devices.clone();
-        if let Err(e) = self.save(&devices) {
-            tracing::warn!("last use of a device was not kept: {e}");
+        match self.save(&s.devices) {
+            Ok(()) => s.devices.retain(|d| !d.removed),
+            Err(e) => tracing::warn!("last use of a device was not kept: {e}"),
         }
         Ok(token)
     }

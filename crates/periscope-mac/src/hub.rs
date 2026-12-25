@@ -10,6 +10,7 @@ use tokio::time::Instant;
 use url::{Host, Url};
 
 use crate::device::{DeviceKey, signature};
+use periscope::people::valid_person;
 use crate::live::{LiveObserver, LiveTab};
 use crate::on_runtime;
 
@@ -239,8 +240,16 @@ impl Hub {
         url_of(&self.base, parts)
     }
 
-    /// Signs a fresh challenge. A live socket gets its own; requests share one until it is nearly over.
+    /// Signs a fresh challenge. A live socket gets its own; requests share one until it is nearly over. A challenge can
+    /// be gone before it is answered (the hub restarted), so one refusal gets a fresh one and the next is believed.
     pub(crate) async fn signin(&self) -> Result<Signin, HubError> {
+        match self.answer_a_challenge().await {
+            Err(HubError::Refused) => self.answer_a_challenge().await,
+            r => r,
+        }
+    }
+
+    async fn answer_a_challenge(&self) -> Result<Signin, HubError> {
         #[derive(Deserialize)]
         struct Challenge {
             challenge: String,
@@ -393,8 +402,8 @@ impl Hub {
         }
     }
 
-    /// Proves the key to the hub. Only a device's sign-in is accepted.
-    pub async fn sign_in(self: Arc<Self>) -> Result<(), HubError> {
+    /// Proves the key to the hub. Only a device's sign-in is accepted. Returns the person whose sign-in it is.
+    pub async fn sign_in(self: Arc<Self>) -> Result<String, HubError> {
         on_runtime(async move {
             let r = match self.send(Method::GET, &["me"]).await {
                 Err(HubError::Gone) => return Err(HubError::NotAHub),
@@ -402,7 +411,11 @@ impl Hub {
             };
             let me: serde_json::Value = read(r).await?;
             match me["tier"].as_str() {
-                Some("device") => Ok(()),
+                Some("device") => me["person"]
+                    .as_str()
+                    .filter(|p| valid_person(p))
+                    .map(String::from)
+                    .ok_or(HubError::NotAHub),
                 Some(_) => Err(HubError::NotDevice),
                 None => Err(HubError::NotAHub),
             }

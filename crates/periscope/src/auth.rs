@@ -318,7 +318,7 @@ impl Auth {
             let signin = self
                 .devices
                 .signin(token)
-                .filter(|d| !self.tokens.is_disabled(&d.person))
+                .filter(|d| self.may_sign_in(&d.person))
                 .ok_or(AuthError::Unauthorized)?;
             return Ok(Principal {
                 person: signin.person.clone(),
@@ -443,6 +443,14 @@ impl Auth {
     /// Fires with the id of each cookie sign-in that logout ends.
     pub fn signins_ended(&self) -> tokio::sync::broadcast::Receiver<String> {
         self.ended.subscribe()
+    }
+
+    /// Whether a paired device of `person` may still sign in: not switched off, and still the built-in person or one
+    /// of the proxy's users.
+    pub fn may_sign_in(&self, person: &str) -> bool {
+        let known = person == people::BUILT_IN
+            || self.proxy.as_ref().is_some_and(|p| p.users.iter().any(|u| u == person));
+        known && !self.tokens.is_disabled(person)
     }
 
     pub fn is_disabled(&self, person: &str) -> bool {

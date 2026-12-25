@@ -34,7 +34,6 @@ impl From<DeviceError> for ApiError {
     fn from(e: DeviceError) -> Self {
         let code = match e {
             DeviceError::Invalid(_) => StatusCode::BAD_REQUEST,
-            DeviceError::Duplicate => StatusCode::CONFLICT,
             DeviceError::Busy => StatusCode::TOO_MANY_REQUESTS,
             DeviceError::NotFound => StatusCode::NOT_FOUND,
             DeviceError::NoAddress => StatusCode::SERVICE_UNAVAILABLE,
@@ -50,7 +49,6 @@ impl From<DeviceError> for ApiError {
 struct AskBody {
     name: String,
     public_key: String,
-    code: String,
 }
 
 /// The answer names the origin the hub will accept signatures for, so an app at another address can say so.
@@ -60,7 +58,7 @@ async fn ask(
     Json(b): Json<AskBody>,
 ) -> Res<Json<serde_json::Value>> {
     let origin = st.auth.device_origin(&h).ok_or(DeviceError::NoAddress)?;
-    let id = st.auth.devices().ask(&b.name, &b.public_key, &b.code)?;
+    let id = st.auth.devices().ask(&b.name, &b.public_key)?;
     Ok(Json(json!({"id": id, "origin": origin})))
 }
 
@@ -103,7 +101,7 @@ async fn sign_in(
         .auth
         .devices()
         .sign_in(&id, &b.challenge, &message, &b.signature, |person| {
-            !st.auth.is_disabled(person)
+            st.auth.may_sign_in(person)
         })?;
     Ok(Json(json!({"token": token, "expiresIn": SIGNIN_LIFE.as_secs()})))
 }

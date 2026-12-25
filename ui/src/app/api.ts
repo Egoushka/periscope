@@ -72,6 +72,8 @@ export interface Device {
   name: string;
   pairedAt: string;
   lastUsed: string | null;
+  /** Signed out, but the hub could not write that down: it is removed again. */
+  removalUnsaved?: boolean;
 }
 
 export interface Me {

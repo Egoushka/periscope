@@ -9,9 +9,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, header};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-use tokio_tungstenite::{Connector, connect_async_tls_with_config};
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config};
 
-use crate::hub::{Address, Drive, Hub, HubError, check};
+use crate::hub::{Address, Drive, Hub, HubError, Signin, check};
 use crate::runtime;
 
 const CONNECT: Duration = Duration::from_secs(10);
@@ -22,6 +22,8 @@ const RETRY_FIRST: Duration = Duration::from_millis(500);
 /// derive: the hub and the app each time the sign-in from their own side of one request
 const CLOCK_SLACK: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(10);
+/// derive: a renewal is two requests and a dial, well inside this on a good link; only a slow one dims the window
+const RENEW_QUIET: Duration = Duration::from_secs(1);
 /// A frame is one JPEG of a viewport.
 const MESSAGE_MAX: usize = 32 << 20;
 /// Input waiting for the socket. When it is full the newest is dropped: late clicks land on another page.
@@ -132,17 +134,19 @@ impl Drop for LiveTab {
 }
 
 type InputSlot = Arc<Mutex<Option<mpsc::Sender<InputEvent>>>>;
+type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn run(hub: Arc<Hub>, id: String, seen: Arc<dyn LiveObserver>, slot: InputSlot) {
     let mut wait = RETRY_FIRST;
-    // Set after a planned renewal, which the window is not told about.
+    // Set after a planned renewal, which the window is told about only when it takes long.
     let mut renewing = false;
     loop {
-        if !std::mem::take(&mut renewing) {
+        let quiet = std::mem::take(&mut renewing);
+        if !quiet {
             seen.link(Link::Connecting);
         }
         let up = Instant::now();
-        let end = connect(&hub, &id, &*seen, &slot).await;
+        let end = connect(&hub, &id, &*seen, &slot, quiet).await;
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
         match end {
             End::Stop(why) => {
@@ -172,26 +176,21 @@ enum End {
     Lost,
 }
 
-/// One connection, until it ends.
-async fn connect(
-    hub: &Hub,
-    id: &str,
-    seen: &dyn LiveObserver,
-    slot: &InputSlot,
-) -> End {
+/// A signed-in socket to the tab's live view, or why there is none.
+async fn dial(hub: &Hub, id: &str) -> Result<(Socket, Signin), End> {
     let signin = match hub.signin().await {
         Ok(s) => s,
-        Err(HubError::Unreachable | HubError::Failed(_) | HubError::Busy) => return End::Lost,
-        Err(e) => return End::Stop(e.to_string()),
+        Err(HubError::Unreachable | HubError::Failed(_) | HubError::Busy) => return Err(End::Lost),
+        Err(e) => return Err(End::Stop(e.to_string())),
     };
     let mut url = hub.url(&["sessions", id, "live"]);
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
     url.set_scheme(scheme).expect("http and ws are both special schemes");
     let Ok(mut req) = url.as_str().into_client_request() else {
-        return End::Lost;
+        return Err(End::Lost);
     };
     let Ok(mut bearer) = HeaderValue::from_str(&format!("Bearer {}", signin.token)) else {
-        return End::Lost;
+        return Err(End::Lost);
     };
     bearer.set_sensitive(true);
     req.headers_mut().insert(header::AUTHORIZATION, bearer);
@@ -200,16 +199,40 @@ async fn connect(
         .max_frame_size(Some(MESSAGE_MAX));
     let tls = Connector::Rustls(hub.tls.clone());
     let dial = connect_async_tls_with_config(req, Some(limits), true, Some(tls));
-    let mut ws = match tokio::time::timeout(CONNECT, dial).await {
-        Ok(Ok((ws, _))) => ws,
+    match tokio::time::timeout(CONNECT, dial).await {
+        Ok(Ok((ws, _))) => Ok((ws, signin)),
         Ok(Err(WsError::Http(r))) => {
-            return match check(r.status().as_u16()) {
+            Err(match check(r.status().as_u16()) {
                 // The next sign-in says whether the key is still good.
                 Err(HubError::Unreachable | HubError::Failed(_) | HubError::Refused) | Ok(()) => End::Lost,
                 Err(e) => End::Stop(e.to_string()),
-            };
+            })
         }
-        _ => return End::Lost,
+        _ => Err(End::Lost),
+    }
+}
+
+/// One connection, until it ends.
+async fn connect(
+    hub: &Hub,
+    id: &str,
+    seen: &dyn LiveObserver,
+    slot: &InputSlot,
+    renewing: bool,
+) -> End {
+    let setup = dial(hub, id);
+    tokio::pin!(setup);
+    let set = tokio::select! {
+        r = &mut setup => r,
+        // The old picture is still on the screen: it is not called live while a renewal drags.
+        _ = tokio::time::sleep(RENEW_QUIET), if renewing => {
+            seen.link(Link::Connecting);
+            setup.await
+        }
+    };
+    let (mut ws, signin) = match set {
+        Ok(up) => up,
+        Err(end) => return end,
     };
     let (tx, mut input) = mpsc::channel(INPUT_QUEUE);
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
