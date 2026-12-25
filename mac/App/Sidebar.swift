@@ -19,6 +19,7 @@ final class Sidebar: NSView, NSTableViewDataSource, NSTableViewDelegate {
     var newTab: () -> Void = {}
     /// What a command from a row's menu could not do.
     var failed: (String?) -> Void = { _ in }
+    var toggleShared: (String) -> Void = { _ in }
     private var pillHeight: NSLayoutConstraint!
     /// The pill's width inside its margins.
     private static let lineWidth: CGFloat = 280 - 12 - 4 - 12 - 8
@@ -235,8 +236,8 @@ extension Sidebar: NSMenuDelegate {
     }
 
     @objc private func toggleShare(_ item: NSMenuItem) {
-        guard let id = item.representedObject as? String, let own = store.local(id) else { return }
-        Task { failed(await store.share(id, !own.shared)) }
+        guard let id = item.representedObject as? String else { return }
+        toggleShared(id)
     }
 
     @objc private func copyID(_ item: NSMenuItem) {

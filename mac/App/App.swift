@@ -31,7 +31,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         store.start()
         window.main.focus()
         NSApp.activate()
-        let views = WebViews(stage: window.main.stage, data: Settings.keepsWebData ? WebViews.saved() : .nonPersistent())
+        let keeps = Settings.keepsWebData
+        let views = WebViews(
+            stage: window.main.stage, persons: keeps ? WebViews.savedForPerson() : .nonPersistent(),
+            agents: keeps ? WebViews.savedForAgents() : .nonPersistent())
         window.main.webViews = views
         Task {
             do {
@@ -141,7 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     @objc private func shareShown() {
         guard let own = store.local(store.selected) else { return }
-        Task { window?.main.note(await store.share(own.tab.id, !own.shared)) }
+        window?.main.toggleShare(own.tab.id)
     }
 
     @objc private func stopAgents() {

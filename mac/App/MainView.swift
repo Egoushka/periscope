@@ -67,6 +67,7 @@ final class MainView: Box {
         }
         sidebar.newTab = { [weak self] in self?.newTab() }
         sidebar.failed = { [weak self] in self?.note($0) }
+        sidebar.toggleShared = { [weak self] in self?.toggleShare($0) }
         store.changed = { [weak self] in self?.update() }
         NotificationCenter.default.addObserver(forName: .tabDriveChanged, object: nil, queue: .main) { _ in
             Task { @MainActor in await store.refresh() }
@@ -102,6 +103,28 @@ final class MainView: Box {
             barNote = nil
             update()
         }
+    }
+
+    /// Shares a tab of this Mac's, or takes it back. Sharing says first what the agent gets.
+    func toggleShare(_ id: String) {
+        guard let own = store.local(id) else { return }
+        guard !own.shared else { return share(id, false) }
+        guard let window, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "Share this tab with agents?"
+        alert.informativeText =
+            own.openedByPerson
+            ? "The agent acts with your sign-in on this site, and cannot take the tab to another."
+            : "The agent acts with this site's sign-in."
+        alert.addButton(withTitle: "Share")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] answer in
+            if answer == .alertFirstButtonReturn { self?.share(id, true) }
+        }
+    }
+
+    private func share(_ id: String, _ shared: Bool) {
+        Task { note(await store.share(id, shared)) }
     }
 
     func newTab() {

@@ -5,8 +5,12 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use periscope::adapter::Connector;
+use periscope::auth::Tier;
 use periscope::driver_seam::PageDriver;
+use periscope::handoff::DoneWhen;
+use periscope::manager::Who;
 use periscope::netpolicy::NetPolicy;
+use periscope::people::BUILT_IN;
 use periscope::registry::Engine;
 use periscope_driver::{Error, Seal};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -54,8 +58,13 @@ impl WebHost for Web {
         self.gates.lock().unwrap().push(gate);
         Ok(())
     }
-    async fn load(&self, _view: String, url: String) -> Result<(), WebError> {
+    async fn load(&self, _view: String, url: String, for_agent: bool) -> Result<(), WebError> {
         *self.url.lock().unwrap() = url;
+        self.note(if for_agent {
+            "load agent"
+        } else {
+            "load person"
+        });
         Ok(())
     }
     async fn back(&self, _view: String) -> Result<(), WebError> {
@@ -98,6 +107,9 @@ impl WebHost for Web {
     async fn screenshot(&self, _view: String) -> Result<Vec<u8>, WebError> {
         self.note("screenshot");
         Ok(Vec::new())
+    }
+    async fn handed(&self, _view: String) {
+        self.note("handed");
     }
     async fn close(&self, _view: String) {
         self.note("close");
@@ -143,7 +155,11 @@ async fn an_agent_neither_reads_nor_touches_a_view_at_a_refused_address() {
     let page = page(&web).await;
     // The person took the tab there.
     web.gate().set_person(true);
-    page.goto("http://localhost/admin").await.unwrap();
+    // While they hold it an agent's load is refused; theirs is not.
+    assert!(page.goto("https://example.com/").await.is_err());
+    page.open_for_person("http://localhost/admin")
+        .await
+        .unwrap();
     web.gate().set_person(false);
     assert!(page.snapshot().await.is_err());
     assert!(page.screenshot_png().await.is_err());
@@ -159,13 +175,204 @@ async fn navigation_rules_hold_while_an_agent_drives() {
     let gate = web.gate();
     let refused = ["http://localhost/", "http://169.254.169.254/latest", "https://192.168.0.1/", "file:///etc/passwd", "mailto:a@b.test"];
     for url in refused {
-        assert!(!gate.allows(url.into()), "{url}");
+        assert!(!gate.clone().allows(url.into(), true).await, "{url}");
     }
-    assert!(gate.allows("https://example.com/".into()));
-    assert!(gate.allows("about:blank".into()));
+    assert!(
+        gate.clone()
+            .allows("https://example.com/".into(), true)
+            .await
+    );
+    assert!(gate.clone().allows("about:blank".into(), true).await);
     assert_eq!(page.take_blocked().len(), refused.len());
     gate.set_person(true);
-    assert!(gate.allows("http://localhost/".into()));
+    assert!(gate.clone().allows("http://localhost/".into(), true).await);
+}
+
+#[tokio::test]
+async fn a_name_that_points_at_this_machine_is_refused() {
+    let web = Arc::new(Web::default());
+    let page = page(&web).await;
+    let gate = web.gate();
+    assert!(
+        !gate
+            .clone()
+            .allows("https://rebind.example/".into(), true)
+            .await
+    );
+    assert!(
+        !gate
+            .clone()
+            .allows("https://rebind.example/frame".into(), false)
+            .await
+    );
+    let refused = page
+        .goto("https://rebind.example/")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("non-public"), "{refused}");
+    assert_eq!(web.count("load agent"), 0);
+    // Nor is a page read that the view reached some other way.
+    *web.url.lock().unwrap() = "https://rebind.example/".into();
+    assert!(page.snapshot().await.is_err() && page.screenshot_png().await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_persons_tab_and_an_agents_do_not_share_sign_ins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("p");
+    let web = Arc::new(Web::default());
+    let control = control(&web, &dir).await;
+    let agent = Agent::hello(&control, &dir).await;
+    let mine = control
+        .clone()
+        .open_tab("https://example.com/".into())
+        .await
+        .unwrap();
+    assert!(mine.opened_by_person && web.gate().persons_own());
+    let opened = agent
+        .tool(
+            "session_open",
+            serde_json::json!({"engine": "webkit", "purpose": "t", "policy": "act"}),
+        )
+        .await;
+    assert!(!failed(&opened), "{opened}");
+    assert!(!web.gate().persons_own());
+    assert!(!control.clone().tabs().await[1].opened_by_person);
+    control.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_tab_of_the_persons_stays_on_the_site_that_was_shared() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("p");
+    let web = Arc::new(Web::default());
+    let control = control(&web, &dir).await;
+    let agent = Agent::hello(&control, &dir).await;
+    let id = control
+        .clone()
+        .open_tab("https://example.com/inbox".into())
+        .await
+        .unwrap()
+        .tab
+        .id;
+    while web.count("load person") == 0 {
+        tokio::task::yield_now().await;
+    }
+    control.clone().set_shared(id.clone(), true).await.unwrap();
+    control.clone().hand_back(id.clone()).await.unwrap();
+
+    for url in [
+        "https://other.test/",
+        "https://sub.example.com/",
+        "http://example.com/",
+    ] {
+        let answer = agent
+            .tool("navigate", serde_json::json!({"session": id, "url": url}))
+            .await;
+        assert!(failed(&answer), "{url}: {answer}");
+        assert!(!web.gate().allows(url.into(), true).await, "{url}");
+    }
+    assert_eq!(web.count("load agent"), 0);
+    // A frame of another site is the page's own business.
+    assert!(
+        web.gate()
+            .allows("https://other.test/frame".into(), false)
+            .await
+    );
+    let answer = agent
+        .tool(
+            "navigate",
+            serde_json::json!({"session": id, "url": "https://example.com/next"}),
+        )
+        .await;
+    assert!(!failed(&answer), "{answer}");
+
+    // Taken elsewhere by the person and handed back: the tab is still shared for the one site.
+    control.clone().take_over(id.clone()).await.unwrap();
+    *web.url.lock().unwrap() = "https://bank.test/".into();
+    control.clone().hand_back(id.clone()).await.unwrap();
+    let answer = agent
+        .tool("snapshot", serde_json::json!({"session": id, "full": true}))
+        .await;
+    assert!(
+        failed(&answer) && answer.contains("shared this tab for https://example.com"),
+        "{answer}"
+    );
+    control.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_person_saw_stays_theirs_after_the_hand_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("p");
+    let web = Arc::new(Web::default());
+    let control = control(&web, &dir).await;
+    let agent = Agent::hello(&control, &dir).await;
+    let id = control
+        .clone()
+        .open_tab("https://example.com/now".into())
+        .await
+        .unwrap()
+        .tab
+        .id;
+    while web.count("load person") == 0 {
+        tokio::task::yield_now().await;
+    }
+    web.gate().committed("https://example.com/inbox".into());
+    web.gate().committed("https://example.com/now".into());
+    control.clone().set_shared(id.clone(), true).await.unwrap();
+    control.clone().hand_back(id.clone()).await.unwrap();
+
+    let read = agent
+        .tool("snapshot", serde_json::json!({"session": id, "full": true}))
+        .await;
+    assert!(!failed(&read) && !read.contains("withheld"), "{read}");
+    // Where `back` would land.
+    *web.url.lock().unwrap() = "https://example.com/inbox".into();
+    let read = agent
+        .tool("snapshot", serde_json::json!({"session": id, "full": true}))
+        .await;
+    assert!(read.contains("withheld"), "{read}");
+    control.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tab_taken_private_is_not_handed_back_by_what_an_agent_asked_for() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("p");
+    let web = Arc::new(Web::default());
+    let control = control(&web, &dir).await;
+    let id = control
+        .clone()
+        .open_tab("https://example.com/".into())
+        .await
+        .unwrap()
+        .tab
+        .id;
+    while web.count("load person") == 0 {
+        tokio::task::yield_now().await;
+    }
+    control.clone().set_shared(id.clone(), true).await.unwrap();
+    control.clone().hand_back(id.clone()).await.unwrap();
+    let done = DoneWhen::new(Some("example"), None).unwrap();
+    control
+        .manager
+        .request_handoff(
+            &Who::new(BUILT_IN, Tier::Act),
+            &id,
+            "sign in",
+            done,
+            "agent",
+        )
+        .await
+        .unwrap();
+
+    control.clone().set_shared(id.clone(), false).await.unwrap();
+    assert_eq!(control.manager.check_done(&id).await.unwrap(), None);
+    assert!(web.gate().person_drives());
+    assert!(!control.clone().tabs().await[0].shared);
+    control.stop().await;
 }
 
 /// One request on the app's socket, the whole answer back.

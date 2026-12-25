@@ -27,6 +27,8 @@ pub struct LocalTab {
     pub view: String,
     /// Agents can see and use it: one they opened, or one the person handed to them.
     pub shared: bool,
+    /// The person opened it, so it has their sign-ins and an agent they share it with stays on its site.
+    pub opened_by_person: bool,
 }
 
 /// A step an agent waits to take until the person says yes or no.
@@ -65,6 +67,7 @@ impl LocalControl {
         Some(LocalTab {
             view: key,
             shared: self.manager.shared(&who, &view.id).await.ok()?,
+            opened_by_person: page.persons_own(),
             tab: HubSession {
                 id: view.id,
                 purpose: view.purpose,
@@ -115,7 +118,7 @@ impl LocalControl {
             // The view shows what went wrong with the address; the tab stays either way.
             let loading = page.clone();
             tokio::spawn(async move {
-                let _ = loading.goto(&url).await;
+                let _ = loading.open_for_person(&url).await;
             });
             self.tab(opened).await.ok_or_else(|| LocalError::Refused("the tab has no view".into()))
         })

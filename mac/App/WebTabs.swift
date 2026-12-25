@@ -7,18 +7,25 @@ import WebKit
 final class WebViews: WebHost {
     /// Where a view waits while no tab shows it. It stays in the window, so a page an agent drives is laid out and drawn.
     let stage: NSView
-    /// Their own store: nothing the hub or another program signed in to is in it.
-    private let data: WKWebsiteDataStore
+    /// Where the tabs the person opens keep their sign-ins, and where the agents' tabs keep theirs. Neither is the
+    /// other's, and nothing the hub or another program signed in to is in either.
+    private let persons: WKWebsiteDataStore
+    private let agentsOwn: WKWebsiteDataStore
     private var pages: [String: WebPage] = [:]
 
-    init(stage: NSView, data: WKWebsiteDataStore) {
+    init(stage: NSView, persons: WKWebsiteDataStore, agents: WKWebsiteDataStore) {
         self.stage = stage
-        self.data = data
+        self.persons = persons
+        agentsOwn = agents
     }
 
-    /// Kept on disk under an id of this app's local tabs.
-    static func saved() -> WKWebsiteDataStore {
+    /// Kept on disk under ids of this app's local tabs.
+    static func savedForPerson() -> WKWebsiteDataStore {
         WKWebsiteDataStore(forIdentifier: UUID(uuidString: "6B1F3C9A-2D44-4E55-9A61-0C7B5E8D4F12")!)
+    }
+
+    static func savedForAgents() -> WKWebsiteDataStore {
+        WKWebsiteDataStore(forIdentifier: UUID(uuidString: "D2A7C4E1-8B36-4F09-9C5A-1E4F7A2B6D83")!)
     }
 
     func page(_ view: String) -> WebPage? { pages[view] }
@@ -37,7 +44,7 @@ final class WebViews: WebHost {
 
     func make(view: String, script: String, gate: Gate) async throws {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = data
+        config.websiteDataStore = gate.personsOwn() ? persons : agentsOwn
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         let world = WKContentWorld.world(name: "periscope")
         config.userContentController.addUserScript(
@@ -48,15 +55,21 @@ final class WebViews: WebHost {
         stage.addSubview(page.web)
     }
 
-    func load(view: String, url: String) async throws {
-        let page = try found(view)
+    func load(view: String, url: String, forAgent: Bool) async throws {
+        let page = try forAgent ? agents(view) : found(view)
         guard let address = URL(string: url) else { throw WebError.Failed(why: "that is not an address") }
-        try await page.navigate { page.web.load(URLRequest(url: address)) }
+        try await page.navigate(forAgent: forAgent) { page.web.load(URLRequest(url: address)) }
     }
 
     func back(view: String) async throws {
-        let page = try found(view)
-        try await page.navigate { page.web.goBack() }
+        let page = try agents(view)
+        try await page.navigate(forAgent: true) { page.web.goBack() }
+    }
+
+    func handed(view: String) async {
+        guard let page = pages[view] else { return }
+        if page.gate.personDrives(), page.agentsLoad, page.web.isLoading { page.web.stopLoading() }
+        await page.tell()
     }
 
     func url(view: String) async throws -> String {
@@ -77,6 +90,8 @@ final class WebViews: WebHost {
     }
 
     func press(view: String, x: Double, y: Double, token: String) async throws -> String {
+        // No document may still take this for the person's.
+        await pages[view]?.tell()
         let page = try agents(view)
         let web = page.web
         let at = web.convert(NSPoint(x: x, y: web.isFlipped ? y : web.bounds.height - y), to: nil)
@@ -94,6 +109,7 @@ final class WebViews: WebHost {
     }
 
     func insert(view: String, text: String, token: String) async throws -> String {
+        await pages[view]?.tell()
         let page = try agents(view)
         page.reports = []
         // What a key press would send, straight to the view: no page event is made up.
@@ -109,6 +125,7 @@ final class WebViews: WebHost {
         let page = try found(view)
         let held = page.held
         page.held = nil
+        await page.tell()
         held?()
     }
 
@@ -141,6 +158,12 @@ final class WebPage: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
     var held: (@MainActor () -> Void)?
     private var loading: WKNavigation?
     private var failure: String?
+    /// Whether the load under way, or the last one, is an agent's.
+    private(set) var agentsLoad = false
+    /// The documents in the view that run the guard, and what each was last told about who drives.
+    private var documents: [Int: (frame: WKFrameInfo, theirs: Bool)] = [:]
+    private var document = 0
+    private var address: NSKeyValueObservation?
 
     init(config: WKWebViewConfiguration, world: WKContentWorld, gate: Gate, frame: NSRect) {
         self.world = world
@@ -152,9 +175,35 @@ final class WebPage: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
         web.uiDelegate = self
         web.autoresizingMask = [.width, .height]
         web.alphaValue = 0
+        // Also what no navigation reports: an address the page's own scripts set.
+        address = web.observe(\.url) { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.shows() }
+        }
+    }
+
+    private func shows() {
+        if let url = web.url?.absoluteString { gate.committed(url: url) }
+    }
+
+    /// Tells every document whether the person drives. One that was not told takes nothing as the person's.
+    func tell() async {
+        let theirs = gate.personDrives()
+        for (key, known) in documents where known.theirs != theirs {
+            // The tab changed hands again meanwhile: the call that change makes tells the rest.
+            guard gate.personDrives() == theirs else { return }
+            // Marked before the call, so that a later change sees it as told and sends its own word after this one.
+            documents[key]?.theirs = theirs
+            do {
+                _ = try await web.callAsyncJavaScript(
+                    "globalThis.__periscopeGuard?.drive(theirs)", arguments: ["theirs": theirs], in: known.frame,
+                    contentWorld: world)
+            } catch { documents[key] = nil }
+        }
     }
 
     func end() {
+        address?.invalidate()
+        documents = [:]
         web.person = nil
         held = nil
         loading = nil
@@ -164,12 +213,14 @@ final class WebPage: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
     }
 
     /// Returns when the page is there, or after half a minute with what has come of it.
-    func navigate(_ start: () -> WKNavigation?) async throws {
+    func navigate(forAgent: Bool, _ start: () -> WKNavigation?) async throws {
         failure = nil
+        agentsLoad = forAgent
         guard let navigation = start() else { return }
         loading = navigation
         let until = ContinuousClock.now + .seconds(30)
         while loading === navigation, ContinuousClock.now < until {
+            if forAgent, gate.personDrives() { throw WebError.PersonDrives }
             try? await Task.sleep(for: .milliseconds(20))
         }
         if let failure { throw WebError.Failed(why: failure) }
@@ -193,13 +244,29 @@ final class WebPage: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        if let text = message.body as? String { reports.insert(text) }
+        guard let text = message.body as? String else { return }
+        // A report carries a random token; these two words are a document saying it is there.
+        guard text == "new" || text == "again" else {
+            reports.insert(text)
+            return
+        }
+        // A new page in the view: the documents of the last one are gone.
+        if text == "new", message.frameInfo.isMainFrame { documents = [:] }
+        document += 1
+        documents[document] = (message.frameInfo, false)
+        if gate.personDrives() { Task { await tell() } }
     }
 
     /// Every navigation, a frame's and a redirect's included, passes the same network rules as on a server while an
     /// agent drives.
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
-        if !action.shouldPerformDownload, let url = action.request.url?.absoluteString, gate.allows(url: url) { return .allow }
+        // A link that asks for a new window loads in this view's own frame.
+        let main = action.targetFrame?.isMainFrame ?? true
+        if !action.shouldPerformDownload, let url = action.request.url?.absoluteString,
+            await gate.allows(url: url, mainFrame: main)
+        {
+            return .allow
+        }
         if action.targetFrame?.isMainFrame == true {
             failure = "the address was refused"
             loading = nil
@@ -210,6 +277,13 @@ final class WebPage: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse) async -> WKNavigationResponsePolicy {
         response.canShowMIMEType ? .allow : .cancel
     }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        // A load the page began itself belongs to whoever drives as it starts.
+        agentsLoad = !gate.personDrives()
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { shows() }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { ended(navigation) }
 
