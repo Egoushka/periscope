@@ -156,11 +156,12 @@ pub(crate) fn tls() -> Arc<rustls::ClientConfig> {
     });
     let mut roots = rustls::RootCertStore::empty();
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-    Arc::new(
-        rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )
+    // Same reason as above: the builder without a named provider takes the one installed here.
+    #[allow(deprecated)]
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Arc::new(config)
 }
 
 /// A signed-in hub. The token stays in memory here and in the keychain; it is sent only as a header to this origin.
