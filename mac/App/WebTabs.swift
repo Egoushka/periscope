@@ -35,7 +35,7 @@ final class WebViews: WebHost {
         return page
     }
 
-    func open(view: String, script: String, gate: Gate) async throws {
+    func make(view: String, script: String, gate: Gate) async throws {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = data
         config.preferences.javaScriptCanOpenWindowsAutomatically = false

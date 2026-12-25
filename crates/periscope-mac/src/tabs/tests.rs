@@ -50,7 +50,7 @@ impl Web {
 
 #[async_trait]
 impl WebHost for Web {
-    async fn open(&self, _view: String, _script: String, gate: Arc<Gate>) -> Result<(), WebError> {
+    async fn make(&self, _view: String, _script: String, gate: Arc<Gate>) -> Result<(), WebError> {
         self.gates.lock().unwrap().push(gate);
         Ok(())
     }

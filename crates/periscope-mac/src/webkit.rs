@@ -92,7 +92,8 @@ impl Gate {
 pub trait WebHost: Send + Sync {
     /// Makes a blank view. `script` goes into a content world of the app's own, in every frame, before the page's
     /// scripts; a message named `periscope` from that world is the report `press` and `insert` wait for.
-    async fn open(&self, view: String, script: String, gate: Arc<Gate>) -> std::result::Result<(), WebError>;
+    /// (Not `open`: the generated C header would quote it as a Swift keyword and not compile.)
+    async fn make(&self, view: String, script: String, gate: Arc<Gate>) -> std::result::Result<(), WebError>;
     /// Loads `url` and returns when the page is there.
     async fn load(&self, view: String, url: String) -> std::result::Result<(), WebError>;
     async fn back(&self, view: String) -> std::result::Result<(), WebError>;
@@ -150,7 +151,7 @@ impl ContextHost for WebKit {
         }
         let view = random();
         let gate = Arc::new(Gate { person: AtomicBool::new(false), net: net.clone(), refused: Mutex::default() });
-        self.0.open(view.clone(), page_script(), gate.clone()).await?;
+        self.0.make(view.clone(), page_script(), gate.clone()).await?;
         Ok(Box::new(Page { host: self.0.clone(), view, gate }))
     }
 

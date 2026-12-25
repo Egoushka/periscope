@@ -102,9 +102,7 @@ final class LocalTabTests: XCTestCase {
         XCTAssertFalse(mine.shared)
         try await eventually("the page", mine.view) { $0.contains("Waiting") }
 
-        let list = try await agent.tool("tabs", [:])
-        XCTAssertFalse(list.all.contains(id), list.all)
-        for (tool, more) in [("snapshot", [:]), ("screenshot", [:]), ("navigate", ["url": pages.url("/other")]), ("session_close", [:])] {
+        for (tool, more) in [("tabs", [:]), ("snapshot", [:]), ("screenshot", [:]), ("navigate", ["url": pages.url("/other")]), ("session_close", [:])] {
             let answer = try await agent.tool(tool, ["session": id].merging(more as [String: Any]) { a, _ in a })
             XCTAssertTrue(answer.failed, "\(tool): \(answer.all)")
             XCTAssertFalse(answer.all.contains("Waiting"), answer.all)
