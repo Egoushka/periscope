@@ -20,7 +20,7 @@ One Medium blocks: the code the person compares does not depend on the key, so i
 
 ## Other findings
 
-**L1 Low (proven at the hub; the page behaviour from code): anyone who reaches the pairing route can keep every place taken.** `devices.rs:256-261`. The limit is 5 waiting and 10 a minute for the whole hub. About one request a minute keeps the person's Mac at 429 for as long as it goes on, and each request carries any name, the Mac's own included. On the page (`ui/src/app/devices-page.ts:24-37`) rows look alike but for the code, the heading still speaks of one Mac, and when an older request expires the rows below move up under the pointer. The comparison is then the only guard. After deployment this is reachable without any proxy by the agents' containers, which share a network with the hub. Fix: limit per source at the proxy; say on the page that more than one request means stop; do not let rows move (or ask the person to type the code, which also removes the click without comparing).
+**L1 Low (proven at the hub; the page behaviour from code): anyone who reaches the pairing route can keep every place taken.** `devices.rs:256-261`. The limit is 5 waiting and 10 a minute for the whole hub. About one request a minute keeps the person's Mac at 429 for as long as it goes on, and each request carries any name, the Mac's own included. On the page (`ui/src/app/devices-page.ts:24-37`) rows look alike but for the code, the heading still speaks of one Mac, and when an older request expires the rows below move up under the pointer. The comparison is then the only guard. Fix: limit per source at the proxy; say on the page that more than one request means stop; do not let rows move (or ask the person to type the code, which also removes the click without comparing).
 
 **L2 Low (proven): a user taken off `PERISCOPE_PROXY_USERS` keeps a working Mac.** `crates/periscope/src/routes/device_routes.rs:105-107` and `auth.rs` (device branch of `authenticate_request`) ask only whether the person is switched off. After the operator removes the name, the browser sign-in ends and the Mac still signs in, watches and drives. Named agent tokens behave alike, but they only read. Fix: a device signs in only for the built-in person or a current proxy user.
 
@@ -36,7 +36,7 @@ One Medium blocks: the code the person compares does not depend on the key, so i
 
 ## Deployment
 
-The reviewer's section on one deployment (findings D1 to D3) is not in this public copy; it is kept with that deployment's own repository. What any deployment behind a proxy needs is in [the configuration guide](../guide/configuration.md) under "Pairing a Mac behind a proxy".
+Deployment notes are not part of this report. What any deployment behind a proxy needs is in [the configuration guide](../guide/configuration.md) under "Pairing a Mac behind a proxy".
 
 ## Notes, no change needed to merge
 
@@ -72,3 +72,30 @@ Verdict: PASS for H1, M1, M2 and L1-L7 as they stand at 48623ea. M3 (owner token
 | L7 delay and frame rate | fixed | `live.rs`: moves and scrolls do not start the clock; frames counted |
 
 The Rust crates' tests pass here; H1, M1 and the Swift parts of M2, L4, L5 and L7 rest on reading plus the green `mac` run, since Swift cannot be built on this box.
+
+## Recheck at d9a8319
+
+Verdict: PASS at d9a8319 (d9a831916c566db69106e7a12260bf76131fc67a). No finding above Low is open. One point of M1 is not met: ten letters are not out of reach of a search (R1).
+
+Scope: `git diff 48623ea d9a8319`. Run by the reviewer on a `git archive` copy: the 16 device tests of the commit and 3 temporary probes (19 passed, probes deleted), and the `periscope-core` and `periscope-mac` tests (5 and 29 passed). Swift was read, not built; `ci` and `mac` are green on this commit.
+
+| Finding | Verdict | Evidence |
+|---|---|---|
+| M1 code not bound to the key | fixed for the swap; see R1 for the length | proven: a request with another key and a `code` field copied from the Mac showed `KHFXQDDXMD` on the page where the Mac shows `NZKGSGRXCK`. Both sides use `devices::pairing_code` on the key, the hub takes no code, the app takes none from the answer |
+| L1 waiting places | partly fixed; may land | proven: one request a minute from a stranger keeps all five places, the Mac was refused 35 times out of 35. Fixed: rows do not move and the page says to accept none that does not match |
+| L2 removed proxy user | fixed | `Auth::may_sign_in`, used by the sign-in and by every bearer request; test run |
+| L3 unsaved removal | fixed | signed out at once, listed as `removalUnsaved`, the same `DELETE` saves it; test run |
+| L4 another person accepts | fixed | the app names the account and saves nothing before Continue (`Store.confirmAccount`). Continue has no key equivalent, so Return does not confirm |
+| L5 challenges | partly fixed; may land | a live challenge is no longer pushed out and one refusal gets a second try (tests run). Proven still open: someone who knows the device id and asks 30 times a minute gets the Mac refused, 10 tries out of 10. The app now waits instead of signing out (code) |
+| L6 renewal shown as live | fixed | the link is reported `Connecting` after 1 s; test run |
+| L7 proxy text | fixed | the guide names `PERISCOPE_PROXY_OWNER`, the header stripping, one `Authorization` and each method and path |
+
+Why L1 and L5 may land: both only stop a pairing or a sign-in while the attack lasts, and give no access. The hub sees only the proxy's address, so the limit per caller belongs in the proxy. It must be strict to help with L1: a place lasts five minutes and one request a minute holds all five, so allow each caller a few pairing requests and then less than one in five minutes. For L5 the limit on the challenge route must be well below 30 a minute. The guide could give these numbers.
+
+**R1 Low: a key with the same ten letters can be searched for.** `crates/periscope/src/devices.rs`, `CODE_LEN = 10`. That is 43 bits, about 10^13 keys on average. My first report named ten letters as enough; that was too low. The five minute life of a request does not bound the search: whoever stands between can answer the Mac itself, the app shows the code for as long as the answer says `waiting`, and the matching key goes to the real hub when it is found. The VanitySearch README shows 236 million keys a second on a GTX 1050 Ti, for another curve (https://github.com/JeanLucPons/VanitySearch, read 2026-12-25), which is half a day for 10^13; several current GPUs would take minutes (inferred; the P-256 rate is not measured here). It still needs someone who can change the request, that hardware and a person who keeps waiting. Fix: 14 letters (60 bits) on both sides, in the page's and the app's grouping and in the spec; no device is paired yet, so nothing has to be paired again.
+
+R1 closed: the code is 14 letters since commit 390414e.
+
+**N1 Low: rows of requests that left pile up.** `ui/src/app/devices-page.ts`, `rows`. They stay while anything waits, so under the L1 attack the list grows by about one row a minute and a new request is added at the bottom. Fix: drop a gone row after a short while, keeping the places of the others.
+
+No other new defect found in the confirm step, the challenge and pairing limits, the removal flag or the renewal. A Mac that is refused at the confirm step stays in the other account's list with a key that was never saved. A Mac accepted by the `PERISCOPE_PROXY_OWNER` user belongs to the built-in person and stays when that name leaves the list.
