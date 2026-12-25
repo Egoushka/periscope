@@ -59,8 +59,23 @@ export interface NewSession {
 
 export type Role = 'admin' | 'member';
 
+/** A Mac waiting for a person to accept the code it shows. */
+export interface PairingRequest {
+  id: string;
+  name: string;
+  code: string;
+  askedAt: string;
+}
+
+export interface Device {
+  id: string;
+  name: string;
+  pairedAt: string;
+  lastUsed: string | null;
+}
+
 export interface Me {
-  tier: 'owner' | 'agent';
+  tier: 'owner' | 'agent' | 'device';
   person: string;
   role: Role;
 }
@@ -165,6 +180,18 @@ export class ApiService {
   }
   revokeToken(name: string) {
     return this.http.delete<void>(`/api/tokens/${encodeURIComponent(name)}`);
+  }
+  pairings() {
+    return this.http.get<PairingRequest[]>('/api/devices/pairings');
+  }
+  acceptPairing(id: string) {
+    return this.http.post<void>(`/api/devices/pairings/${encodeURIComponent(id)}/accept`, {});
+  }
+  devices() {
+    return this.http.get<Device[]>('/api/devices');
+  }
+  removeDevice(id: string) {
+    return this.http.delete<void>(`/api/devices/${encodeURIComponent(id)}`);
   }
   people() {
     return this.http.get<PersonCounts[]>('/api/admin/people');

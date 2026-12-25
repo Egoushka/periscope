@@ -30,6 +30,10 @@ import { SignInPage } from './sign-in-page';
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8M16 7l3 3"/></svg>
             Agent tokens
           </a>
+          <a class="tab" routerLink="/devices" routerLinkActive="on" ariaCurrentWhenActive="page">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 5a2 2 0 0 1 2 2v8.5a2 2 0 0 0 .21.9l1.07 2.12A1 1 0 0 1 20.38 20H3.62a1 1 0 0 1-.9-1.48l1.07-2.12a2 2 0 0 0 .21-.9V7a2 2 0 0 1 2-2z"/><path d="M20 16H4"/></svg>
+            Devices
+          </a>
           @if (auth.isAdmin()) {
             <a class="tab" routerLink="/people" routerLinkActive="on" ariaCurrentWhenActive="page">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3 19c0-3 2.5-5 6-5s6 2 6 5M16 5.5a3 3 0 0 1 0 5M18 14c2 .5 3 2 3 5"/></svg>
