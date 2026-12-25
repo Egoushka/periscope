@@ -177,9 +177,6 @@ impl Page {
     /// For what an agent reads or does: the view must not be at an address agents are refused. The person can have
     /// taken it there, and nothing else in this engine stands between such a page and an agent.
     async fn reachable(&self) -> Result<()> {
-        if self.gate.person_drives() {
-            return Ok(());
-        }
         let url = self.host.url(self.view.clone()).await?;
         self.gate.net.check(&url).map_err(|why| Error::Unsupported(format!("agents are refused this page: {why}")))
     }
@@ -244,8 +241,11 @@ impl PageDriver for Page {
     }
 
     async fn snapshot(&self) -> Result<Snapshot> {
+        self.agent()?;
         self.reachable().await?;
         let found = self.walker("snapshot", &[]).await?;
+        // Taken while the page answered: what it said is the person's.
+        self.agent()?;
         let snapshot = serde_json::from_value(found).map_err(|e| Error::Protocol { code: None, message: format!("bad walker output: {e}") })?;
         Ok(periscope::safety::mask_sensitive(snapshot))
     }
@@ -321,8 +321,11 @@ impl PageDriver for Page {
     }
 
     async fn screenshot_png(&self) -> Result<Vec<u8>> {
+        self.agent()?;
         self.reachable().await?;
-        Ok(self.host.screenshot(self.view.clone()).await?)
+        let picture = self.host.screenshot(self.view.clone()).await?;
+        self.agent()?;
+        Ok(picture)
     }
 
     async fn js_exception_count(&self) -> Result<u32> {
@@ -354,6 +357,10 @@ impl PageDriver for Page {
 
     fn person_drives(&self, yes: bool) {
         self.gate.set_person(yes);
+    }
+
+    fn taken(&self) -> bool {
+        self.gate.person_drives()
     }
 
     fn view_key(&self) -> Option<String> {

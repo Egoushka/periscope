@@ -95,6 +95,10 @@ pub trait PageDriver: Send + Sync {
     /// The page changed hands. It is called the moment the person takes it, before anything that can wait, so
     /// an engine that delivers the agent's input itself can stop an act that is half done.
     fn person_drives(&self, _yes: bool) {}
+    /// The person holds the page and the engine refuses agents' reads of it, so a call that waits on reads ends now.
+    fn taken(&self) -> bool {
+        false
+    }
     /// The name of the view that shows this page, where the surrounding app shows pages itself.
     fn view_key(&self) -> Option<String> {
         None

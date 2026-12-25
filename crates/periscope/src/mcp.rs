@@ -732,6 +732,9 @@ impl Mcp {
         );
         let found = tokio::time::timeout(limit, async {
             loop {
+                if page.taken() {
+                    break;
+                }
                 // A withheld page must not answer "found" or "timed out": that leaks its text.
                 let seen = read_checked(&self.m, &c.who(), &p.session, &*page, || async {
                     let s = page.snapshot().await.map_err(|e| e.to_string())?;
@@ -754,6 +757,9 @@ impl Mcp {
         })
         .await
         .is_ok();
+        if page.taken() {
+            return Err("the person took the tab; wait until it is handed back".into());
+        }
         if !found {
             return Err("timed out waiting; the page did not show it".into());
         }

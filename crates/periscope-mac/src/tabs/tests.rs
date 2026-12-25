@@ -118,6 +118,9 @@ async fn a_tab_taken_while_an_act_is_checked_gets_no_event() {
     web.gate().set_person(false);
     assert!(page.type_text("e1", &Seal::default(), "words").await.is_err());
     assert_eq!((web.count("press"), web.count("insert"), web.count("disarm")), (0, 0, 2));
+    // Nor is the page read while the person holds it.
+    assert!(page.snapshot().await.is_err() && page.screenshot_png().await.is_err());
+    assert_eq!(web.count("screenshot"), 0);
 }
 
 #[tokio::test]
@@ -266,6 +269,30 @@ async fn an_agent_sees_a_tab_of_the_persons_only_once_it_is_shared() {
     assert!(web.gate().person_drives());
     hidden().await;
     assert_eq!((web.count("press"), web.count("screenshot"), web.count("close")), (0, 0, 0));
+    control.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn taking_the_tab_ends_a_wait_under_way() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("p");
+    let web = Arc::new(Web::default());
+    let control = control(&web, &dir).await;
+    let agent = Agent::hello(&control, &dir).await;
+    let opened = agent.tool("session_open", serde_json::json!({"engine": "webkit", "purpose": "t", "policy": "act"})).await;
+    assert!(!failed(&opened), "{opened}");
+    let id = control.clone().tabs().await.remove(0).tab.id;
+
+    let began = std::time::Instant::now();
+    let (answer, ()) = tokio::join!(
+        agent.tool("wait_for", serde_json::json!({"session": id, "text": "never there", "timeout_ms": 30000})),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            control.clone().take_over(id.clone()).await.unwrap();
+        }
+    );
+    assert!(failed(&answer) && answer.contains("the person took the tab"), "{answer}");
+    assert!(began.elapsed() < std::time::Duration::from_secs(5), "{:?}", began.elapsed());
     control.stop().await;
 }
 
