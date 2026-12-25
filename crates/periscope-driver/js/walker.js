@@ -651,7 +651,8 @@
   S.aim = checked;
   // Run in the guard's world (guard.js) on the element `aim` handed over, so on that element of that document. Arms the
   // document for one press on it and says where to send that press; null where the act was done here instead.
-  S.arm = function (el, ref, seal, token) {
+  // With `engineOnly` nothing is done here: an element the engine's pointer cannot press is an error.
+  S.arm = function (el, ref, seal, token, engineOnly) {
     const win = viewOf(el);
     // The first part of a seal is the mark of the document, which each world keeps for itself.
     const rest = (s) => JSON.stringify(JSON.parse(s).slice(1));
@@ -663,6 +664,7 @@
     let at = null;
     try { if (!call(el, 'matches', ':disabled') && !call(el, 'matches', PICKS)) at = spot(el); } catch (e) {}
     if (!at || !guard || typeof win.__periscopeClicked !== 'function') {
+      if (engineOnly) throw new Error('NO_ENGINE_INPUT ' + ref);
       press(el, true);
       return null;
     }
@@ -680,6 +682,29 @@
       held: () => win.__periscopeClicked('held ' + token),
     });
     return at;
+  };
+  // As `arm`, for text the engine puts in itself: the field is focused with its text selected, and the next input
+  // of the document passes only where it lands on this element while it is still what the seal says.
+  S.armText = function (ref, seal, token) {
+    const el = checked(ref, seal);
+    field(ref);
+    const win = viewOf(el);
+    const rest = (s) => JSON.stringify(JSON.parse(s).slice(1));
+    const was = rest(seal);
+    const holds = () => read(el, 'isConnected') && rest(sealOf(el)) === was;
+    const guard = win && win.__periscopeGuard;
+    if (!guard || typeof win.__periscopeClicked !== 'function') throw new Error('NO_ENGINE_INPUT ' + ref);
+    S.focus(ref, true);
+    if (!S.focused(ref)) throw new Error('NOT_EDITABLE ' + ref);
+    if (!holds()) throw new Error('PAGE_CHANGED ' + ref);
+    el[Symbol.for('periscope.armed')] = guard;
+    guard.arm({
+      text: true,
+      holds: (path) => path[0] === el && holds(),
+      done: () => win.__periscopeClicked(String(token)),
+      held: () => win.__periscopeClicked('held ' + token),
+    });
+    return true;
   };
   S.act = function (ref, seal, kind, value, layout) {
     const el = checked(ref, seal);

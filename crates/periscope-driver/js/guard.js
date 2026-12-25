@@ -11,6 +11,14 @@
   const LIFE_MS = 5000;
   let armed = null, press = null, held = false, until = 0;
   const reset = () => { press = null; held = false; };
+  // A web view an app drives itself cannot mark its input. There the app keeps the person's input out of the page
+  // while an agent drives, so what arrives while the document is armed is the agent's, and nothing else is held.
+  const unmarked = globalThis.__periscopeUnmarked === true;
+  const marked = (e) => e.tiltX === -47 && e.tiltY === 43 && e.twist === 271;
+  const agents = (e) => {
+    if (!unmarked) return marked(e);
+    return e.type === 'pointerdown' ? armed !== null && !armed.text : press !== null || held;
+  };
   // A check that throws is a no: a page that can make it fail must not get the press.
   const passes = (e) => {
     try { return press !== null && press.holds(e.composedPath()) === true; } catch (x) { return false; }
@@ -25,8 +33,18 @@
     if (!e.isTrusted) return;  // the page's own events
     if (e.type === 'pagehide') { armed = null; reset(); return; }  // a document put by and shown again starts unarmed
     if (e.type === 'keydown') { reset(); return; }  // an agent sends no keys as input
+    if (e.type === 'beforeinput') {  // listened for only where input is unmarked
+      if (!armed || !armed.text) return;
+      const step = armed;
+      armed = null;
+      let ok = false;
+      if (performance.now() < until) { try { ok = step.holds(e.composedPath()) === true; } catch (x) {} }
+      if (!ok) { e.preventDefault(); e.stopImmediatePropagation(); }
+      try { if (ok) step.done(); else step.held(); } catch (x) {}
+      return;
+    }
     if (e.type === 'pointerdown' || e.type === 'pointerup') {
-      if (e.tiltX !== -47 || e.tiltY !== 43 || e.twist !== 271) { reset(); return; }
+      if (!agents(e)) { reset(); return; }
       if (e.type === 'pointerdown') {
         press = armed;
         armed = null;
@@ -44,6 +62,7 @@
   };
   const listen = () => {
     for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'keydown', 'pagehide']) addEventListener(type, on, true);
+    if (unmarked) addEventListener('beforeinput', on, true);
   };
   listen();
   // document.open() drops every listener, this world's too. What it writes changes the tree, and they are put back.
