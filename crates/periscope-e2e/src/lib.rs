@@ -126,6 +126,11 @@ impl Fixture {
             .route("/broken.html", get(|| async { Html(include_str!("../fixtures/broken.html")) }))
             .route("/escape.html", get(|| async { Html(include_str!("../fixtures/escape.html")) }))
             .route("/download.html", get(|| async { Html(include_str!("../fixtures/download.html")) }))
+            .route("/device.html", get(|| async { Html(include_str!("../fixtures/device.html")) }))
+            .route("/seen", get({
+                let sink = submissions.clone();
+                move |Query(seen): Query<HashMap<String, String>>| async move { sink.lock().unwrap().push(seen) }
+            }))
             .route("/slow.html", get(|| async { Html(include_str!("../fixtures/slow.html")) }))
             .route(
                 "/slow.bin",

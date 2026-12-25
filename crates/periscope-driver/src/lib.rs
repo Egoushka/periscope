@@ -5,6 +5,7 @@ mod bidi;
 mod browser;
 mod cast;
 mod conn;
+mod device;
 mod downloads;
 mod engine;
 mod error;
@@ -31,6 +32,7 @@ pub use downloads::{DownloadEnd, Quarantine, QuarantinedFile, MAX_FILES, MAX_FIL
 pub use engine::{Engine, Protocol};
 pub use error::{Error, Result};
 pub use cast::Screencast;
+pub use device::{Device, DEVICES};
 pub use page::{FrameLookup, FrameRef, NavigationResponse, Page, PageEvent, PageEvents, Progress, WALKER_JS};
 pub use popups::Popup;
 pub use snapshot::{snapshot_diff, Node, Snapshot};

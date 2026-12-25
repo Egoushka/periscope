@@ -2175,8 +2175,19 @@ impl Manager {
         let mut sessions = self.sessions.lock().await;
         let s = sessions.get_mut(id).ok_or(ManagerError::NotFound)?;
         let urls = s.page.take_blocked();
+        Ok(self.note_urls(s, urls))
+    }
+
+    /// The same for requests refused on a page of the control plane's own.
+    pub async fn note_blocked(&self, id: &str, urls: Vec<String>) -> Result<(), ManagerError> {
+        let mut sessions = self.sessions.lock().await;
+        self.note_urls(sessions.get_mut(id).ok_or(ManagerError::NotFound)?, urls);
+        Ok(())
+    }
+
+    fn note_urls(&self, s: &mut Session, urls: Vec<String>) -> Option<String> {
         if urls.is_empty() {
-            return Ok(None);
+            return None;
         }
         let mut shown = Vec::new();
         for u in &urls {
@@ -2191,11 +2202,29 @@ impl Manager {
                 shown.push(o);
             }
         }
-        Ok(Some(format!(
+        Some(format!(
             "note: the session's domain policy blocked {} request(s): {}",
             urls.len(),
             shown.join(", ")
-        )))
+        ))
+    }
+
+    /// A throwaway page shown as `device` for the agent's own session, behind the same network rules.
+    pub async fn device_page(
+        &self,
+        who: &Who,
+        id: &str,
+        device: &periscope_driver::Device,
+        state: &periscope_driver::StorageState,
+    ) -> Result<Box<dyn PageDriver>, ManagerError> {
+        let (page, _) = self.agent_page(who, id).await?;
+        let net = visible(&*self.sessions.lock().await, id, who)?.net.clone();
+        page.device_page(device, state, net).await.map_err(drv)
+    }
+
+    /// Held while the control plane makes pages of its own for one session, so a session has one such job at a time.
+    pub async fn render_lock(&self, who: &Who, id: &str) -> Result<Arc<tokio::sync::Mutex<()>>, ManagerError> {
+        Ok(visible(&*self.sessions.lock().await, id, who)?.render_lock.clone())
     }
 
     /// Blocks until the person hands back (or the session closes). Callers bound it with a timeout.

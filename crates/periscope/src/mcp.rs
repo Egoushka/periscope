@@ -33,6 +33,9 @@ use crate::registry::Driver;
 use crate::request::{Extract, Mode, Request as KernelRequest, RequestLimits};
 use crate::safety::{Policy, redact_url};
 
+mod devices;
+pub use devices::DevicesP;
+
 /// Who is calling; set by the auth layer in front of `/mcp`.
 #[derive(Clone, Debug)]
 pub struct Caller {
@@ -1046,6 +1049,17 @@ impl Mcp {
     ) -> Result<CallToolResult, ErrorData> {
         Ok(done(Mcp::downloads(self, &caller(&ctx)?, p).await))
     }
+    #[tool(
+        name = "screenshot_devices",
+        description = "Picture the session's current address as phone, tablet, laptop and desktop, one call (chromium). Each is loaded again in a throwaway page with that screen, touch and user agent and the session's cookies; the session's own page is not touched. devices picks some of the four."
+    )]
+    async fn t_screenshot_devices(
+        &self,
+        Parameters(p): Parameters<DevicesP>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(done(Mcp::screenshot_devices(self, &caller(&ctx)?, p).await))
+    }
     #[tool(name = "back", description = "Go back one page.")]
     async fn t_back(
         &self,
@@ -1137,10 +1151,11 @@ async fn require_bearer(State(auth): State<Arc<Auth>>, mut req: Request, next: N
 
 /// Halve a PNG in both axes (2x2 box average). Anything that is not an 8-bit gray/rgb(a) PNG is returned unchanged.
 pub fn downscale_png(src: Vec<u8>) -> Vec<u8> {
-    halve(&src).unwrap_or(src)
+    shrink(&src, 2).unwrap_or(src)
 }
 
-fn halve(src: &[u8]) -> Option<Vec<u8>> {
+/// Each `n`x`n` block of pixels becomes their mean.
+fn shrink(src: &[u8], n: usize) -> Option<Vec<u8>> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(src));
     dec.set_transformations(png::Transformations::EXPAND);
     let mut rd = dec.read_info().ok()?;
@@ -1151,7 +1166,7 @@ fn halve(src: &[u8]) -> Option<Vec<u8>> {
     }
     let ch = info.color_type.samples();
     let (w, h) = (info.width as usize, info.height as usize);
-    let (nw, nh) = (w / 2, h / 2);
+    let (nw, nh) = (w / n, h / n);
     if nw == 0 || nh == 0 {
         return None;
     }
@@ -1159,9 +1174,11 @@ fn halve(src: &[u8]) -> Option<Vec<u8>> {
     for y in 0..nh {
         for x in 0..nw {
             for c in 0..ch {
-                let at =
-                    |dx: usize, dy: usize| buf[((2 * y + dy) * w + 2 * x + dx) * ch + c] as u32;
-                out.push(((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4) as u8);
+                let sum: u32 = (0..n)
+                    .flat_map(|dy| (0..n).map(move |dx| (dx, dy)))
+                    .map(|(dx, dy)| buf[((n * y + dy) * w + n * x + dx) * ch + c] as u32)
+                    .sum();
+                out.push(((sum + (n * n / 2) as u32) / (n * n) as u32) as u8);
             }
         }
     }
@@ -1350,6 +1367,7 @@ mod tests {
             "select",
             "fill_form",
             "screenshot",
+            "screenshot_devices",
             "wait_for",
             "tabs",
             "downloads",

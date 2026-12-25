@@ -2337,6 +2337,7 @@ name = "periscope-e2e"
 version = "0.1.2"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "futures-util",
  "periscope",
  "periscope-driver",

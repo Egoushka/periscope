@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use periscope_driver::{
+    Device,
     Browser, Context, Error, MouseButton, Page, Quarantine, Snapshot, StorageState,
 };
 use tokio::sync::Mutex;
@@ -196,6 +197,7 @@ impl ContextHost for DriverHost {
             quarantine,
             hashed: Mutex::new(HashMap::new()),
             lease: std::sync::Mutex::new(lease.map(Arc::new)),
+            settle: false,
         }))
     }
 
@@ -232,6 +234,8 @@ struct DriverPage {
     hashed: Mutex<HashMap<String, (u64, String)>>,
     /// Held for the life of the context and let go after it.
     lease: std::sync::Mutex<Option<Arc<Lease>>>,
+    /// A page that is only loaded to be pictured: a load waits until the network is quiet.
+    settle: bool,
 }
 
 impl DriverPage {
@@ -244,7 +248,37 @@ impl DriverPage {
 #[async_trait]
 impl PageDriver for DriverPage {
     async fn goto(&self, url: &str) -> DriverResult<()> {
-        self.page.goto(url).await
+        self.page.goto(url).await?;
+        if !self.settle {
+            return Ok(());
+        }
+        // derive: scripts that lay the page out after load; a page that never goes quiet is pictured as it is.
+        match self.page.wait_network_idle(Duration::from_secs(3)).await {
+            Err(Error::Timeout(_)) => Ok(()),
+            done => done,
+        }
+    }
+    async fn device_page(
+        &self,
+        device: &Device,
+        state: &StorageState,
+        net: Arc<NetPolicy>,
+    ) -> DriverResult<Box<dyn PageDriver>> {
+        // The session's own way out: with host rules that is its proxy, which holds them.
+        let proxy = (!net.is_empty()).then(|| self.lease().map(|l| l.proxy.clone())).transpose()?;
+        let (ctx, page) = self.ctx.device_page(device, proxy.as_deref(), state).await?;
+        let made = DriverPage {
+            ctx,
+            page,
+            quarantine: None,
+            hashed: Mutex::new(HashMap::new()),
+            lease: std::sync::Mutex::new(None),
+            settle: true,
+        };
+        if let Err(e) = made.set_net_policy(net).await {
+            return finally(Err(e), made.close()).await;
+        }
+        Ok(Box::new(made))
     }
     async fn back(&self) -> DriverResult<()> {
         self.page.back().await

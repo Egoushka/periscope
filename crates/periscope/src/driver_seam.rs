@@ -2,7 +2,7 @@
 //! The adapter to `periscope-driver` implements these later.
 use async_trait::async_trait;
 use futures_util::stream::BoxStream;
-use periscope_driver::{Error, Snapshot, StorageState};
+use periscope_driver::{Device, Error, Snapshot, StorageState};
 
 use crate::netpolicy::NetPolicy;
 use crate::safety::{self, Policy, Write};
@@ -48,6 +48,18 @@ pub trait PageDriver: Send + Sync {
     async fn export_state(&self) -> DriverResult<StorageState> {
         Err(Error::Unsupported(
             "this engine cannot export its state".into(),
+        ))
+    }
+    /// A throwaway page shown as `device`, in a context of its own holding copies of `state` (this page's cookies
+    /// and storage), with `net` already in force. Nothing it does reaches this page. The caller loads and closes it.
+    async fn device_page(
+        &self,
+        _device: &Device,
+        _state: &StorageState,
+        _net: std::sync::Arc<NetPolicy>,
+    ) -> DriverResult<Box<dyn PageDriver>> {
+        Err(Error::Unsupported(
+            "this engine cannot show a page as another device; open the session on chromium".into(),
         ))
     }
     /// Refuses every request the policy forbids, at the network level; errors when the engine cannot (the session must not open).

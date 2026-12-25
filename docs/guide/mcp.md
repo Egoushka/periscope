@@ -57,6 +57,12 @@ Typed text is sent only when the named element holds focus. A label is not a fie
 
 `screenshot(session)` returns a downscaled PNG. Use it only when the snapshot is not enough. It is withheld while a sensitive field holds a value.
 
+### screenshot_devices
+
+`screenshot_devices(session, devices?)` pictures the session's current address as `phone` (390x844), `tablet` (820x1180), `laptop` (1366x768) and `desktop` (1920x1080) in one call, or only the ones named. Pictures are one pixel per CSS pixel.
+
+Each picture is a second load of that address, with the screen, pixel ratio, touch and user agent set before the page loads, in a browser context of its own that holds copies of the session's cookies and localStorage (not IndexedDB or sessionStorage). The session's own page is not touched, so what you typed or opened on it does not show. A picture is withheld while the session's page, or the loaded copy, has a sensitive field with a value. Chromium only; other engines refuse.
+
 ### wait_for
 
 `wait_for(session, text?, ref?, timeout_ms?)` waits until the text or the ref shows on the page. Give one of `text` or `ref`. `timeout_ms` defaults to 10000 and is capped by `PERISCOPE_WAIT_MAX_MS`.

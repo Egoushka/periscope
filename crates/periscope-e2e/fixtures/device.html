@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Responsive page</title>
+<style>body{margin:0;font:16px sans-serif} nav{display:none} @media (min-width:700px){nav{display:block}}</style></head>
+<body><h1>Responsive page</h1><nav>Side menu</nav><div id="extra"></div>
+<script>
+// What the page sees while it loads: the screen has to be set before this runs.
+new Image().src = '/seen?w=' + innerWidth + '&s=' + devicePixelRatio + '&t=' + Number(navigator.maxTouchPoints > 0) + '&m=' + Number(/Mobile/.test(navigator.userAgent));
+if (location.search === '?filled') document.getElementById('extra').innerHTML = '<label>Password <input type="password" value="fixture-value"></label>';
+</script></body></html>

@@ -156,7 +156,7 @@ impl Browser {
         if self.inner.conn.call("Target.setDiscoverTargets", json!({"discover": true}), None).await.is_err() {
             return;
         }
-        let (conn, ctx) = (self.inner.conn.clone(), ctx.to_string());
+        let (conn, ctx, browser) = (self.inner.conn.clone(), ctx.to_string(), Arc::downgrade(&self.inner));
         tokio::spawn(async move {
             loop {
                 match rx.recv().await {
@@ -170,6 +170,8 @@ impl Browser {
                         }
                     }
                     Ok(ev) if ev.method == CLOSED_EVENT => break,
+                    // The context is gone: screenshot_devices makes and drops several in one session.
+                    Ok(_) if browser.upgrade().is_none_or(|b| !b.ctxs.lock().unwrap().contains(&ctx)) => break,
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(_) => break,
                 }
@@ -194,6 +196,20 @@ impl Context {
     /// False when the engine has no isolated contexts and this is the shared default context.
     pub fn isolated(&self) -> bool {
         self.ctx.is_some()
+    }
+    pub(crate) fn engine(&self) -> Engine {
+        self.browser.engine
+    }
+    pub(crate) fn version(&self) -> String {
+        Browser { inner: self.browser.clone() }.version()
+    }
+    /// Another isolated context of the same browser, set up like a session's.
+    pub(crate) async fn sibling(&self, proxy: Option<&str>) -> Result<Context> {
+        let browser = Browser { inner: self.browser.clone() };
+        match proxy {
+            Some(p) => browser.new_context_through(p).await,
+            None => browser.new_context().await,
+        }
     }
     pub async fn new_page(&self) -> Result<Page> {
         let mut p = json!({"url": "about:blank"});

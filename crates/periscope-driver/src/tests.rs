@@ -399,3 +399,49 @@ async fn cdp_disconnect_sends_no_session_end() {
     b.disconnect().await;
     assert!(fake.calls_of("session.end").is_empty());
 }
+
+#[tokio::test]
+async fn a_device_page_is_set_up_as_the_device_before_anything_loads() {
+    let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let session = b.new_context().await.unwrap();
+    let state = crate::StorageState {
+        cookies: vec![crate::Cookie { name: "sid".into(), value: "v".into(), domain: "a.test".into(), path: "/".into(), ..Default::default() }],
+        origins: vec![crate::OriginStorage { origin: "https://a.test".into(), local_storage: vec![("theme".into(), "dark\"</script>".into())], indexed_db: Value::Null }],
+    };
+    let phone = crate::Device::by_name("phone").unwrap();
+    let before = fake.methods().len();
+    let (ctx, _page) = session.device_page(&phone, Some("http://127.0.0.1:10240"), &state).await.unwrap();
+    assert_eq!(fake.calls_of("Target.createBrowserContext").len(), 2, "the picture has a context of its own");
+
+    let made = fake.calls_of("Target.createBrowserContext").pop().unwrap().params;
+    assert_eq!(made["proxyServer"], "http://127.0.0.1:10240", "behind the session's own proxy");
+    let cookies = fake.calls_of("Storage.setCookies").pop().unwrap().params;
+    assert_eq!(cookies["browserContextId"], ctx.id(), "cookies go into the new context only");
+    let metrics = fake.calls_of("Emulation.setDeviceMetricsOverride").pop().unwrap().params;
+    assert_eq!((metrics["width"].as_u64(), metrics["height"].as_u64(), metrics["deviceScaleFactor"].as_u64()), (Some(390), Some(844), Some(3)));
+    assert_eq!(metrics["mobile"], true);
+    assert_eq!(fake.calls_of("Emulation.setTouchEmulationEnabled").pop().unwrap().params["enabled"], true);
+    let ua = fake.calls_of("Emulation.setUserAgentOverride").pop().unwrap().params;
+    assert!(ua["userAgent"].as_str().unwrap().contains("Chrome/131.0.0.0 Mobile"), "{ua}");
+    assert_eq!(ua["userAgentMetadata"]["mobile"], true);
+    let seed = fake.calls_of("Page.addScriptToEvaluateOnNewDocument").pop().unwrap().params;
+    let seed = seed["source"].as_str().unwrap();
+    assert!(seed.contains("https://a.test") && seed.contains("theme") && seed.contains("location.origin"), "{seed}");
+    assert!(!fake.methods()[before..].contains(&"Page.navigate".into()), "nothing loads until the caller says so");
+}
+
+#[tokio::test]
+async fn an_engine_that_cannot_be_a_device_refuses_before_making_anything() {
+    let fake = start(cdp_handler(|_| Ok(Value::Null))).await;
+    let b = connect(&fake.http, Engine::Moli).await.unwrap();
+    let session = b.new_context().await.unwrap();
+    let before = fake.calls_of("Target.createBrowserContext").len();
+    let e = session
+        .device_page(&crate::Device::by_name("tablet").unwrap(), None, &Default::default())
+        .await
+        .err()
+        .expect("only chromium can");
+    assert!(matches!(e, Error::Unsupported(_)) && e.to_string().contains("chromium"), "{e}");
+    assert_eq!(fake.calls_of("Target.createBrowserContext").len(), before);
+}
