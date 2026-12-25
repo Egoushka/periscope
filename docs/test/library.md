@@ -389,7 +389,15 @@ What it does not recognise:
 
 ## Runner: `periscope-test run`
 
-`periscope-test run [filters...] [--config path] [--workers N] [--reporter list|json] [--forbid-only]`
+`periscope-test run [filters...] [--config path] [--project name...] [--grep pattern] [--retries N] [--timeout ms] [--workers N] [--reporter list|json] [--forbid-only]`
+
+A filter is a part of a file name or of a title. A flag the runner does not know, a flag without its value and a value
+that does not parse end the run with exit code 2 and name the flag, so a value never turns into a filter. `--project`,
+`--grep` (`-g`), `--retries` and `--timeout` do what they do in Playwright: a project name ignores case and may hold
+`*`, `--project a b` names two, and a name no project has ends the run with code 2; `--grep` is a regular expression (`/source/flags`, or a source that
+ignores case) on project, file, describe titles and title, and a run it leaves empty exits 1 with `No tests found`;
+`--retries` and `--timeout` override the config. The pattern syntax is Rust's `regex`, without look-around and
+backreferences. Playwright's other flags are refused.
 
 - Finds `playwright.config.{ts,mts,mjs,cjs,js}` in the cwd or `--config`; loads it with Node
   (`worker.ts config`) so TypeScript/ESM configs work. Reads `testDir`, `projects` (`use`),

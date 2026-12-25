@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout, Command};
@@ -16,47 +16,102 @@ use periscope_test::procgroup::{self, GroupChild};
 use periscope_test::resources;
 use periscope_test::trace;
 
+#[derive(Default)]
 struct Options {
     config: Option<PathBuf>,
     reporter: Option<String>,
     workers: Option<usize>,
+    retries: Option<usize>,
+    timeout: Option<u64>,
+    projects: Vec<String>,
+    grep: Option<Regex>,
     forbid_only: bool,
     filters: Vec<String>,
 }
 
-fn parse_run_args(args: &[String]) -> Options {
-    let mut o = Options { config: None, reporter: None, workers: None, forbid_only: false, filters: Vec::new() };
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--config" | "-c" => {
-                if i + 1 < args.len() {
-                    o.config = Some(PathBuf::from(&args[i + 1]));
-                    i += 1;
-                }
-            }
-            "--reporter" => {
-                if i + 1 < args.len() {
-                    o.reporter = Some(args[i + 1].clone());
-                    i += 1;
-                }
-            }
-            "--workers" | "-j" => {
-                if i + 1 < args.len() {
-                    o.workers = args[i + 1].parse().ok();
-                    i += 1;
-                }
-            }
-            "--forbid-only" => o.forbid_only = true,
-            a if a.starts_with("--config=") => o.config = Some(PathBuf::from(&a[9..])),
-            a if a.starts_with("--reporter=") => o.reporter = Some(a[11..].to_string()),
-            a if a.starts_with("--workers=") => o.workers = a[10..].parse().ok(),
-            a if a.starts_with('-') => {}
-            a => o.filters.push(a.to_string()),
+const RUN_FLAGS: &str = "--config/-c, --project, --grep/-g, --retries, --timeout, --workers/-j, --reporter, --forbid-only";
+
+/// Refuses what it does not know: a flag ignored here would hand its value to the file filters.
+fn parse_run_args(args: &[String]) -> Result<Options, String> {
+    let mut o = Options::default();
+    let mut rest = args.iter().peekable();
+    while let Some(arg) = rest.next() {
+        // pnpm passes its own `--` on to the script.
+        if arg == "--" {
+            continue;
         }
-        i += 1;
+        if !arg.starts_with('-') {
+            o.filters.push(arg.clone());
+            continue;
+        }
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+            _ => (arg.as_str(), None),
+        };
+        if flag == "--forbid-only" && inline.is_none() {
+            o.forbid_only = true;
+            continue;
+        }
+        if !["--config", "-c", "--reporter", "--workers", "-j", "--retries", "--timeout", "--grep", "-g", "--project"].contains(&flag) {
+            return Err(format!("unknown flag {arg} (known: {RUN_FLAGS})"));
+        }
+        let value = inline.or_else(|| rest.next().map(String::as_str)).ok_or_else(|| format!("{flag} needs a value"))?;
+        let bad = |why: &dyn std::fmt::Display| format!("bad {flag} {value}: {why}");
+        match flag {
+            "--config" | "-c" => o.config = Some(PathBuf::from(value)),
+            "--reporter" => o.reporter = Some(value.to_string()),
+            "--workers" | "-j" => o.workers = Some(value.parse().map_err(|e| bad(&e))?),
+            "--retries" => o.retries = Some(value.parse().map_err(|e| bad(&e))?),
+            "--timeout" => o.timeout = Some(value.parse().map_err(|e| bad(&e))?),
+            "--grep" | "-g" => o.grep = Some(title_pattern(value).map_err(|e| bad(&e))?),
+            _ => {
+                o.projects.push(value.to_string());
+                // As in Playwright, `--project a b` names two projects.
+                if inline.is_none() {
+                    while let Some(more) = rest.next_if(|a| !a.starts_with('-')) {
+                        o.projects.push(more.clone());
+                    }
+                }
+            }
+        }
     }
-    o
+    Ok(o)
+}
+
+/// `--grep` as Playwright reads it: `/source/flags`, or else a source that ignores case.
+fn title_pattern(text: &str) -> Result<Regex, regex::Error> {
+    let literal = text
+        .strip_prefix('/')
+        .and_then(|t| t.rsplit_once('/'))
+        .filter(|(_, flags)| flags.chars().all(|c| c == 'g' || c == 'i'));
+    let (source, ignore_case) = literal.map_or((text, true), |(source, flags)| (source, flags.contains('i')));
+    RegexBuilder::new(source).case_insensitive(ignore_case).build()
+}
+
+/// The config's projects that `--project` names, or all of them. A name ignores case and may hold `*`.
+fn chosen_projects(cfg: &Value, wanted: &[String]) -> Result<Vec<Value>, String> {
+    let all: Vec<Value> = match cfg.get("projects").and_then(Value::as_array) {
+        Some(projects) if !projects.is_empty() => projects.clone(),
+        _ => vec![json!({"name": "", "use": {}})],
+    };
+    let name = |p: &Value| p["name"].as_str().unwrap_or("").to_string();
+    let mut chosen = vec![false; all.len()];
+    for pattern in wanted {
+        let source = format!("^{}$", regex::escape(pattern).replace(r"\*", ".*"));
+        let re = RegexBuilder::new(&source).case_insensitive(true).build().map_err(|e| format!("bad --project {pattern}: {e}"))?;
+        let mut found = false;
+        for (project, chosen) in all.iter().zip(&mut chosen) {
+            if re.is_match(&name(project)) {
+                (*chosen, found) = (true, true);
+            }
+        }
+        if !found {
+            let known: Vec<String> = all.iter().map(name).filter(|n| !n.is_empty()).collect();
+            let known = if known.is_empty() { "none".to_string() } else { known.join(", ") };
+            return Err(format!("project \"{pattern}\" not found (projects: {known})"));
+        }
+    }
+    Ok(all.into_iter().zip(chosen).filter(|(_, chosen)| wanted.is_empty() || *chosen).map(|(p, _)| p).collect())
 }
 
 /// The TypeScript package a suite in `base` runs with: `PERISCOPE_TEST_PACKAGE`, then the nearest installed
@@ -574,6 +629,14 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
     // JSON drops a function, so the package says whether there is a globalSetup. One that does not say may have one.
     let has_global_setup = cfg.as_object_mut().and_then(|c| c.remove("__periscopeGlobalSetup")) != Some(Value::Bool(false));
     check_modes(&cfg)?;
+    let projects = chosen_projects(&cfg, &opts.projects)?;
+    // Written into the config, so that the workers and `testInfo` see what the run does.
+    if let Some(retries) = opts.retries {
+        cfg["retries"] = json!(retries);
+    }
+    if let Some(timeout) = opts.timeout {
+        cfg["timeout"] = json!(timeout);
+    }
     let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
 
     let mut webserver = start_web_server(&cfg, &base).await?;
@@ -598,10 +661,6 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
     }
 
     let retries = cfg.get("retries").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let projects: Vec<Value> = match cfg.get("projects").and_then(Value::as_array) {
-        Some(arr) if !arr.is_empty() => arr.clone(),
-        _ => vec![json!({"name": "", "use": {}})],
-    };
     let reporter = opts.reporter.clone()
         .or_else(|| match cfg.get("reporter") {
             Some(Value::String(s)) => Some(s.clone()),
@@ -713,6 +772,16 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
         for t in &tests {
             let file = t.get("file").and_then(Value::as_str).unwrap_or("");
             let title = t.get("title").and_then(Value::as_str).unwrap_or("");
+            if let Some(grep) = &opts.grep {
+                // The worker names a file from the config's directory; Playwright's title has it from `testDir`.
+                let abs = base.join(file);
+                let rel = abs.strip_prefix(&test_dir).unwrap_or(Path::new(file)).to_string_lossy();
+                let path = t["titlePath"].as_array().into_iter().flatten().filter_map(Value::as_str);
+                let full: Vec<&str> = [pname.as_str(), &rel].into_iter().chain(path).filter(|s| !s.is_empty()).collect();
+                if !grep.is_match(&full.join(" ")) {
+                    continue;
+                }
+            }
             if t.get("skipped").and_then(Value::as_bool).unwrap_or(false) {
                 skipped.push((format!("{file} > {title}"), "skipped".to_string()));
                 continue;
@@ -733,6 +802,10 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
         first.shutdown().await;
         if let Some(gs) = global_setup { gs.stop().await; }
         if let Some(mut ws) = webserver.take() { ws.stop().await; }
+        if skipped.is_empty() && opts.grep.is_some() {
+            eprintln!("Error: No tests found");
+            return Ok(1);
+        }
         for (name, _) in &skipped {
             println!("-  {name}");
         }
@@ -1662,13 +1735,16 @@ pub async fn main(args: Vec<String>) -> i32 {
         return 2;
     };
     match cmd {
-        "run" => match with_termination(run_suite(parse_run_args(&args[1..])), procgroup::TERM_GRACE).await {
-            Ok(code) => code,
-            Err(e) => {
-                eprintln!("periscope-test run: {e}");
-                2
+        "run" => {
+            let run = async { run_suite(parse_run_args(&args[1..])?).await };
+            match with_termination(run, procgroup::TERM_GRACE).await {
+                Ok(code) => code,
+                Err(e) => {
+                    eprintln!("periscope-test run: {e}");
+                    2
+                }
             }
-        },
+        }
         "bench" => match with_termination(run_bench(&args[1..]), procgroup::NESTED_TERM_GRACE).await {
             Ok(code) => code,
             Err(e) => {

@@ -1,4 +1,4 @@
-//! `.only`, `forbidOnly`, `test.fail` and `testInfo.retry`, checked through `periscope-test run`.
+//! `.only`, `forbidOnly`, `test.fail`, `testInfo.retry` and the command line flags, checked through `periscope-test run`.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -118,4 +118,74 @@ test('slow', async ({}, testInfo) => { test.setTimeout(20000); test.slow(); expe
     let spec = "test('shorter', async () => { test.setTimeout(300); await new Promise(() => {}); });";
     let (code, text) = run("shorter", "timeout: 600000", &[("a.spec.ts", spec)], &[]);
     assert!(code == 1 && text.contains("Test timeout of 300ms exceeded."), "{text}");
+}
+
+const TWO_PROJECTS: &str = "projects: [{ name: 'desktop' }, { name: 'phone' }]";
+const NAMED: &[(&str, &str)] = &[
+    ("a.spec.ts", "test.describe('Sign in', () => { test('with a password', () => {}); });\ntest('sign out', () => {});\n"),
+    ("phone.spec.ts", "test('menu', () => {});\n"),
+];
+
+#[test]
+fn an_unknown_flag_stops_the_run_and_is_named() {
+    let specs = &[("a.spec.ts", "test('one', () => {});")];
+    for (args, named) in [
+        (&["--headed"][..], "--headed"),
+        (&["--shard=1/2"][..], "--shard=1/2"),
+        (&["-x"][..], "-x"),
+        (&["--forbid-only=yes"][..], "--forbid-only=yes"),
+        (&["--workers", "half"][..], "--workers"),
+        (&["--retries", "-1"][..], "--retries"),
+        (&["--timeout"][..], "--timeout"),
+        (&["--reporter"][..], "--reporter"),
+        (&["--grep", "("][..], "--grep"),
+    ] {
+        let (code, text) = run("unknown", "", specs, args);
+        assert!(code == 2 && text.contains(named), "{args:?}: {code}\n{text}");
+        assert!(!text.contains("passed"), "{args:?} ran tests:\n{text}");
+    }
+}
+
+#[test]
+fn project_runs_the_named_projects_only() {
+    // "phone" is also part of a file name: as a file filter it would run that file in both projects.
+    for args in [&["--project", "phone"][..], &["--project=PHONE"], &["--project", "ph*"]] {
+        let (code, text) = run("project", TWO_PROJECTS, NAMED, args);
+        assert!(code == 0 && text.contains("3 passed") && !text.contains("[desktop]"), "{args:?}\n{text}");
+    }
+    let (code, text) = run("projects", TWO_PROJECTS, NAMED, &["--project", "phone", "desktop"]);
+    assert!(code == 0 && text.contains("6 passed"), "{text}");
+    let (code, text) = run("project-none", TWO_PROJECTS, NAMED, &["--project", "tablet"]);
+    assert!(code == 2 && text.contains("tablet") && text.contains("desktop, phone"), "{code}\n{text}");
+}
+
+#[test]
+fn grep_picks_tests_by_project_file_and_title() {
+    for (args, passed) in [
+        (&["--grep", "SIGN IN"][..], "2 passed"),
+        (&["-g", "password|menu"], "4 passed"),
+        (&["--grep=^phone a.spec.ts sign"], "2 passed"),
+        (&["--grep", "/Sign/"], "2 passed"),
+        (&["--grep", "sign", "--project", "phone"], "2 passed"),
+    ] {
+        let (code, text) = run("grep", TWO_PROJECTS, NAMED, args);
+        assert!(code == 0 && text.contains(passed), "{args:?}\n{text}");
+    }
+    let (code, text) = run("grep-none", TWO_PROJECTS, NAMED, &["--grep", "no such test"]);
+    assert!(code == 1 && text.contains("No tests found"), "{code}\n{text}");
+}
+
+#[test]
+fn retries_and_timeout_on_the_command_line_override_the_config() {
+    let flaky = &[("a.spec.ts", "test('second time', ({}, testInfo) => { expect(testInfo.retry).toBe(1); });")];
+    let (code, text) = run("retries", "", flaky, &["--retries", "1"]);
+    assert!(code == 0 && text.contains("1 passed"), "{text}");
+    let (code, text) = run("retries-off", "retries: 2", flaky, &["--retries=0"]);
+    assert!(code == 1 && text.contains("1 failed"), "{text}");
+
+    let slow = &[("a.spec.ts", "test('slow', async () => { await new Promise((done) => setTimeout(done, 1500)); });")];
+    let (code, text) = run("timeout", "", slow, &["--timeout", "200"]);
+    assert!(code == 1 && text.contains("Test timeout of 200ms exceeded"), "{text}");
+    let (code, text) = run("timeout-raised", "timeout: 100", slow, &["--timeout=20000"]);
+    assert!(code == 0 && text.contains("1 passed"), "{text}");
 }
