@@ -8,6 +8,7 @@ pub mod device;
 pub mod hub;
 pub mod live;
 pub mod local;
+pub mod route;
 
 use std::future::Future;
 use std::sync::OnceLock;

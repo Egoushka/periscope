@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use hyper::Method;
 use periscope::devices::pairing_code;
 use serde::Deserialize;
-use url::Url;
 
-use crate::hub::{HubError, client, check, parse_address, plain, read, tls, url_of};
+use crate::hub::{HubError, JSON, check, parse_address, plain, read, tls, url_of};
 use crate::on_runtime;
+use crate::route::{Net, SystemRoutes};
 
 /// The hub's cap on a device name.
 const NAME_MAX: usize = 64;
@@ -55,8 +56,7 @@ struct Status {
 /// One request to pair, waiting for a person to accept it on the hub's page.
 #[derive(uniffi::Object)]
 pub struct Pairing {
-    base: Url,
-    http: reqwest::Client,
+    net: Net,
     key: Arc<dyn DeviceKey>,
     id: String,
     code: String,
@@ -82,10 +82,15 @@ fn shown_name(name: &str) -> String {
 impl Pairing {
     /// Asks the hub to pair `key`. Nothing is granted until a person accepts the code this returns.
     #[uniffi::constructor]
-    pub async fn start(address: String, name: String, key: Arc<dyn DeviceKey>) -> Result<Arc<Self>, HubError> {
+    pub async fn start(
+        address: String,
+        name: String,
+        key: Arc<dyn DeviceKey>,
+        routes: Arc<dyn SystemRoutes>,
+    ) -> Result<Arc<Self>, HubError> {
         on_runtime(async move {
             let base = parse_address(&address)?;
-            let http = client(&base, &tls())?;
+            let net = Net::new(base.clone(), tls(), routes);
             // From this Mac's own key and never from the answer, so a key swapped on the way shows another code.
             let public_key = key.public_key();
             let code = pairing_code(&public_key);
@@ -93,18 +98,20 @@ impl Pairing {
                 "name": shown_name(&name),
                 "publicKey": B64.encode(public_key),
             });
-            let r = http
-                .post(url_of(&base, &["devices", "pairings"]))
-                .json(&body)
-                .send()
-                .await
-                .map_err(|_| HubError::Unreachable)?;
-            match r.status().as_u16() {
+            let (status, answer) = net
+                .send(
+                    Method::POST,
+                    &url_of(&base, &["devices", "pairings"]),
+                    &[JSON],
+                    body.to_string().into_bytes(),
+                )
+                .await?;
+            match status {
                 404 | 405 => return Err(HubError::NoPairing),
                 429 => return Err(HubError::Busy),
                 s => check(s)?,
             }
-            let asked: Asked = read(r).await?;
+            let asked: Asked = read(&answer)?;
             if !plain(&asked.id) {
                 return Err(HubError::NotAHub);
             }
@@ -114,8 +121,7 @@ impl Pairing {
                 return Err(HubError::OtherAddress(theirs.origin().ascii_serialization()));
             }
             Ok(Arc::new(Pairing {
-                base,
-                http,
+                net,
                 key,
                 id: asked.id,
                 code,
@@ -131,25 +137,27 @@ impl Pairing {
 
     /// The hub page where the person accepts.
     pub fn page(&self) -> String {
-        format!("{}/devices", self.base.origin().ascii_serialization())
+        format!("{}/devices", self.net.base().origin().ascii_serialization())
     }
 
     pub async fn check(self: Arc<Self>) -> Result<Paired, HubError> {
         on_runtime(async move {
-            let origin = self.base.origin().ascii_serialization();
+            let origin = self.net.base().origin().ascii_serialization();
             let proof = signature(&*self.key, format!("periscope-device-pairing\n{origin}\n{}", self.id))?;
-            let r = self
-                .http
-                .get(url_of(&self.base, &["devices", "pairings", &self.id]))
-                .header("x-periscope-device-proof", proof)
-                .send()
-                .await
-                .map_err(|_| HubError::Unreachable)?;
-            match r.status().as_u16() {
+            let (status, answer) = self
+                .net
+                .send(
+                    Method::GET,
+                    &url_of(self.net.base(), &["devices", "pairings", &self.id]),
+                    &[("x-periscope-device-proof", &proof)],
+                    Vec::new(),
+                )
+                .await?;
+            match status {
                 404 => return Ok(Paired::Gone),
                 s => check(s)?,
             }
-            let status: Status = read(r).await?;
+            let status: Status = read(&answer)?;
             match (status.state.as_str(), status.device_id) {
                 ("waiting", _) => Ok(Paired::Waiting),
                 ("accepted", Some(device)) if plain(&device) => Ok(Paired::Accepted { device }),

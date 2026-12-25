@@ -135,7 +135,7 @@ final class MainView: Box {
             let clock = Date.FormatStyle(date: .omitted, time: .shortened)
             notice.show(
                 icon: "cloud-off", "\(store.hubName) can't be reached",
-                "Your tabs run on your box. This Mac lost the link at \(since.formatted(clock)); if the box is up, the tabs and their agents carry on there.",
+                "Your tabs run on your box. This Mac lost the link at \(since.formatted(clock)); if the box is up, the tabs and their agents carry on there.\(store.tried)",
                 bad: true, retry: "Also trying on its own. Last try \(last.formatted(clock)).")
         case .connecting: notice.show(icon: "server", "Connecting to \(store.hubName)", "Asking the hub for its tabs.")
         default:

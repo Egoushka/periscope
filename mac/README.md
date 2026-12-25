@@ -44,6 +44,16 @@ xcodebuild test -project mac/Periscope.xcodeproj -scheme Periscope -destination 
 
 The `mac` workflow runs the same and keeps the UI test's screenshots.
 
+## Reaching the hub
+
+The app follows this Mac's proxy settings (System Settings, Network, Proxies), also when they are a proxy script (PAC). It asks macOS for the routes to the hub's address for every new connection, so a VPN switched on or off needs no restart. The script sees the hub's origin and no path.
+
+- The routes are tried in the order macOS gives them: SOCKS5 (the proxy resolves the hub's name), an HTTP proxy by `CONNECT`, or direct. Another route is tried only while nothing of a request has been sent. Behind the answer of a proxy script macOS lists a direct way of its own, tried last.
+- TLS runs from the app to the hub on every route, and the certificate must name the hub. A wrong certificate ends the try; no other route is tried after it.
+- No password is given to a proxy: one that asks for it is reported.
+- `http_proxy` and the like are not read. A plain `http` address is this Mac itself and is never proxied.
+- A script gets three seconds. Without its answer the hub is tried directly, and an error says that the settings could not be read.
+
 ## Sign-in
 
 The app never holds a token of the hub. It makes a P-256 key (in the Secure Enclave when the Mac has one), shows a code of fourteen letters made from that key and opens the hub's page `/devices` in your browser. You sign in there as usual and accept only if the code is the same. The app then names the account that accepted it; continue only if it is yours. After that the app signs a fresh challenge for each sign-in, which lasts 15 minutes and stays in memory. Removing the Mac on that page ends it at once. The endpoints are in [`docs/contract.md`](../docs/contract.md), the reasons in [`docs/specs/2026-12-24-device-key.md`](../docs/specs/2026-12-24-device-key.md).
