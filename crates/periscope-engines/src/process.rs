@@ -154,15 +154,19 @@ pub fn group_members(pgid: u32) -> usize {
     rd.flatten()
         .filter(|e| e.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())))
         .filter_map(|e| std::fs::read_to_string(e.path().join("stat")).ok())
-        .filter(|stat| {
-            // "pid (comm) S ppid pgrp ...": comm may hold spaces and parentheses, so split after the last ')'.
-            let Some(after) = stat.rsplit_once(')').map(|(_, r)| r) else { return false };
-            let mut f = after.split_whitespace();
-            let state = f.next();
-            let pgrp = f.nth(1).and_then(|v| v.parse::<u32>().ok());
-            state != Some("Z") && pgrp == Some(pgid)
-        })
+        .filter(|stat| is_live_member(stat, pgid))
         .count()
+}
+
+/// Whether one `/proc/<pid>/stat` line is a process of group `pgid` that still runs. A dead one passes through two states: `Z` until
+/// it is waited for, then `X` for the moment its entry is taken away. Counting `X` made a group that was gone look alive again.
+fn is_live_member(stat: &str, pgid: u32) -> bool {
+    // "pid (comm) S ppid pgrp ...": comm may hold spaces and parentheses, so split after the last ')'.
+    let Some((_, after)) = stat.rsplit_once(')') else { return false };
+    let mut f = after.split_whitespace();
+    let state = f.next();
+    let pgrp = f.nth(1).and_then(|v| v.parse::<u32>().ok());
+    !matches!(state, Some("Z" | "X" | "x")) && pgrp == Some(pgid)
 }
 
 /// Starts Chromium on a port the system picks, with a fresh profile directory, and reads its DevTools endpoint.
@@ -308,6 +312,14 @@ mod tests {
         let e = start_chromium(&o).await.err().expect("must fail");
         assert!(matches!(&e, StartError::Timeout { stderr, .. } if stderr.contains("started")), "{e}");
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0, "the failed start left a profile directory");
+    }
+
+    #[test]
+    fn a_dead_process_is_not_a_live_member_in_either_of_its_last_states() {
+        for (state, live) in [("S", true), ("R", true), ("D", true), ("Z", false), ("X", false), ("x", false)] {
+            assert_eq!(is_live_member(&format!("7 (a) b) {state} 1 42 42 0"), 42), live, "{state}");
+        }
+        assert!(!is_live_member("7 (sh) S 1 43 43 0", 42), "another group");
     }
 
     #[tokio::test]
