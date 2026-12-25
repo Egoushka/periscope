@@ -179,7 +179,12 @@ final class Sidebar: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { RowBack() }
 
-    func tableViewSelectionDidChange(_ notification: Notification) {
+    /// Sent while the mouse button is down. `update` runs in that time too, and would put the old tab back under the click.
+    func tableViewSelectionIsChanging(_ notification: Notification) { pick() }
+
+    func tableViewSelectionDidChange(_ notification: Notification) { pick() }
+
+    private func pick() {
         if shown.indices.contains(table.selectedRow) { store.select(shown[table.selectedRow].id) }
     }
 }

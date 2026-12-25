@@ -301,3 +301,53 @@ final class LatencyTests: XCTestCase {
         XCTAssertNil(DriveBar.measured(s), "an old number")
     }
 }
+
+@MainActor
+final class SidebarClickTests: XCTestCase {
+    /// The hub's list comes in every few seconds, so also between the press and the release of a click.
+    func testAClickSurvivesARefreshWhileTheButtonIsDown() throws {
+        let store = Store(keychain: Keychain(service: "Periscope unit test none"))
+        store.take([session("a"), session("b")])
+        let bar = Sidebar(store: store)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 280, height: 600), styleMask: .titled, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = bar
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        bar.update()
+        bar.layoutSubtreeIfNeeded()
+        func find(_ view: NSView) -> NSTableView? { view as? NSTableView ?? view.subviews.lazy.compactMap(find).first }
+        let table = try XCTUnwrap(find(bar))
+        XCTAssertEqual(table.selectedRow, 0)
+        /// Events go through the app, as real ones do. A press may or may not hold the call until the release.
+        func pump(_ seconds: TimeInterval) {
+            let end = Date(timeIntervalSinceNow: seconds)
+            while let event = NSApp.nextEvent(matching: .any, until: end, inMode: .default, dequeue: true) { NSApp.sendEvent(event) }
+        }
+        pump(0.3)
+
+        let row = table.rect(ofRow: 1)
+        let at = table.convert(NSPoint(x: row.midX, y: row.midY), to: nil)
+        func mouse(_ type: NSEvent.EventType) -> NSEvent {
+            NSEvent.mouseEvent(
+                with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)!
+        }
+        var pressed = -1
+        let release = Timer(timeInterval: 0.3, repeats: false) { _ in
+            MainActor.assumeIsolated {
+                pressed = table.selectedRow
+                bar.update()
+                NSApp.postEvent(mouse(.leftMouseUp), atStart: false)
+            }
+        }
+        RunLoop.main.add(release, forMode: .common)
+        NSApp.postEvent(mouse(.leftMouseDown), atStart: false)
+        pump(1)
+        print("at \(at), under it \(String(describing: bar.hitTest(at))), key \(window.isKeyWindow), row while pressed \(pressed)")
+        XCTAssertEqual(pressed, 1, "the press had marked the row when the list came in")
+        XCTAssertEqual(store.selected, "b")
+        XCTAssertEqual(table.selectedRow, 1)
+    }
+}
