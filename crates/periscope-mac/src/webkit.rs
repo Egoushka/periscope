@@ -68,8 +68,12 @@ async fn addresses(name: &str, port: u16) -> std::io::Result<Vec<IpAddr>> {
 }
 
 /// In tests no name is looked up: one that begins `rebind.` points at this machine, any other at a public address.
+/// One that begins `slow.` takes a while to be answered.
 #[cfg(test)]
 async fn addresses(name: &str, _port: u16) -> std::io::Result<Vec<IpAddr>> {
+    if name.starts_with("slow.") {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     Ok(vec![IpAddr::from(if name.starts_with("rebind.") {
         [127, 0, 0, 1]
     } else {

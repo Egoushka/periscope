@@ -217,6 +217,16 @@ async fn a_name_that_points_at_this_machine_is_refused() {
     assert!(page.snapshot().await.is_err() && page.screenshot_png().await.is_err());
 }
 
+#[tokio::test]
+async fn an_address_still_being_looked_up_when_the_person_takes_the_tab_is_not_the_agents() {
+    let web = Arc::new(Web::default());
+    let page = page(&web).await;
+    let asked = tokio::spawn(web.gate().allows("https://slow.example/".into(), true));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    page.person_drives(true);
+    assert!(!asked.await.unwrap());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_persons_tab_and_an_agents_do_not_share_sign_ins() {
     let tmp = tempfile::tempdir().unwrap();
