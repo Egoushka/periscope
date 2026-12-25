@@ -13,13 +13,23 @@ Layout: `Cargo.toml` | `crates/periscope-driver` (CDP + BiDi client, JS walker, 
 
 ## Sign-in (`/api` and the live WebSocket; `/mcp` is Bearer-only)
 
-Three ways in, tried in this order:
+Ways in, tried in this order:
+0. `Authorization: Bearer psd_...`: a paired device (see Devices below), device tier. It is judged as that and nothing else: an expired or removed one is 401, whatever else the request carries.
 1. `Authorization: Bearer <token>`: owner or agent tier, no Origin check.
-2. Trusted proxy: when `PERISCOPE_PROXY_USER_HEADER`, `PERISCOPE_PROXY_USERS` (comma list) and `PERISCOPE_PROXY_SECRET` are all set, a request carrying the secret in `X-Periscope-Proxy-Secret` and a listed value in the user header is Owner. Without a matching secret the user header is ignored. Any unset = off.
-3. Cookie: `POST /api/login` `{"token": "<owner token>"}` sets `periscope_session` (HttpOnly, SameSite=Strict, Path=/, Secure behind `X-Forwarded-Proto: https`); the agent token cannot log in. Lifetime `PERISCOPE_LOGIN_SECS` (default 28800). `POST /api/logout` ends it; `GET /api/me` returns `{"tier":"owner"|"agent"}` or 401.
+2. Trusted proxy: when `PERISCOPE_PROXY_USER_HEADER`, `PERISCOPE_PROXY_USERS` (comma list) and `PERISCOPE_PROXY_SECRET` are all set, a request carrying the secret in `X-Periscope-Proxy-Secret` and a listed value in the user header is Owner. Without a matching secret the user header is ignored. Any unset = off. `PERISCOPE_PROXY_OWNER` may name one of those users as the hub's own person, the one the owner token and the cookie sign in; a Mac paired from that sign-in then sees that person's tabs.
+3. Cookie: `POST /api/login` `{"token": "<owner token>"}` sets `periscope_session` (HttpOnly, SameSite=Strict, Path=/, Secure behind `X-Forwarded-Proto: https`); the agent token cannot log in. Lifetime `PERISCOPE_LOGIN_SECS` (default 28800). `POST /api/logout` ends it; `GET /api/me` returns `{"tier":"owner"|"agent"|"device","person","role"}` or 401.
 
 Proxy and cookie callers are always Owner, and every non-GET request and WebSocket upgrade from them must carry an `Origin` whose host equals `Host` (or the host of `PERISCOPE_PUBLIC_URL` when set), else 403.
 - A live socket opened with a cookie sign-in closes when that sign-in ends (logout or expiry); input after that is dropped.
+
+### Devices
+
+A Mac signs in with a key of its own, not with a token. The private half stays on the Mac (in its Secure Enclave when it has one); the hub keeps the public half, the device's name and its person in `devices.json` under `PERISCOPE_DATA_DIR`, and no secret.
+
+- Without a sign-in: `POST /api/devices/pairings` `{name, publicKey, code}` -> `{id, origin}` (P-256 point in base64; a code of eight letters from `BCDFGHJKLMNPQRSTVWXZ` that the app makes and shows; at most 5 waiting, at most 10 asked a minute, each gone after 5 minutes). `GET /api/devices/pairings/{id}` with the key's signature of `periscope-device-pairing\n<origin>\n<id>` in `X-Periscope-Device-Proof` -> `waiting` or `accepted` with `deviceId`. `POST /api/devices/{id}/challenge` -> `{challenge}`, good once and for 60 seconds. `POST /api/devices/{id}/signin` `{challenge, signature}` -> `{token, expiresIn}`; the signature covers `periscope-device-signin\n<origin>\n<id>\n<challenge>`, and the token is good for 15 minutes and held in memory only.
+- A person, from a proxy or cookie sign-in (never a token): `GET /api/devices`, `GET /api/devices/pairings`, `POST /api/devices/pairings/{id}/accept`, `DELETE /api/devices/{id}`. The page is `/devices`. Removing a device ends its sign-ins and closes its live sockets at once.
+- `<origin>` is that of `PERISCOPE_PUBLIC_URL`, or of a loopback `Host` when it is unset. With neither there is no pairing (503).
+- The device tier may call `GET /api/me`, `GET /api/sessions`, `GET /api/sessions/{id}/live`, `POST /api/sessions/{id}/takeover` and `handback`, for its person's sessions. Every other route and `/mcp` refuse it.
 
 ## REST + WS (UI and tests)
 - `GET /healthz` -> 200 `ok` ; `GET /api/stats` -> `{rssMb}` (control-plane process RSS) ; `GET /api/engines` `[{name, tier:"fetch"|"light"|"full", protocol, configured, available, reason?, footprintMb|null}]`: `available` is true only when the engine answered the control plane just now; otherwise `reason` says why in fixed words (no address). A session that `auto` opened on the fetch tier because browser engines refused carries `degraded` (the same words), and `session_open` prints it as a warning; so does a session whose lists refused part of its profile (see Session proxy)

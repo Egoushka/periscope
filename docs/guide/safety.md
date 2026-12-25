@@ -31,6 +31,8 @@ After a hand-off for a sensitive reason, or a take-over the agent did not ask fo
 
 A session belongs to the person who opened it. Everyone else, an Admin included, gets "not found". The agent token reaches only sessions opened with an agent token. The live view, the REST screenshot, take over, hand back and profiles are owner-only.
 
+A paired Mac watches, takes over and hands back its person's tabs with a key that never leaves it, and nothing else. Its person removes it on the `/devices` page, which ends its sign-ins and live views at once.
+
 ## What is logged
 
 The audit trail records the tool, a short summary and the outcome. Typed text is logged as a length only. `select` never logs the chosen value. URLs in the log are cut to scheme, host, port and path.

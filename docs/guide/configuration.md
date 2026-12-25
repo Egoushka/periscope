@@ -42,6 +42,7 @@ periscope is configured only through environment variables. The control plane re
 | `PERISCOPE_PROXY_USERS` | unset | Comma list of the user names allowed to sign in through the proxy. |
 | `PERISCOPE_PROXY_SECRET` | unset | Secret the proxy sends in `X-Periscope-Proxy-Secret`. Secret. |
 | `PERISCOPE_ADMINS` | unset | Comma list of proxy users who are Admins; the others are Members. |
+| `PERISCOPE_PROXY_OWNER` | unset | The one proxy user who is the hub's own person: the same tabs and profiles as the owner token. A name that is not in `PERISCOPE_PROXY_USERS` is ignored. |
 
 Trusted-proxy sign-in is on only when all three `PERISCOPE_PROXY_*` variables are set.
 
@@ -122,10 +123,21 @@ It exits 0 when `GET /healthz` on `PERISCOPE_LISTEN` answers 200, and 1 otherwis
 
 ## Sign in behind a proxy
 
-periscope accepts three ways in, tried in this order ([docs/contract.md](../../docs/contract.md), section "Sign-in"):
+periscope accepts these ways in, tried in this order ([docs/contract.md](../../docs/contract.md), section "Sign-in"):
 
 1. `Authorization: Bearer <token>`: owner or agent tier.
 2. A trusted proxy that sends `X-Periscope-Proxy-Secret` and a listed user in the user header. That person is the Owner tier.
 3. A cookie, from `POST /api/login` with `{"token": "<owner token>"}`. The agent token cannot sign in.
 
+A paired Mac is a fourth: a short sign-in of its own (`Authorization: Bearer psd_...`), described in the contract under "Devices".
+
 Requests that arrive by the proxy or the cookie must carry an `Origin` whose host equals `Host` on every non-GET request and WebSocket upgrade, or they get 403. Behind a proxy that rewrites `Host`, set `PERISCOPE_PUBLIC_URL` so its host is used instead. The cookie is marked `Secure` when the proxy sends `X-Forwarded-Proto: https`.
+
+### Pairing a Mac behind a proxy
+
+Set `PERISCOPE_PUBLIC_URL` to the address the Mac app will be given. The proxy then has two jobs:
+
+- For the person's browser: sign them in and pass the identity headers above. Pairing and removing a Mac need a proxy or cookie sign-in, so a proxy that adds a token in `Authorization` to every request cannot do it.
+- For the app, which has no browser sign-in: pass through, unchanged and without a sign-in of its own, `POST /api/devices/pairings`, `GET /api/devices/pairings/{id}`, `POST /api/devices/{id}/challenge`, `POST /api/devices/{id}/signin`, and every request whose `Authorization` starts with `Bearer psd_`. It must add no token and no identity header there.
+
+The routes without a sign-in are limited for the hub as a whole, not for each caller: whoever reaches them can fill the five waiting places. Open them on your private network only.

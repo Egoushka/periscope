@@ -1,6 +1,6 @@
 # A key for each device instead of the owner token
 
-Status: plan for the next slice of the Mac app. The app does not go on the owner's Mac before it is in. It closes finding M3 of [the review of the app](../audits/2026-12-24-mac-app-skeleton.md) and section 4.4 of [the two products spec](2026-12-13-two-products.md).
+Status: built. What the hub does is in [the contract](../contract.md) under "Devices". The app does not go on the owner's Mac before it is in. It closes finding M3 of [the review of the app](../audits/2026-12-24-mac-app-skeleton.md) and section 4.4 of [the two products spec](2026-12-13-two-products.md).
 
 ## Now
 
