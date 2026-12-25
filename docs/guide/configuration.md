@@ -97,7 +97,7 @@ Set on each engine container (`periscope-engined`).
 |---|---|---|
 | 8080 | control plane | UI, `/api/*`, `/mcp`, `/healthz`. Not published by compose. |
 | 9222 | each engine | CDP (chromium, moli, lightpanda) or WebDriver BiDi (firefox). Needs the engine token. |
-| 9223 | each engine | `GET /stats` returns `{rssBytes, limitBytes}`; `GET /healthz` is 200 while the engine runs. |
+| 9223 | each engine | `GET /stats` returns `{rssBytes, usedBytes, limitBytes}`; `GET /healthz` is 200 while the engine runs. |
 | 9224 | inside an engine container | The engine itself, on `127.0.0.1`. |
 | 9225 | inside an engine container | The exit proxy, on `127.0.0.1`. |
 

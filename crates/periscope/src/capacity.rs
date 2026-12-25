@@ -35,13 +35,18 @@ pub fn free_memory(
     }
 }
 
-/// Cost of one more context: the measured mean, else the engine's current RSS spread over contexts plus the new one.
+/// Cost of one more context: the measured mean, else the engine's current memory spread over contexts plus the new one.
+/// With no context and no measurement the memory is the browser's own and says nothing about a context: unknown, so the
+/// first session opens and gives the measurement. Else a fresh engine above half its limit would refuse for ever.
 pub fn estimate_cost(
     measured: Option<u64>,
     engine_rss: Option<u64>,
     contexts: usize,
 ) -> Option<u64> {
-    measured.or_else(|| engine_rss.map(|r| r / (contexts as u64 + 1)))
+    measured.or_else(|| match contexts {
+        0 => None,
+        n => engine_rss.map(|r| r / (n as u64 + 1)),
+    })
 }
 
 pub fn decide(free: Option<u64>, cost: Option<u64>, candidates: &[Candidate]) -> Decision {
@@ -147,5 +152,20 @@ mod tests {
         assert_eq!(estimate_cost(Some(5), Some(100), 3), Some(5));
         assert_eq!(estimate_cost(None, Some(100), 3), Some(25));
         assert_eq!(estimate_cost(None, None, 3), None);
+        assert_eq!(estimate_cost(Some(5), Some(100), 0), Some(5));
+    }
+
+    #[test]
+    fn a_fresh_engine_above_half_its_limit_opens_its_first_session() {
+        // Firefox on 2026-12-25: 903 MB of a 1024 MB limit, nothing open, nothing measured.
+        let free = free_memory(Some(1024 * M), Some(903 * M), None);
+        assert_eq!(
+            decide(free, estimate_cost(None, Some(903 * M), 0), &[]),
+            Decision::Admit
+        );
+        assert!(matches!(
+            decide(free, estimate_cost(None, Some(903 * M), 1), &[]),
+            Decision::Refuse(_)
+        ));
     }
 }

@@ -128,7 +128,7 @@ Five engines are supported: `fetch` (text only, built in), `moli`, `lightpanda`,
 
 ## Status
 
-Preview, version 0.1.2 (workspace version in [Cargo.toml](Cargo.toml), 2026-12-25). The control plane and driver have automated tests in CI; real-engine end-to-end tests run in CI against the four browser engines. See [docs/guide/index.md](docs/guide/index.md) for current scope notes.
+Preview, version 0.1.3 (workspace version in [Cargo.toml](Cargo.toml), 2026-12-25). The control plane and driver have automated tests in CI; real-engine end-to-end tests run in CI against the four browser engines. See [docs/guide/index.md](docs/guide/index.md) for current scope notes.
 
 ## Help and feedback
 

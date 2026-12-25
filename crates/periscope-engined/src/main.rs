@@ -70,10 +70,11 @@ async fn control(
         }
         (&Method::GET, "/stats") => {
             let rss = pid.borrow().map(|p| stats::tree_rss(Path::new("/proc"), p)).unwrap_or(0);
+            let used = stats::cgroup_used(Path::new("/sys/fs/cgroup")).map(|u| u.to_string()).unwrap_or("null".into());
             let limit = stats::cgroup_limit().map(|l| l.to_string()).unwrap_or("null".into());
             let refused = egress.as_ref().map(|e| e.refused()).unwrap_or(0);
             let on = egress.is_some();
-            json(StatusCode::OK, format!(r#"{{"rssBytes":{rss},"limitBytes":{limit},"egress":{on},"egressRefused":{refused}}}"#))
+            json(StatusCode::OK, format!(r#"{{"rssBytes":{rss},"usedBytes":{used},"limitBytes":{limit},"egress":{on},"egressRefused":{refused}}}"#))
         }
         (&Method::GET, "/healthz") => {
             let up = pid.borrow().is_some() && TcpStream::connect(("127.0.0.1", engine::ENGINE_PORT)).await.is_ok();

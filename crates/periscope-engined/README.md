@@ -6,7 +6,8 @@ PID 1 of an engine container. `ENGINE=chromium|firefox|moli|lightpanda`; `ENGINE
 - Spawns the engine on 127.0.0.1:9224, restarts it 500 ms after every exit, forwards SIGTERM, reaps orphans.
 - `0.0.0.0:9222` proxies to the engine: Host is rewritten to `localhost:9224`; URLs in `/json*` responses are
   rewritten to the Host the client used; WebSocket upgrades are tunnelled.
-- `0.0.0.0:9223`: `GET /stats` returns `{rssBytes, limitBytes}` (engine process tree from /proc; cgroup v2
+- `0.0.0.0:9223`: `GET /stats` returns `{rssBytes, usedBytes, limitBytes}` (engine process tree from /proc; the cgroup's memory without
+  inactive file cache, null without a limit; cgroup v2
   `memory.max`, null when `max` or absent); `GET /healthz` is 200 only while the engine runs and 9224 accepts TCP.
 
 ## Engine commands and what was verified
