@@ -26,7 +26,17 @@ final class Store {
     /// Whose account the hub says this Mac joined, while the person has not confirmed it.
     private(set) var account: String?
     private var accepted: (hub: Hub, signIn: SignIn)?
-    private(set) var tabs: [HubSession] = []
+    private var hubTabs: [HubSession] = []
+    /// This Mac's own tabs, and the steps an agent waits for a yes on.
+    private(set) var local: [LocalTab] = []
+    private(set) var questions: [LocalQuestion] = []
+    /// The app's own control plane; nil when it could not start.
+    private(set) var control: LocalControl?
+    /// The page's own title, for a tab no agent named.
+    private var titles: (String) -> String? = { _ in nil }
+    /// The titles last drawn: a page names itself after the list has its address.
+    private var named: [String] = []
+    private var localPoll: Task<Void, Never>?
     private(set) var selected: String? {
         didSet {
             guard selected != oldValue else { return }
@@ -66,8 +76,12 @@ final class Store {
     }
 
     var hubName: String { hub?.name() ?? "" }
+    /// The hub's tabs, then this Mac's own.
+    var tabs: [HubSession] { hubTabs + local.map(shown) }
     var tab: HubSession? { tabs.first { $0.id == selected } }
-    var takesInput: Bool { tab?.yours == true && attended == selected && !isOffline }
+    func local(_ id: String?) -> LocalTab? { local.first { $0.tab.id == id } }
+    /// A tab of this Mac's needs no click to attend it: its view takes keys only once it is clicked.
+    var takesInput: Bool { tab?.yours == true && (local(selected) != nil || (attended == selected && !isOffline)) }
     var agents: Int { tabs.filter { !$0.yours && $0.state == .agent }.count }
     var isOffline: Bool { if case .offline = phase { true } else { false } }
 
@@ -198,7 +212,92 @@ final class Store {
         changed()
     }
 
-    func stop() { poll?.cancel() }
+    func stop() {
+        poll?.cancel()
+        localPoll?.cancel()
+    }
+
+    // MARK: This Mac's own tabs
+
+    func attach(_ control: LocalControl, titles: @escaping (String) -> String?) {
+        self.control = control
+        self.titles = titles
+        localPoll = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.refreshLocal()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+        changed()
+    }
+
+    private func shown(_ own: LocalTab) -> HubSession {
+        var tab = own.tab
+        if tab.purpose.isEmpty { tab.purpose = titles(own.view) ?? tab.host }
+        if tab.purpose.isEmpty { tab.purpose = "New tab" }
+        return tab
+    }
+
+    func refreshLocal() async {
+        guard let control else { return }
+        let now = await control.tabs()
+        let asked = control.questions()
+        guard !Task.isCancelled else { return }
+        let names = now.map { titles($0.view) ?? "" }
+        let changes = now != local || asked != questions || names != named
+        local = now
+        questions = asked
+        named = names
+        if tab == nil, selected != nil { selected = tabs.first?.id }
+        if changes { changed() }
+    }
+
+    /// Returns what went wrong.
+    func open(_ address: String) async -> String? {
+        guard let control else { return "This Mac's tabs are not available." }
+        do {
+            let opened = try await control.openTab(url: address)
+            await refreshLocal()
+            select(opened.tab.id)
+            return nil
+        } catch { return Self.words(error) }
+    }
+
+    func share(_ id: String, _ shared: Bool) async -> String? {
+        await act { try await $0.setShared(id: id, shared: shared) }
+    }
+
+    func close(_ id: String) async -> String? {
+        await act { try await $0.closeTab(id: id) }
+    }
+
+    func stopAgents(_ stop: Bool) async -> String? {
+        await act { if stop { try await $0.stopAgents() } else { try $0.releaseAgents() } }
+    }
+
+    func answer(_ question: String, allow: Bool) async {
+        _ = control?.answer(id: question, allow: allow)
+        await refreshLocal()
+    }
+
+    private func act(_ call: (LocalControl) async throws -> Void) async -> String? {
+        guard let control else { return nil }
+        do {
+            try await call(control)
+            await refreshLocal()
+            return nil
+        } catch {
+            await refreshLocal()
+            return Self.words(error)
+        }
+    }
+
+    /// Shows the sign-in page while tabs of this Mac's are open.
+    func deselect() {
+        guard hub == nil else { return }
+        selected = nil
+        changed()
+    }
 
     func select(_ id: String) {
         guard selected != id, tabs.contains(where: { $0.id == id }) else { return }
@@ -231,12 +330,12 @@ final class Store {
     }
 
     private func place() {
-        if let heard, let i = tabs.firstIndex(where: { $0.id == selected }) { tabs[i].address = heard }
+        if let heard, let i = hubTabs.firstIndex(where: { $0.id == selected }) { hubTabs[i].address = heard }
     }
 
     func take(_ list: [HubSession]) {
-        tabs = list
-        if tab == nil { selected = list.first?.id }
+        hubTabs = list
+        if tab == nil { selected = tabs.first?.id }
         if tab?.yours != true { attended = nil }
         place()
         phase = .online
@@ -272,6 +371,9 @@ final class Store {
 
     /// Returns what went wrong, for the bar under the page.
     func drive(_ mine: Bool) async -> String? {
+        if let own = local(selected) {
+            return await act { if mine { try await $0.takeOver(id: own.tab.id) } else { try await $0.handBack(id: own.tab.id) } }
+        }
         guard let hub, let id = selected, !changing else { return nil }
         changing = true
         turns += 1
@@ -283,7 +385,7 @@ final class Store {
         }
         do {
             let now = mine ? try await hub.takeOver(id: id) : try await hub.handBack(id: id)
-            if let i = tabs.firstIndex(where: { $0.id == id }) { tabs[i] = now }
+            if let i = hubTabs.firstIndex(where: { $0.id == id }) { hubTabs[i] = now }
             if selected == id { attended = mine && now.yours ? id : nil }
             place()
             return nil
@@ -296,8 +398,8 @@ final class Store {
         poll?.cancel()
         hub = nil
         verified = nil
-        tabs = []
-        selected = nil
+        hubTabs = []
+        if local(selected) == nil { selected = nil }
         phase = .signedOut
     }
 

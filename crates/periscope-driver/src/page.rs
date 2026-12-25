@@ -21,7 +21,7 @@ pub use frames::{FrameLookup, FrameRef};
 
 // derive: the depth the walker reads frames to.
 // An element named after a member takes its place on a document or a form, so both are read through the interfaces.
-const FRAMES_JS: &str = "(() => { const out = []; \
+pub const FRAMES_JS: &str = "(() => { const out = []; \
 const shadow = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot').get; \
 const all = (r) => (Object.prototype.toString.call(r) === '[object ShadowRoot]' ? DocumentFragment : Document).prototype.querySelectorAll.call(r, '*'); \
 const look = (root, depth) => { if (!root || depth > 4) return; for (const el of all(root)) { \
@@ -32,7 +32,7 @@ const s = shadow.call(el); if (s) look(s, depth); } }; look(document, 0); return
 /// Names of the files chosen in any file input, hidden ones too, through open shadow roots and same-origin frames.
 /// Frames nested too deep to look into are reported as one unnamed file, so the step is asked about.
 /// derive: 50 names of 200 characters are more than the person's card holds; the rest is counted.
-const FILES_JS: &str = "(() => { const out = []; \
+pub const FILES_JS: &str = "(() => { const out = []; \
 const shadow = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot').get; \
 const all = (r) => (Object.prototype.toString.call(r) === '[object ShadowRoot]' ? DocumentFragment : Document).prototype.querySelectorAll.call(r, '*'); \
 const look = (root, depth) => { if (!root) return; \
@@ -44,7 +44,7 @@ if (el.localName === 'iframe' || el.localName === 'frame') { try { look(el.conte
 if (out.length > 50) names.push('(and ' + (out.length - 50) + ' more files)'); return names; })()";
 
 /// What makes an agent's click safe to send as engine input (js/guard.js).
-const GUARD_JS: &str = include_str!("../js/guard.js");
+pub const GUARD_JS: &str = include_str!("../js/guard.js");
 const GUARD_WORLD: &str = "periscope-guard";
 const CLICKED: &str = "__periscopeClicked";
 // derive: the report is sent before the engine answers the release and only has to cross another pipe; two seconds is
@@ -1271,12 +1271,17 @@ fn known(r: Value, reference: &str) -> Result<Value> {
 const SCRIPT_FAILED: &str = "the page script failed";
 
 /// Reduces script exception text to the codes our own script throws. Anything else may be page-authored.
-fn known_script_error(msg: &str, requested_ref: &str) -> Error {
+pub fn known_script_error(msg: &str, requested_ref: &str) -> Error {
     if msg.contains("ELEMENT_NOT_FOUND") {
         return Error::ElementNotFound(requested_ref.to_string());
     }
     if msg.contains("PAGE_CHANGED") {
         return Error::PageChanged(requested_ref.to_string());
+    }
+    if msg.contains("NO_ENGINE_INPUT") {
+        return Error::Unsupported(format!(
+            "{requested_ref} cannot be acted on with the engine's own input: it is covered, disabled, not editable or opens a list or picker of the browser's own. Ask the person to do this step."
+        ));
     }
     if msg.contains("NO_FOCUSED_FIELD") {
         return Error::Script("NO_FOCUSED_FIELD".to_string());

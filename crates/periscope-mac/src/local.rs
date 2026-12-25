@@ -1,21 +1,29 @@
 use std::collections::HashMap;
-use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use axum::extract::{Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::serve::Listener;
 use periscope::adapter::{Connector, DriverConnector};
 use periscope::auth::Auth;
 use periscope::manager::Manager;
 use periscope::profiles::ProfileStore;
-use periscope::registry::{CostBook, Registry};
+use periscope::registry::{CostBook, Engine, Registry};
 use periscope::routes::{AppState, router};
 use rand::TryRng;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 
+use crate::webkit::{WebHost, WebKit};
 use crate::{on_runtime, runtime};
+
+/// Where an agent on this Mac reads the token it shows on the socket, beside the socket.
+const AGENT_TOKEN: &str = "agent.token";
 
 /// `sun_path` on macOS, with its closing zero.
 const SOCKET_PATH_MAX: usize = 103;
@@ -31,6 +39,8 @@ pub enum LocalError {
     PathTooLong(String),
     #[error("The control plane could not start: {0}")]
     Io(#[from] io::Error),
+    #[error("{0}")]
+    Refused(String),
 }
 
 /// The control plane inside the app, on `<dir>/control.sock` and no TCP port.
@@ -40,7 +50,7 @@ pub struct LocalControl {
     /// The app's own token for the socket: made at each start, never written down.
     owner: String,
     stop: watch::Sender<bool>,
-    manager: Arc<Manager>,
+    pub(crate) manager: Arc<Manager>,
 }
 
 #[uniffi::export]
@@ -56,6 +66,16 @@ impl LocalControl {
         .await
     }
 
+    /// The control plane with the app's own web views as its one engine, `webkit`.
+    #[uniffi::constructor]
+    pub async fn start_with_tabs(dir: String, host: Arc<dyn WebHost>) -> Result<Arc<Self>, LocalError> {
+        on_runtime(async move {
+            let registry = Arc::new(Registry::hosted(Engine::Webkit));
+            Self::with_connector(Path::new(&dir), registry, Arc::new(WebKit(host))).await
+        })
+        .await
+    }
+
     pub fn socket_path(&self) -> String {
         self.socket.display().to_string()
     }
@@ -66,6 +86,7 @@ impl LocalControl {
             let _ = self.stop.send(true);
             self.manager.shutdown().await;
             let _ = std::fs::remove_file(&self.socket);
+            let _ = std::fs::remove_file(self.socket.with_file_name(AGENT_TOKEN));
         })
         .await
     }
@@ -84,6 +105,8 @@ impl LocalControl {
         }
         private_dir(dir)?;
         let listener = bind(&socket).await?;
+        // The person's tabs stay until they close them; only a server ends what sits idle.
+        let hosted = registry.configured(Engine::Webkit);
         let manager = Arc::new(Manager::new(
             registry,
             connector,
@@ -91,19 +114,22 @@ impl LocalControl {
             CostBook::load(dir),
             dir.to_path_buf(),
         ));
-        manager.spawn_sweeper();
-        let mut token = [0u8; 32];
-        rand::rngs::SysRng.try_fill_bytes(&mut token).expect("the system has randomness");
-        let owner: String = token.iter().map(|b| format!("{b:02x}")).collect();
+        if !hosted {
+            manager.spawn_sweeper();
+        }
+        let (owner, agent) = (token(), token());
+        write_private(&dir.join(AGENT_TOKEN), &agent)?;
         let state = AppState {
             manager: manager.clone(),
-            auth: Arc::new(Auth::new(Some(owner.clone()), None).with_data_dir(dir)),
+            // An agent's token may open sessions that act and is for /mcp only.
+            auth: Arc::new(Auth::new(Some(owner.clone()), None).with_act(Some(agent)).with_data_dir(dir)),
             // The app is the window; the web UI is not served here.
             wwwroot: dir.join("no-web-ui"),
         };
         let (stop, mut stopped) = watch::channel(false);
+        let app = router(state).layer(middleware::from_fn_with_state(Arc::<str>::from(owner.as_str()), mcp_or_owner));
         runtime().spawn(async move {
-            let _ = axum::serve(listener, router(state))
+            let _ = axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
                     let _ = stopped.wait_for(|s| *s).await;
                 })
@@ -120,6 +146,38 @@ impl LocalControl {
     pub fn owner_token(&self) -> &str {
         &self.owner
     }
+}
+
+fn token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rngs::SysRng.try_fill_bytes(&mut bytes).expect("the system has randomness");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?.write_all(text.as_bytes())
+}
+
+/// The socket serves agents at `/mcp` and nothing else to anyone but the app: no other route of a server, the ones
+/// that need no token included, is reachable without the app's own.
+async fn mcp_or_owner(State(owner): State<Arc<str>>, req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let open = path == "/healthz" || path == "/mcp" || path.starts_with("/mcp/");
+    let shown = req.headers().get(header::AUTHORIZATION).and_then(|h| h.to_str().ok()).and_then(|h| h.strip_prefix("Bearer "));
+    if open || shown.is_some_and(|t| same(t, &owner)) {
+        next.run(req).await
+    } else {
+        (StatusCode::UNAUTHORIZED, "this socket serves /mcp").into_response()
+    }
+}
+
+/// Compared without stopping at the first difference.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
 
 fn uid() -> io::Result<u32> {

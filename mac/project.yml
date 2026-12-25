@@ -27,6 +27,9 @@ targets:
         CFBundleDisplayName: Periscope
         LSApplicationCategoryType: public.app-category.productivity
         NSHighResolutionCapable: true
+        # The system then lets plain http through to localhost, unqualified and .local names and IP addresses, public ones
+        # included, for the whole app; any other name needs https. It gives an agent nothing: the network rules decide that.
+        NSAppTransportSecurity: { NSAllowsLocalNetworking: true }
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.egoushka.periscope

@@ -1,14 +1,29 @@
 # Periscope for Mac
 
-A Mac window onto the tabs that run on your hub: you see a tab live, take it over with mouse, keyboard and scrolling, and hand it back to the agent.
+A Mac window onto the tabs that run on your hub, and onto tabs that run on the Mac itself: you see a tab live, take it over, and hand it back to the agent.
 Design: `docs/specs/2026-12-13-two-products.md`, section 4 (this is slice B-a).
 
 ## Parts
 
-- `App/`: the window (Swift, AppKit). `TabContent` is the seam between the window and a tab. `HubTabView` shows a tab on a hub; a tab that runs on this Mac (WebKit, slice B-b) is its second implementation.
-- `../crates/periscope-mac`: the hub client, and the control plane inside the app on `~/Library/Application Support/Periscope/control/control.sock`. Only your user can open the socket, and there is no TCP port. `LocalControl::with_connector` takes the Mac's own page driver in B-b; until then the socket answers, but has no engine to open a tab with.
+- `App/`: the window (Swift, AppKit). `TabContent` is the seam between the window and a tab. `HubTabView` shows a tab on a hub, `WebTabView` a tab that runs on this Mac.
+- `../crates/periscope-mac`: the hub client, and the control plane inside the app on `~/Library/Application Support/Periscope/control/control.sock`. Only your user can open the socket, and there is no TCP port. Its one engine is `webkit`, the tabs of this app.
 - `../crates/periscope-core`: the wire types that the hub and the app share.
 - `Generated/`: the Rust library and its Swift binding (UniFFI), made by `scripts/rust.sh`.
+
+## Tabs on this Mac
+
+A local tab is a web view of this app. An agent reaches it over the app's socket: it opens tabs of its own, or works in one you share with it.
+
+- Your tabs and the agents' tabs keep their sign-ins in two separate website data stores. Neither has anything of the hub's.
+- A tab you open is private: an agent learns that it exists and nothing more. Shared, it lets the agent act with your sign-in on the site it is at, and it stays on that site.
+- While you hold a tab, nothing of an agent's reaches it. What the tab showed meanwhile stays yours: it is neither read to an agent nor gone back to.
+- While an agent drives, every navigation, a frame's or a redirect's included, passes the hub's network rules, and a name must resolve to public addresses only. `PERISCOPE_ALLOW_PRIVATE_HOSTS` names exceptions. A name that only a proxy can resolve is refused.
+
+Not checked yet:
+
+- The web view resolves a name again for itself, so a name whose answer changes between the check and the load (DNS rebinding) is not caught.
+- What a page loads or calls on its own (images, scripts, `fetch`, WebSockets) is not checked, so a page an agent visits can reach the addresses it could reach in any browser. Closing this and the point above needs a resolving proxy in front of the agents' store, which needs a TCP listener the app does not have.
+- In a frame sandboxed without scripts the app's event handlers do not run either. A press is not sent into one the page shows openly, but one inside a closed shadow root or a frame of another origin is not seen.
 
 ## Build
 

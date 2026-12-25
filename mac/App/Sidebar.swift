@@ -1,6 +1,6 @@
 import AppKit
 
-/// Address on top, then the hub's tabs. A row says who drives with a ring on the site mark and a line in words.
+/// Address on top, then the tabs. A row says who drives with a ring on the site mark and a line in words.
 final class Sidebar: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private let store: Store
     private let pill = Box(fill: Palette.winWell, radius: 10)
@@ -14,6 +14,12 @@ final class Sidebar: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private let footer = Chip(icon: "bot", id: "hub-state")
     private var shown: [HubSession] = []
     private var shownOffline = false
+    private var shownPrivate: Set<String> = []
+    private var shownCanOpen = false
+    var newTab: () -> Void = {}
+    /// What a command from a row's menu could not do.
+    var failed: (String?) -> Void = { _ in }
+    var toggleShared: (String) -> Void = { _ in }
     private var pillHeight: NSLayoutConstraint!
     /// The pill's width inside its margins.
     private static let lineWidth: CGFloat = 280 - 12 - 4 - 12 - 8
@@ -53,6 +59,8 @@ final class Sidebar: NSView, NSTableViewDataSource, NSTableViewDelegate {
         table.delegate = self
         table.setAccessibilityIdentifier("tabs")
         table.setAccessibilityLabel("Tabs")
+        table.menu = NSMenu()
+        table.menu?.delegate = self
         let scroll = NSScrollView()
         scroll.documentView = table
         scroll.drawsBackground = false
@@ -99,40 +107,50 @@ final class Sidebar: NSView, NSTableViewDataSource, NSTableViewDelegate {
     func update() {
         let signedIn = store.hub != nil
         let offline = store.isOffline
-        pill.isHidden = !signedIn
+        let own = store.local(store.selected)
+        pill.isHidden = !signedIn && own == nil
         headerRow.isHidden = !signedIn
         header.stringValue = store.hubName
         place.show(
             store.hubName, icon: offline ? "cloud-off" : "server", ink: offline ? Palette.bad11 : Palette.winText,
             fill: offline ? Palette.bad3 : Palette.winSel)
         // Out of reach, nobody knows where the page is now.
-        show(offline ? nil : store.tab?.address)
+        show(offline && own == nil ? nil : store.tab?.address, onThisMac: own != nil)
         if offline {
             footer.show("Offline", icon: "cloud-off", ink: Palette.bad11, fill: Palette.bad3)
         } else {
             footer.show("\(store.agents)", icon: "bot", ink: Palette.agent11, fill: Palette.agent3)
             footer.toolTip = "Agents working now"
         }
-        footer.isHidden = !signedIn || (!offline && store.agents == 0)
+        footer.isHidden = !offline && store.agents == 0
 
-        if shown.map(\.id) != store.tabs.map(\.id) {
-            shown = store.tabs
-            shownOffline = offline
+        let hidden = Set(store.local.filter { !$0.shared }.map(\.tab.id))
+        let canOpen = store.control != nil
+        if shown.map(\.id) != store.tabs.map(\.id) || shownCanOpen != canOpen {
+            (shown, shownOffline, shownPrivate, shownCanOpen) = (store.tabs, offline, hidden, canOpen)
             table.reloadData()
-        } else if shown != store.tabs || shownOffline != offline {
-            shown = store.tabs
-            shownOffline = offline
-            for (i, tab) in shown.enumerated() {
-                (table.view(atColumn: 0, row: i, makeIfNecessary: false) as? TabRow)?.show(tab, offline: offline)
+        } else if shown != store.tabs || shownOffline != offline || shownPrivate != hidden {
+            (shown, shownOffline, shownPrivate) = (store.tabs, offline, hidden)
+            for i in shown.indices {
+                if let row = table.view(atColumn: 0, row: i, makeIfNecessary: false) as? TabRow { fill(row, i) }
             }
         }
-        let row = shown.firstIndex { $0.id == store.selected }
-        if let row, table.selectedRow != row { table.selectRowIndexes([row], byExtendingSelection: false) }
+        if let row = shown.firstIndex(where: { $0.id == store.selected }) {
+            if table.selectedRow != row { table.selectRowIndexes([row], byExtendingSelection: false) }
+        } else if table.selectedRow >= 0 {
+            table.deselectAll(nil)
+        }
+    }
+
+    private func fill(_ row: TabRow, _ i: Int) {
+        let tab = shown[i]
+        let own = store.local(tab.id) != nil
+        row.show(tab, offline: shownOffline && !own, onThisMac: own, privately: shownPrivate.contains(tab.id))
     }
 
     /// The registrable domain is always there in full: first the front of the host goes, then the hub's name, which the
     /// header repeats, and at last the pill grows.
-    private func show(_ address: Address?) {
+    private func show(_ address: Address?, onThisMac: Bool) {
         let address = address ?? Address(scheme: "", sub: "", site: "", path: "")
         let whole = address.sub + address.site
         scheme.stringValue = address.scheme
@@ -151,7 +169,7 @@ final class Sidebar: NSView, NSTableViewDataSource, NSTableViewDelegate {
                 return host.intrinsicContentSize.width <= room
             }
         }
-        let beside = fit(room - place.fittingSize.width - 12)
+        let beside = onThisMac ? nil : fit(room - place.fittingSize.width - 12)
         place.isHidden = beside == nil
         if let text = beside ?? fit(room) {
             host.stringValue = text
@@ -165,15 +183,27 @@ final class Sidebar: NSView, NSTableViewDataSource, NSTableViewDelegate {
             pillHeight.constant = host.intrinsicContentSize.height + 20
         }
         path.string = address.path
-        path.isHidden = host.stringValue != whole || place.isHidden
+        path.isHidden = host.stringValue != whole || (place.isHidden && !onThisMac)
     }
 
-    func numberOfRows(in tableView: NSTableView) -> Int { shown.count }
+    /// The tabs, then the row that opens one.
+    func numberOfRows(in tableView: NSTableView) -> Int { shown.count + (shownCanOpen ? 1 : 0) }
+
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { shown.indices.contains(row) }
 
     func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
+        guard shown.indices.contains(row) else {
+            let holder = NSView()
+            let button = Button("New tab", icon: "plus", look: .plain, id: "new-tab")
+            button.act = { [weak self] in self?.newTab() }
+            holder.add(button) {
+                [$0.leadingAnchor.constraint(equalTo: holder.leadingAnchor, constant: 8), $0.centerYAnchor.constraint(equalTo: holder.centerYAnchor)]
+            }
+            return holder
+        }
         let id = NSUserInterfaceItemIdentifier("row")
         let view = tableView.makeView(withIdentifier: id, owner: nil) as? TabRow ?? TabRow(id: id)
-        view.show(shown[row], offline: shownOffline)
+        fill(view, row)
         return view
     }
 
@@ -186,6 +216,39 @@ final class Sidebar: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     private func pick() {
         if shown.indices.contains(table.selectedRow) { store.select(shown[table.selectedRow].id) }
+    }
+}
+
+extension Sidebar: NSMenuDelegate {
+    /// What can be done with a tab of this Mac's, on the row that was clicked.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        guard shown.indices.contains(table.clickedRow), let own = store.local(shown[table.clickedRow].id) else { return }
+        let share = NSMenuItem(title: own.shared ? "Stop Sharing" : "Share with Agents", action: #selector(toggleShare), keyEquivalent: "")
+        let close = NSMenuItem(title: "Close Tab", action: #selector(closeRow), keyEquivalent: "")
+        // An agent has no list of tabs: for one the person opened, it is told the id.
+        let copy = NSMenuItem(title: "Copy Tab ID for an Agent", action: #selector(copyID), keyEquivalent: "")
+        for item in own.shared ? [share, copy, close] : [share, close] {
+            item.target = self
+            item.representedObject = own.tab.id
+            menu.addItem(item)
+        }
+    }
+
+    @objc private func toggleShare(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String else { return }
+        toggleShared(id)
+    }
+
+    @objc private func copyID(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(id, forType: .string)
+    }
+
+    @objc private func closeRow(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String else { return }
+        Task { failed(await store.close(id)) }
     }
 }
 
@@ -238,17 +301,18 @@ private final class TabRow: NSTableCellView {
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
-    func show(_ tab: HubSession, offline: Bool) {
+    /// A tab of this Mac's carries no mark at its end; a private one says so and has no ring.
+    func show(_ tab: HubSession, offline: Bool, onThisMac: Bool, privately: Bool) {
         let look = TabLook(tab)
         title.string = tab.purpose
         title.text.textColor = offline ? Palette.winMuted : Palette.winText
-        state.string = offline ? "Box unreachable" : look.line
-        state.text.textColor = offline ? Palette.bad11 : look.ink
-        ring.stroke = offline ? nil : look.ring
+        state.string = offline ? "Box unreachable" : privately ? "Private" : look.line
+        state.text.textColor = offline ? Palette.bad11 : privately ? Palette.winMuted : look.ink
+        ring.stroke = offline || privately ? nil : look.ring
         letter.stringValue = String(tab.host.drop { !$0.isLetter && !$0.isNumber }.prefix(1)).uppercased()
         mark.fill = Palette.sites[tab.host.utf8.reduce(0) { $0 &+ Int($1) } % Palette.sites.count]
         mark.alphaValue = offline ? 0.5 : 1
-        tail.image = .icon(offline ? "cloud-off" : "server")
+        tail.image = onThisMac ? nil : .icon(offline ? "cloud-off" : "server")
     }
 }
 

@@ -25,6 +25,9 @@ enum Settings {
             ?? URL.applicationSupportDirectory.appending(path: "Periscope/control", directoryHint: .isDirectory).path(percentEncoded: false)
     }
 
+    /// A debug build pointed at another folder keeps nothing of what its own tabs load.
+    static var keepsWebData: Bool { override("PERISCOPE_CONTROL_DIR") == nil }
+
     /// Nil follows the Mac.
     static var appearance: NSAppearance? { override("PERISCOPE_APPEARANCE") == "dark" ? NSAppearance(named: .darkAqua) : nil }
 

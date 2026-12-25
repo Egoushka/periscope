@@ -525,6 +525,7 @@ async fn open_page(
     host: &dyn ContextHost,
     state: Option<StorageState>,
     net: &NetPolicy,
+    for_person: bool,
 ) -> Result<(Arc<dyn PageDriver>, Option<String>), ManagerError> {
     let mut skipped = Vec::new();
     let state = state.map(|mut s| {
@@ -537,7 +538,12 @@ async fn open_page(
         });
         s
     });
-    let page = host.new_page(state.as_ref(), net).await.map_err(drv)?;
+    let page = if for_person {
+        host.new_person_page(state.as_ref(), net).await
+    } else {
+        host.new_page(state.as_ref(), net).await
+    }
+    .map_err(drv)?;
     let note = (!skipped.is_empty()).then(|| {
         format!(
             "the saved storage of {} was not restored, because this session's allow and deny lists refuse it",
@@ -1557,6 +1563,7 @@ impl Manager {
                     continue;
                 }
                 s.handoff.stop();
+                s.page.person_drives(true);
                 if !s.engine.can_host_input() {
                     closing.push(s.id.clone());
                     continue;
@@ -1815,7 +1822,8 @@ impl Manager {
         let mut net = req.net;
         net.guard = self.guard.clone();
         let net = Arc::new(net);
-        let (page, skipped) = open_page(host.as_ref(), state, &net).await?;
+        let (page, skipped) =
+            open_page(host.as_ref(), state, &net, req.driver == Driver::Human).await?;
         let degraded = degraded.or(skipped);
         if engine != Engine::Fetch {
             // An engine without a request filter (Firefox) still opens when the session asked for no domain rules:
@@ -1840,6 +1848,7 @@ impl Manager {
         let _ = handoff.ready();
         if req.driver == Driver::Human {
             let _ = handoff.takeover();
+            page.person_drives(true);
             page.hold_downloads(false).await;
         }
         let mut audit = AuditLog::persisted(&people::data_root(&self.data_dir, &req.person), &id);
@@ -2125,6 +2134,12 @@ impl Manager {
         Ok(visible(&sessions, id, who)?.handoff.person_drove())
     }
 
+    /// Whether agents can see this session at all.
+    pub async fn shared(&self, who: &Who, id: &str) -> Result<bool, ManagerError> {
+        let sessions = self.sessions.lock().await;
+        Ok(visible(&sessions, id, who)?.owner_tier != Caller::Owner)
+    }
+
     pub async fn is_blocked(&self, who: &Who, id: &str, url: &str) -> Result<bool, ManagerError> {
         let sessions = self.sessions.lock().await;
         Ok(visible(&sessions, id, who)?.blocks.is_blocked(url))
@@ -2160,6 +2175,7 @@ impl Manager {
         s.handoff
             .takeover()
             .map_err(|e| ManagerError::Conflict(e.to_string()))?;
+        s.page.person_drives(true);
         s.url_at_handoff = s.page.url().await.unwrap_or_default();
         // Sticky until the hand-back: a `handoff` call made while the person already drives must not turn
         // their own take-over into one the agent asked for.
@@ -2189,6 +2205,7 @@ impl Manager {
         s.handoff
             .request(reason)
             .map_err(|e| ManagerError::Conflict(e.to_string()))?;
+        s.page.person_drives(true);
         s.last_activity = util::unix_now();
         s.done_when = done_when;
         s.url_at_handoff = s.page.url().await.unwrap_or_default();
@@ -2260,8 +2277,16 @@ impl Manager {
         s.handoff
             .handback()
             .map_err(|e| ManagerError::Conflict(e.to_string()))?;
+        s.page.person_drives(false);
         s.page.hold_downloads(true).await;
         let after = s.page.url().await.unwrap_or_default();
+        // What the view showed while it was private or the person's stays theirs, or `back` would bring an agent to
+        // it. The page handed back is judged by the hand-off rules below.
+        for url in s.page.take_committed() {
+            if !handoff::same_page(&url, &after) {
+                s.blocks.block(&url);
+            }
+        }
         let before = s.url_at_handoff.clone();
         let acted = std::mem::take(&mut s.acted_on);
         let unasked = std::mem::take(&mut s.unasked);
@@ -2279,6 +2304,37 @@ impl Manager {
             .send(json!({"type": "state", "state": s.handoff.state()}));
         s.released.notify_waiters();
         Ok((self.view(s, tier).await, readback))
+    }
+
+    /// The person lets agents see a tab of theirs, or takes that back. A tab an agent is driving when it is
+    /// taken back becomes the person's at once: hiding it must not leave an act running on it.
+    pub async fn share(&self, who: &Who, id: &str, shared: bool, actor: &str) -> Result<SessionView, ManagerError> {
+        if who.tier != Caller::Owner {
+            return Err(ManagerError::NotFound);
+        }
+        let mut sessions = self.sessions.lock().await;
+        let s = visible_mut(&mut sessions, id, who)?;
+        if !shared {
+            if s.handoff.agent_may_act() {
+                s.handoff
+                    .takeover()
+                    .map_err(|e| ManagerError::Conflict(e.to_string()))?;
+                s.url_at_handoff = s.page.url().await.unwrap_or_default();
+            }
+            // A private page is the person's, whoever held it when they took it back: nothing an agent asked for
+            // earlier may end that or show it what happens there.
+            s.page.person_drives(true);
+            s.unasked = true;
+            s.done_when = None;
+            self.approvals.withdraw(id);
+        }
+        s.page.set_shared(shared).await;
+        s.owner_tier = if shared { Caller::Act } else { Caller::Owner };
+        s.last_activity = util::unix_now();
+        let what = if shared { "tab_shared" } else { "tab_private" };
+        s.audit.record(actor, what, "by the person", "ok");
+        let _ = s.events.send(json!({"type": "state", "state": s.handoff.state()}));
+        Ok(self.view(s, who.tier).await)
     }
 
     /// While the person drives, ends the hand-off when its `done_when` holds on the current page.
@@ -2305,6 +2361,8 @@ impl Manager {
         let handed = {
             let mut sessions = self.sessions.lock().await;
             match sessions.get_mut(id) {
+                // Taken back, or handed over some other way, while the page was read.
+                Some(s) if s.done_when.is_none() || !s.handoff.input_allowed() => return Ok(None),
                 Some(s) => self.handback_in(s, "done_when", Caller::Agent, false).await,
                 None => Err(ManagerError::NotFound),
             }
@@ -2533,7 +2591,7 @@ impl Manager {
                 let url = old.url().await.unwrap_or_default();
                 let state = old.export_state().await.ok();
                 let before = self.rss_of(target).await;
-                let (page, skipped) = open_page(host.as_ref(), state, &net).await?;
+                let (page, skipped) = open_page(host.as_ref(), state, &net, false).await?;
                 if target != Engine::Fetch {
                     let ruled = !net.is_empty();
                     if let Err(e) = page.set_net_policy(net).await {

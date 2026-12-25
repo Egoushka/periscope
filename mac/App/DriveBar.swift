@@ -9,6 +9,8 @@ final class DriveBar: Box {
     private let signal = iconView("signal", 16, Palette.n11)
     private let quality = label("", Size.small, .medium)
     private let delay = label("", Size.small, .regular, Palette.n11)
+    /// The line to the hub, and the rule after it: a tab of this Mac's has neither.
+    private var line: [NSView] = []
     private let take = Button("Take over", icon: "hand", look: .you, id: "take-over")
     private let give = Button("Hand back", icon: "undo-2", look: .ink, id: "hand-back")
 
@@ -27,7 +29,8 @@ final class DriveBar: Box {
         detail.lineBreakMode = .byTruncatingTail
         detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let who = stack(.horizontal, 12, [badge, stack(.vertical, 0, [title, detail])])
-        let row = stack(.horizontal, 16, [who, Self.divider(), stack(.horizontal, 4, [signal, quality, delay]), Self.divider(), self.take, self.give])
+        line = [stack(.horizontal, 4, [signal, quality, delay]), Self.divider()]
+        let row = stack(.horizontal, 16, [who, Self.divider()] + line + [self.take, self.give])
         add(row) {
             [
                 $0.topAnchor.constraint(equalTo: topAnchor, constant: 8),
@@ -48,7 +51,8 @@ final class DriveBar: Box {
         return d
     }
 
-    func show(_ tab: HubSession, _ status: TabStatus, busy: Bool, attended: Bool) {
+    func show(_ tab: HubSession, _ status: TabStatus, busy: Bool, attended: Bool, onThisMac: Bool = false) {
+        line.forEach { $0.isHidden = onThisMac }
         let look = TabLook(tab)
         let mine = tab.yours
         let asks = !mine && tab.state == .needsYou

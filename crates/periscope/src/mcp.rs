@@ -108,6 +108,9 @@ impl std::fmt::Display for ReadError {
     }
 }
 
+/// The one answer of a wait that lost the page, the same whether or not the page showed what was asked for.
+const NOT_THE_AGENTS: &str = "the person has the page; wait until it is handed back";
+
 /// The only way a tool or route takes page-derived content for an agent. The URL is checked against the
 /// withholding rule before `read` and read again after it: a click does not wait for navigation, so
 /// the page can change between the two. A changed URL is re-read once; a second change is an error.
@@ -719,8 +722,11 @@ impl Mcp {
         ))
     }
 
+    async fn lost(&self, c: &Caller, session: &str) -> bool {
+        self.m.agent_page(&c.who(), session).await.is_err()
+    }
+
     pub async fn wait_for(&self, c: &Caller, p: WaitP) -> Out {
-        let _ = c;
         if p.text.is_none() && p.reference.is_none() {
             return Err("give text or ref to wait for".into());
         }
@@ -732,6 +738,9 @@ impl Mcp {
         );
         let found = tokio::time::timeout(limit, async {
             loop {
+                if self.lost(c, &p.session).await {
+                    break;
+                }
                 // A withheld page must not answer "found" or "timed out": that leaks its text.
                 let seen = read_checked(&self.m, &c.who(), &p.session, &*page, || async {
                     let s = page.snapshot().await.map_err(|e| e.to_string())?;
@@ -754,10 +763,18 @@ impl Mcp {
         })
         .await
         .is_ok();
+        // Asked after the last read: what the read saw no longer says anything once the page is not the agent's.
+        if self.lost(c, &p.session).await {
+            return Err(NOT_THE_AGENTS.into());
+        }
         if !found {
             return Err("timed out waiting; the page did not show it".into());
         }
-        self.view(&c.who(), &p.session, false, None).await
+        let shown = self.view(&c.who(), &p.session, false, None).await;
+        if self.lost(c, &p.session).await {
+            return Err(NOT_THE_AGENTS.into());
+        }
+        shown
     }
 
     /// One tab per session: the engine drivers hold a single page.
@@ -3177,6 +3194,28 @@ mod tests {
         task.await.unwrap().unwrap();
         page.goto("https://ok.test/").await.unwrap();
         (m, mcp, id, next, dir)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_ends_with_one_answer_once_the_person_has_the_page() {
+        let (m, mcp, id, _next, _d) = flip_setup().await;
+        let waiting = {
+            let (mcp, id) = (mcp.clone(), id.clone());
+            tokio::spawn(async move {
+                let p = WaitP {
+                    session: id,
+                    text: Some("never there".into()),
+                    reference: None,
+                    timeout_ms: Some(30_000),
+                };
+                mcp.wait_for(&owner(), p).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let taken = tokio::time::Instant::now();
+        m.takeover(&Who::owner(), &id, "person").await.unwrap();
+        assert_eq!(waiting.await.unwrap().unwrap_err(), NOT_THE_AGENTS);
+        assert!(taken.elapsed() < Duration::from_secs(1), "{:?}", taken.elapsed());
     }
 
     #[tokio::test]
