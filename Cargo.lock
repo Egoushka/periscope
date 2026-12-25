@@ -2277,7 +2277,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "periscope"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "age",
  "async-trait",
@@ -2311,7 +2311,7 @@ dependencies = [
 
 [[package]]
 name = "periscope-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "psl",
  "serde",
@@ -2321,7 +2321,7 @@ dependencies = [
 
 [[package]]
 name = "periscope-driver"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -2350,7 +2350,7 @@ dependencies = [
 
 [[package]]
 name = "periscope-engined"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -2365,7 +2365,7 @@ dependencies = [
 
 [[package]]
 name = "periscope-engines"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "tempfile",
@@ -2374,7 +2374,7 @@ dependencies = [
 
 [[package]]
 name = "periscope-http"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ammonia",
  "axum",
@@ -2397,7 +2397,7 @@ dependencies = [
 
 [[package]]
 name = "periscope-mac"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -2423,7 +2423,7 @@ dependencies = [
 
 [[package]]
 name = "periscope-net"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hickory-resolver",
  "periscope-net",
@@ -2433,7 +2433,7 @@ dependencies = [
 
 [[package]]
 name = "periscope-test"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
