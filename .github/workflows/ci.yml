@@ -1,6 +1,6 @@
 name: ci
 
-# Every pull request runs unit, lean-checks, test-package and e2e; a release tag runs them again and gates the image job.
+# Every pull request runs unit, lean-checks, test-package and e2e; a release tag runs them again and gates the image and npm jobs.
 # GitHub-hosted runners only: e2e and image need docker.
 on:
   push:
@@ -320,3 +320,73 @@ jobs:
             ghcr.io/egoushka/periscope-session:${{ steps.v.outputs.version }}
             ghcr.io/egoushka/periscope-session:latest
           labels: org.opencontainers.image.revision=${{ github.sha }}
+
+
+  # Release tags only. Packs @periscope/test and the runner for linux x64, runs the pack-and-install test on the release
+  # binary, and publishes both when the repository has an NPM_TOKEN secret; without one it stops after packing and says so.
+  npm:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [unit, lean-checks, test-package, test-ui, e2e]
+    # The oldest hosted image: the binary needs at least the glibc it was built against.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # npm provenance
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Tag matches the workspace version
+        run: scripts/check-version-tag.sh "${GITHUB_REF_NAME#v}"
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: Build the runner
+        run: cargo build --locked --release -p periscope-test
+      - name: Pack-and-install test on the release binary
+        working-directory: ts
+        run: |
+          npm ci
+          bin="$(command -v google-chrome || command -v chromium)"
+          CHROMIUM_BIN="$bin" PERISCOPE_TEST_BIN="$PWD/../target/release/periscope-test" node --test test/package.test.ts
+      - name: Pack the runner package and the package that depends on it
+        working-directory: ts
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          node scripts/platform-package.mjs ../target/release/periscope-test ../target/npm/linux-x64 linux x64
+          npm pkg set "optionalDependencies.@periscope/test-linux-x64=$version"
+          npm pack --pack-destination ../target/npm ../target/npm/linux-x64
+          npm pack --pack-destination ../target/npm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-packages
+          path: target/npm/*.tgz
+          if-no-files-found: error
+      # The runner package goes first, so the package that names it never points at a version that is not there.
+      # A rerun after a half-done publish skips what the registry already has.
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        working-directory: target/npm
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::warning::not published to npm: the repository has no NPM_TOKEN secret"
+            exit 0
+          fi
+          # npm expands the variable itself, so the token is never written to a file.
+          npm config set '//registry.npmjs.org/:_authToken' '${NODE_AUTH_TOKEN}'
+          version="${GITHUB_REF_NAME#v}"
+          publish() { # NAME TARBALL
+            if npm view "$1@$version" version >/dev/null 2>&1; then
+              echo "$1@$version is already published"
+            else
+              npm publish "$2" --access public --provenance
+            fi
+          }
+          publish @periscope/test-linux-x64 ./periscope-test-linux-x64-*.tgz
+          publish @periscope/test ./periscope-test-[0-9]*.tgz
