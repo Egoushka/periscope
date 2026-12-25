@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>wizard</title>
+<!-- Two documents with the same elements under the same refs. The first, opened with `?to=`, sends its form to the
+second by its full address; the second sends its form to itself. Only the mark of the document tells them apart. -->
+<form data-periscope-ref="e1" id="form" method="post" action="">
+  <input type="hidden" id="page" name="page" value="second">
+  <label data-periscope-ref="e2"><span>Nickname</span> <input data-periscope-ref="e3" id="nick" name="nick"></label>
+  <label data-periscope-ref="e4"><span>Plan</span> <select data-periscope-ref="e5" id="plan" name="plan"><option data-periscope-ref="e6" value="a">Keep</option><option data-periscope-ref="e7" value="b">Change</option></select></label>
+  <button data-periscope-ref="e8" id="next">Next</button>
+</form>
+<script>
+const to = new URLSearchParams(location.search).get('to');
+const el = (id) => document.getElementById(id);
+if (to) {
+  el('form').setAttribute('action', to);
+  el('page').value = 'first';
+} else {
+  el('nick').oninput = () => el('form').submit();
+  el('plan').onchange = () => el('form').submit();
+}
+</script>

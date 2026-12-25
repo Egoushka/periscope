@@ -141,8 +141,14 @@ impl Mcp {
     }
 
     async fn picture(&self, who: &Who, id: &str, d: &Device, url: &str, state: &StorageState) -> Result<Shot, String> {
-        let made = self.m.device_page(who, id, d, state).await.map_err(mgr)?;
-        let guard = Throwaway(Some(made));
+        // Made in a task of its own: a call dropped half way must still end with a page something closes.
+        let (m, who_made, id_made, d_made, state) = (self.m.clone(), who.clone(), id.to_string(), *d, state.clone());
+        let guard = tokio::spawn(async move {
+            m.device_page(&who_made, &id_made, &d_made, &state).await.map(|p| Throwaway(Some(p)))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(mgr)?;
         let page: &dyn PageDriver = guard.0.as_deref().ok_or("the page is closed")?;
         let shot = async {
             page.goto(url).await.map_err(|e| e.to_string())?;
@@ -204,6 +210,8 @@ mod tests {
         secret_on: Option<&'static str>,
         /// Where a device page ends up instead of the address it was sent to.
         lands_on: Option<&'static str>,
+        /// Holds a device page's making until it is told to go on.
+        gate: Option<Arc<tokio::sync::Notify>>,
     }
 
     #[derive(Default)]
@@ -259,13 +267,13 @@ mod tests {
                 nodes: vec![Node { redacted: secret, filled: secret, ..Default::default() }],
             })
         }
-        async fn click(&self, _r: &str) -> DriverResult<()> {
+        async fn click(&self, _r: &str, _: &periscope_driver::Seal) -> DriverResult<()> {
             Ok(())
         }
-        async fn type_text(&self, _r: &str, _t: &str) -> DriverResult<()> {
+        async fn type_text(&self, _r: &str, _: &periscope_driver::Seal, _t: &str) -> DriverResult<()> {
             Ok(())
         }
-        async fn select(&self, _r: &str, _v: &str) -> DriverResult<()> {
+        async fn select(&self, _r: &str, _: &periscope_driver::Seal, _v: &str) -> DriverResult<()> {
             Ok(())
         }
         async fn screenshot_png(&self) -> DriverResult<Vec<u8>> {
@@ -283,6 +291,9 @@ mod tests {
         }
         async fn device_page(&self, d: &Device, _s: &StorageState, _net: Arc<NetPolicy>) -> DriverResult<Box<dyn PageDriver>> {
             self.seen.lock().unwrap().made.push(d.name);
+            if let Some(gate) = &self.behaves.gate {
+                gate.notified().await;
+            }
             if d.name == "laptop" && self.behaves.secret_on == Some("broken") {
                 return Err(Error::Unsupported("no more pages".into()));
             }
@@ -483,5 +494,26 @@ mod tests {
         let e = r.shoot(None).await.unwrap_err();
         assert!(e.contains("chromium") && e.contains("moli"), "{e}");
         assert!(r.seen.lock().unwrap().made.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_call_dropped_while_a_page_is_being_made_still_closes_it() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let r = rig(Behaves { gate: Some(gate.clone()), ..Default::default() }).await;
+        let (mcp, session) = (r.mcp.clone(), r.id.clone());
+        let call = tokio::spawn(async move { mcp.screenshot_devices(&caller(), DevicesP { session, devices: None }).await });
+        while r.seen.lock().unwrap().made.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        gate.notify_one();
+        for _ in 0..1000 {
+            if r.seen.lock().unwrap().closed == 1 {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the page made for a dropped call stayed open");
     }
 }

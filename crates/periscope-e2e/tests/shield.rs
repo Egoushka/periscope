@@ -95,6 +95,8 @@ async fn a_download_stays_in_quarantine(engine: &str) {
     let rig = Rig::start(engine).await;
     let id = rig.open("act").await;
     rig.navigate(&id, "/download.html").await;
+    // A download the agent starts is kept only on the person's yes.
+    let asks = rig.answer_asks("once").await;
     let link = ref_for(&rig.snapshot_full(&id).await, &["link", "\"Get the report\""]);
     let _ = rig.call("click", json!({"session": id, "ref": link})).await;
     let mut listed = String::new();
@@ -114,6 +116,7 @@ async fn a_download_stays_in_quarantine(engine: &str) {
     }
     assert!(listed.contains(&format!("{} bytes, sha256 {REPORT_SHA256}", REPORT.len())), "{listed}");
     assert!(listed.contains("report.bin"), "{listed}");
+    assert_eq!(asks.classes(), ["download"], "[{engine}]");
     assert!(!listed.contains("not a program"), "the agent got the content: {listed}");
 
     let files = rig.sign_in().await;

@@ -48,13 +48,14 @@ impl PageDriver for FakePage {
     async fn snapshot(&self) -> DriverResult<Snapshot> {
         Ok(self.0.snapshot.lock().unwrap().clone())
     }
-    async fn click(&self, _: &str) -> DriverResult<()> {
+    async fn click(&self, r: &str, _: &periscope_driver::Seal) -> DriverResult<()> {
+        self.0.log.lock().unwrap().push(format!("click {r}"));
         Ok(())
     }
-    async fn type_text(&self, _: &str, _: &str) -> DriverResult<()> {
+    async fn type_text(&self, _: &str, _: &periscope_driver::Seal, _: &str) -> DriverResult<()> {
         Ok(())
     }
-    async fn select(&self, _: &str, _: &str) -> DriverResult<()> {
+    async fn select(&self, _: &str, _: &periscope_driver::Seal, _: &str) -> DriverResult<()> {
         Ok(())
     }
     async fn screenshot_png(&self) -> DriverResult<Vec<u8>> {
@@ -777,9 +778,19 @@ async fn mcp_post(
     sid: Option<&str>,
     body: serde_json::Value,
 ) -> (reqwest::header::HeaderMap, serde_json::Value) {
+    mcp_post_as(c, base, OWNER, sid, body).await
+}
+
+async fn mcp_post_as(
+    c: &reqwest::Client,
+    base: &str,
+    token: &str,
+    sid: Option<&str>,
+    body: serde_json::Value,
+) -> (reqwest::header::HeaderMap, serde_json::Value) {
     let mut rq = c
         .post(format!("{base}/mcp"))
-        .bearer_auth(OWNER)
+        .bearer_auth(token)
         .header("accept", "application/json, text/event-stream")
         .json(&body);
     if let Some(s) = sid {
@@ -2852,4 +2863,496 @@ async fn auto_that_settles_for_fetch_says_so_and_names_every_engine_that_refused
     .await;
     assert_eq!(v["engine"], "fetch");
     assert!(v.get("degraded").is_none(), "{v}");
+}
+
+#[tokio::test]
+async fn stopping_all_agents_refuses_every_agent_call_and_leaves_the_person_their_sessions() {
+    const STOPPED: &str = "agents are stopped";
+    let r = chromium();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = router(r.state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let c = reqwest::Client::new();
+
+    let login = c
+        .post(format!("{base}/api/login"))
+        .json(&serde_json::json!({"token": OWNER}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    // The signed-in browser, and a caller with a token.
+    let browser = |method: reqwest::Method, path: &str| {
+        c.request(method, format!("{base}{path}")).header("cookie", &cookie).header("origin", &base)
+    };
+    let token = |method: reqwest::Method, path: &str, t: &str| c.request(method, format!("{base}{path}")).bearer_auth(t);
+    use reqwest::Method as M;
+
+    let init = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}});
+    let (h, _) = mcp_post(&c, &base, None, init).await;
+    let sid = h["mcp-session-id"].to_str().unwrap().to_string();
+    mcp_post(&c, &base, Some(&sid), serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await;
+    let tool = |name: &str, args: serde_json::Value| {
+        let body = serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": name, "arguments": args}});
+        let (c, base, sid) = (c.clone(), base.clone(), sid.clone());
+        async move {
+            let (_, v) = mcp_post(&c, &base, Some(&sid), body).await;
+            let text = v["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+            (v["result"]["isError"].as_bool().unwrap_or(false), text)
+        }
+    };
+    let id_of = |text: &str| text.split("session: ").nth(1).unwrap().lines().next().unwrap().to_string();
+    let open = serde_json::json!({"engine": "chromium", "purpose": "test", "policy": "act"});
+
+    let (failed, text) = tool("session_open", open.clone()).await;
+    assert!(!failed, "{text}");
+    let agents = id_of(&text);
+    let mine: serde_json::Value = browser(M::POST, "/api/sessions")
+        .json(&serde_json::json!({"engine": "chromium", "purpose": "mine", "policy": "act", "driver": "human"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mine = mine["id"].as_str().unwrap().to_string();
+
+    // A call that is waiting when the stop comes gets nothing back.
+    let waiting = tokio::spawn(tool("handoff", serde_json::json!({"session": agents, "reason": "look"})));
+    loop {
+        let v: serde_json::Value = browser(M::GET, &format!("/api/sessions/{agents}")).send().await.unwrap().json().await.unwrap();
+        if v["state"] == "needs-you" {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    for t in [OWNER, AGENT] {
+        assert_eq!(token(M::POST, "/api/stop", t).send().await.unwrap().status(), 403, "a token stops nothing");
+    }
+    let stopped = browser(M::POST, "/api/stop").send().await.unwrap();
+    assert_eq!(stopped.status(), 200);
+    let stopped: serde_json::Value = stopped.json().await.unwrap();
+    assert_eq!((&stopped["stopped"], &stopped["taken"], &stopped["closed"]), (&true.into(), &1.into(), &0.into()), "{stopped}");
+    assert!(stopped["since"].as_u64().is_some());
+
+    let (failed, text) = tokio::time::timeout(std::time::Duration::from_secs(10), waiting).await.unwrap().unwrap();
+    assert!(failed && text.contains(STOPPED), "{text}");
+    for (name, args) in [
+        ("session_open", open.clone()),
+        ("snapshot", serde_json::json!({"session": agents})),
+        ("click", serde_json::json!({"session": agents, "ref": "e1"})),
+        ("search", serde_json::json!({"query": "x"})),
+    ] {
+        let (failed, text) = tool(name, args).await;
+        assert!(failed && text.contains(STOPPED), "{name}: {text}");
+    }
+    assert_eq!(token(M::GET, "/api/sessions", AGENT).send().await.unwrap().status(), 423);
+    // The owner token is what the Mac app signs in with: the person keeps their own view.
+    assert_eq!(token(M::GET, "/api/sessions", OWNER).send().await.unwrap().status(), 200);
+    for (session, state) in [(&agents, "human"), (&mine, "human")] {
+        let v: serde_json::Value = browser(M::GET, &format!("/api/sessions/{session}")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(v["state"], state, "{v}");
+    }
+
+    // Nothing goes to an agent while they are stopped, a hand-back included.
+    assert_eq!(browser(M::POST, &format!("/api/sessions/{mine}/handback")).send().await.unwrap().status(), 409);
+    // No token lets an agent back: the owner's is refused as a token, an agent's gets no further than the latch.
+    for (t, status) in [(OWNER, 403), (AGENT, 423)] {
+        assert_eq!(token(M::DELETE, "/api/stop", t).send().await.unwrap().status(), status);
+    }
+    let v: serde_json::Value = browser(M::DELETE, "/api/stop").send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["stopped"], false, "{v}");
+    let (failed, text) = tool("session_open", open).await;
+    assert!(!failed, "{text}");
+    // Letting agents back does not hand them the sessions they held.
+    let (failed, text) = tool("click", serde_json::json!({"session": agents, "ref": "e1"})).await;
+    assert!(failed && !text.contains(STOPPED), "{text}");
+}
+
+#[tokio::test]
+async fn a_script_is_asked_about_once_and_its_calls_are_checked_like_any_other() {
+    const STOPPED: &str = "agents are stopped";
+    let r = chromium();
+    let shared = r.shared[&Engine::Chromium].clone();
+    shared.snapshot.lock().unwrap().nodes = vec![Node {
+        reference: Some("e1".into()),
+        role: "button".into(),
+        tag: "button".into(),
+        name: "Next".into(),
+        ..Node::default()
+    }, Node {
+        reference: Some("e2".into()),
+        role: "textbox".into(),
+        tag: "input".into(),
+        input_type: Some("text".into()),
+        name: "Amount".into(),
+        ..Node::default()
+    }];
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = router(r.state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let c = reqwest::Client::new();
+    let login = c
+        .post(format!("{base}/api/login"))
+        .json(&serde_json::json!({"token": OWNER}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    let browser = |method: reqwest::Method, path: &str| {
+        c.request(method, format!("{base}{path}")).header("cookie", &cookie).header("origin", &base)
+    };
+    use reqwest::Method as M;
+
+    let init = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}});
+    let (h, _) = mcp_post(&c, &base, None, init).await;
+    let sid = h["mcp-session-id"].to_str().unwrap().to_string();
+    mcp_post(&c, &base, Some(&sid), serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await;
+    let tool = |name: &str, args: serde_json::Value| {
+        let body = serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": name, "arguments": args}});
+        let (c, base, sid) = (c.clone(), base.clone(), sid.clone());
+        async move {
+            let (_, v) = mcp_post(&c, &base, Some(&sid), body).await;
+            let text = v["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+            (v["result"]["isError"].as_bool().unwrap_or(false), text)
+        }
+    };
+    let open = |policy: &str| {
+        let call = tool("session_open", serde_json::json!({"engine": "chromium", "purpose": "test", "policy": policy}));
+        async move {
+            let (failed, text) = call.await;
+            assert!(!failed, "{text}");
+            text.split("session: ").nth(1).unwrap().lines().next().unwrap().to_string()
+        }
+    };
+    let first = open("act").await;
+    let script_on = |session: &str, code: &str| tokio::spawn(tool("run_code", serde_json::json!({"session": session, "code": code})));
+    let waiting = || async {
+        let v: serde_json::Value = browser(M::GET, "/api/approvals").send().await.unwrap().json().await.unwrap();
+        v.as_array().unwrap().first().cloned()
+    };
+    // The next question, while the call it belongs to is still running.
+    let question = || async {
+        for _ in 0..500 {
+            if let Some(q) = waiting().await {
+                return q;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("no question");
+    };
+    let answer = |q: serde_json::Value, a: &'static str| {
+        let send = browser(M::POST, &format!("/api/approvals/{}", q["id"].as_str().unwrap()))
+            .json(&serde_json::json!({"answer": a}));
+        async move { assert_eq!(send.send().await.unwrap().status(), 204) }
+    };
+    let done = |call: tokio::task::JoinHandle<(bool, String)>| async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), call).await.expect("the call hangs").unwrap()
+    };
+    let clicks = || shared.log.lock().unwrap().iter().filter(|l| l.starts_with("click")).count();
+
+    // No to the script: nothing in it runs.
+    let code = "click(#{ref: \"e1\"})";
+    let call = script_on(&first, code);
+    let q = question().await;
+    assert_eq!((q["class"].as_str(), q["action"].as_str()), (Some("script"), Some(code)), "{q}");
+    answer(q, "deny").await;
+    let (failed, text) = done(call).await;
+    assert!(failed && text.contains("did not allow"), "{text}");
+    assert_eq!(clicks(), 0);
+    // Asking again at once is refused without a question.
+    let (failed, text) = done(script_on(&first, code)).await;
+    assert!(failed && text.contains("said no"), "{text}");
+    assert_eq!((clicks(), waiting().await), (0, None));
+
+    // Nor in a new session: the no is for the person, the kind of step and the site.
+    let session = open("act").await;
+    let (failed, text) = done(script_on(&session, "1")).await;
+    assert!(failed && text.contains("said no"), "{text}");
+    assert_eq!(waiting().await, None);
+
+    // A person runs only so many scripts at once, and is not asked about one that could not run.
+    let held: Vec<_> = std::iter::from_fn(|| r.state.manager.script_slots().take("owner")).collect();
+    assert_eq!(held.len(), periscope::script::PER_PERSON);
+    let (failed, text) = done(script_on(&session, "1")).await;
+    assert!(failed && text.contains("too many scripts"), "{text}");
+    assert_eq!(waiting().await, None);
+    drop(held);
+
+    // The rest is on a site where nothing was denied.
+    shared.snapshot.lock().unwrap().url = "https://shop.test/".into();
+    let script = |code: &str| script_on(&session, code);
+
+    // Three steps in one call.
+    let call = script(
+        "let page = snapshot(#{full: true}); click(#{ref: ref_of(page, \"button\", \"Next\")}); snapshot(#{full: true})",
+    );
+    answer(question().await, "once").await;
+    let (failed, text) = done(call).await;
+    assert!(!failed, "{text}");
+    assert!(text.contains("calls: snapshot ok, click ok, snapshot ok"), "{text}");
+    assert!(text.contains("<untrusted-page-content>") && text.contains("Next"), "{text}");
+    assert_eq!(clicks(), 1);
+
+    // Each step is in the audit trail under its own name, and the run under `run_code`.
+    let log: serde_json::Value =
+        browser(M::GET, &format!("/api/sessions/{session}/actions")).send().await.unwrap().json().await.unwrap();
+    let tools: Vec<&str> = log.as_array().unwrap().iter().filter_map(|e| e["tool"].as_str()).collect();
+    for tool in ["approval", "click", "run_code"] {
+        assert!(tools.contains(&tool), "no {tool} in {log}");
+    }
+
+    // A yes to scripts is no yes to the steps in them, and a step the person denies stays denied.
+    shared.snapshot.lock().unwrap().url = "https://bank.test/transfer".into();
+    let call = script("try { click(#{ref: \"e1\"}) } catch { } click(#{ref: \"e1\"}); 1");
+    let q = question().await;
+    assert_eq!(q["class"], "script");
+    answer(q, "until_stopped").await;
+    let q = loop {
+        let q = question().await;
+        if q["class"] != "script" {
+            break q;
+        }
+    };
+    assert_eq!(q["class"], "sensitive_page", "{q}");
+    answer(q, "deny").await;
+    let (failed, text) = done(call).await;
+    assert!(failed && text.contains("calls: click failed") && text.contains("did not allow"), "{text}");
+    assert_eq!((clicks(), waiting().await), (1, None), "no second question and no click");
+
+    // Another session named inside the script changes nothing: it works in the one it was allowed in.
+    shared.snapshot.lock().unwrap().url = "https://other.test/".into();
+    // The standing yes was for scripts started on the bank's pages, so this one is asked about.
+    let call = script("click(#{session: \"nope\", ref: \"e1\"}); 1");
+    answer(question().await, "once").await;
+    let (failed, text) = done(call).await;
+    assert!(!failed, "{text}");
+    assert_eq!(clicks(), 2);
+
+    // A read session stays a read session.
+    let read = open("read").await;
+    let call = tokio::spawn(tool("run_code", serde_json::json!({"session": read, "code": "type(#{ref: \"e2\", text: \"x\"})"})));
+    answer(question().await, "once").await;
+    let (failed, text) = done(call).await;
+    assert!(failed && text.contains("calls: type failed") && text.contains("policy read"), "{text}");
+
+    // What cannot be shown whole is not asked about.
+    let (failed, text) = done(script(&format!("\"{}\"", "a".repeat(5000)))).await;
+    assert!(failed && text.contains("4096"), "{text}");
+    assert_eq!(waiting().await, None);
+
+    // Stopping the agents ends a script that is waiting on a step. In a session where that step was not just denied.
+    shared.snapshot.lock().unwrap().url = "https://bank2.test/transfer".into();
+    let last = open("act").await;
+    let call = script_on(&last, code);
+    answer(question().await, "once").await;
+    assert_eq!(question().await["class"], "sensitive_page");
+    assert_eq!(browser(M::POST, "/api/stop").send().await.unwrap().status(), 200);
+    let (failed, text) = done(call).await;
+    assert!(failed && text.contains(STOPPED), "{text}");
+    assert_eq!((clicks(), waiting().await), (2, None));
+    let (failed, text) = done(script("1")).await;
+    assert!(failed && text.contains(STOPPED), "{text}");
+}
+
+/// An MCP connection of `token`, as an agent holds it.
+#[derive(Clone)]
+struct Agent {
+    c: reqwest::Client,
+    base: String,
+    token: String,
+    sid: String,
+}
+
+impl Agent {
+    async fn connect(base: &str, token: &str) -> Agent {
+        let c = reqwest::Client::new();
+        let init = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}});
+        let (h, _) = mcp_post_as(&c, base, token, None, init).await;
+        let sid = h["mcp-session-id"].to_str().unwrap().to_string();
+        let ready = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        mcp_post_as(&c, base, token, Some(&sid), ready).await;
+        Agent { c, base: base.into(), token: token.into(), sid }
+    }
+
+    async fn tool(&self, name: &str, args: serde_json::Value) -> (bool, String) {
+        let body = serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": name, "arguments": args}});
+        let (_, v) = mcp_post_as(&self.c, &self.base, &self.token, Some(&self.sid), body).await;
+        let text = v["result"]["content"][0]["text"].as_str().or(v["error"]["message"].as_str()).unwrap_or_default().to_string();
+        (v["result"]["isError"].as_bool().unwrap_or(v.get("error").is_some()), text)
+    }
+
+    async fn open(&self, policy: &str) -> String {
+        let args = serde_json::json!({"engine": "chromium", "purpose": "test", "policy": policy});
+        let (failed, text) = self.tool("session_open", args).await;
+        assert!(!failed, "{text}");
+        text.split("session: ").nth(1).unwrap().lines().next().unwrap().to_string()
+    }
+
+    /// A script, which the person is always asked about.
+    fn script(&self, session: &str) -> tokio::task::JoinHandle<(bool, String)> {
+        let (agent, args) = (self.clone(), serde_json::json!({"session": session, "code": "1"}));
+        tokio::spawn(async move { agent.tool("run_code", args).await })
+    }
+}
+
+async fn serve(st: &AppState) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = router(st.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    base
+}
+
+/// The first question `get` lists, once there is one.
+async fn first_question<F: std::future::Future<Output = (StatusCode, serde_json::Value)>>(get: impl Fn() -> F) -> String {
+    for _ in 0..500 {
+        let (status, listed) = get().await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        if let Some(q) = listed.as_array().unwrap().first() {
+            return q["id"].as_str().unwrap().to_string();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no question");
+}
+
+const PERSONS_ROUTES: [(&str, &str); 5] = [
+    ("GET", "/api/approvals"),
+    ("POST", "/api/approvals/x"),
+    ("GET", "/api/stop"),
+    ("POST", "/api/stop"),
+    ("DELETE", "/api/stop"),
+];
+
+#[tokio::test]
+async fn a_person_signed_in_by_the_proxy_answers_stops_and_lifts_and_a_wrong_secret_cannot() {
+    let r = chromium();
+    let st = people_state(&r, "");
+    let (s, made) = as_user(&st, "anna", "POST", "/api/tokens", Some(serde_json::json!({"name": "agent"}))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let agent = Agent::connect(&serve(&st).await, made["token"].as_str().unwrap()).await;
+    let session = agent.open("read").await;
+    let call = agent.script(&session);
+    let id = first_question(|| as_user(&st, "anna", "GET", "/api/approvals", None)).await;
+
+    let answer = serde_json::json!({"answer": "once"});
+    for (method, path) in PERSONS_ROUTES {
+        let path = path.replace("/x", &format!("/{id}"));
+        for secret in [("x-periscope-proxy-secret", "wrong"), ("x-none", "")] {
+            let headers = [("remote-user", "anna"), secret, ("origin", ORIGIN)];
+            let (s, _, _) = raw(&st, method, &path, &headers, Some(answer.clone())).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{method} {path}");
+        }
+    }
+    // Another person behind the same proxy sees nothing of hers.
+    assert_eq!(as_user(&st, "yehor", "GET", "/api/approvals", None).await.1, serde_json::json!([]));
+    assert_eq!(as_user(&st, "yehor", "POST", &format!("/api/approvals/{id}"), Some(answer.clone())).await.0, StatusCode::NOT_FOUND);
+
+    assert_eq!(as_user(&st, "anna", "POST", &format!("/api/approvals/{id}"), Some(answer)).await.0, StatusCode::NO_CONTENT);
+    let (failed, text) = call.await.unwrap();
+    assert!(!failed, "{text}");
+
+    assert_eq!(as_user(&st, "anna", "POST", "/api/stop", None).await.0, StatusCode::OK);
+    assert_eq!(as_user(&st, "anna", "GET", "/api/stop", None).await.1["stopped"], true);
+    let (failed, text) = agent.tool("tabs", serde_json::json!({"session": session})).await;
+    assert!(failed && text.contains("agents are stopped"), "{text}");
+    assert_eq!(as_user(&st, "anna", "DELETE", "/api/stop", None).await.1["stopped"], false);
+}
+
+/// A proxy in front that adds the owner token to the person's requests, as a bearer wins over every other sign-in.
+#[tokio::test]
+async fn with_a_bearer_added_in_front_the_persons_routes_refuse_the_person_too() {
+    let r = chromium();
+    let (status, cookie, _) = login_with(&r.state, OWNER).await;
+    assert!(status.is_success());
+    let cookie = cookie.unwrap().split(';').next().unwrap().to_string();
+    let bearer = format!("Bearer {OWNER}");
+    for (method, path) in PERSONS_ROUTES {
+        let with_cookie = [("authorization", bearer.as_str()), ("cookie", cookie.as_str()), ("origin", ORIGIN)];
+        for headers in [&with_cookie[..], &with_cookie[..1]] {
+            let body = Some(serde_json::json!({"answer": "once"}));
+            let (s, _, b) = raw(&r.state, method, path, headers, body).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{method} {path}: {}", String::from_utf8_lossy(&b));
+        }
+    }
+}
+
+const ACT: &str = "act-token";
+
+#[tokio::test]
+async fn the_act_token_drives_act_sessions_and_is_nothing_of_the_persons() {
+    let r = chromium();
+    let shared = r.shared[&Engine::Chromium].clone();
+    shared.snapshot.lock().unwrap().nodes = vec![Node {
+        reference: Some("e1".into()),
+        role: "button".into(),
+        tag: "button".into(),
+        name: "Next".into(),
+        ..Node::default()
+    }];
+    let st = with_auth(&r, base_auth().with_act(Some(ACT.into())));
+    let base = serve(&st).await;
+    let (actor, reader) = (Agent::connect(&base, ACT).await, Agent::connect(&base, AGENT).await);
+    let session = actor.open("act").await;
+    let on_it = serde_json::json!({"session": session});
+    let (failed, text) = actor.tool("click", serde_json::json!({"session": session, "ref": "e1"})).await;
+    assert!(!failed, "{text}");
+
+    // A reader neither sees nor drives it.
+    let (failed, text) = reader.tool("click", serde_json::json!({"session": session, "ref": "e1"})).await;
+    assert!(failed && text.contains("no such session"), "{text}");
+
+    // Addresses reach it redacted, as they reach any agent.
+    let url = "https://1.1.1.1/x?access_token=abc123secret#frag-secret";
+    let (failed, text) = actor.tool("navigate", serde_json::json!({"session": session, "url": url})).await;
+    assert!(!failed && !text.contains("abc123secret") && !text.contains("frag-secret"), "{text}");
+    for tool in ["tabs", "snapshot"] {
+        let (failed, text) = actor.tool(tool, on_it.clone()).await;
+        assert!(!failed && !text.contains("abc123secret") && !text.contains("frag-secret"), "{tool}: {text}");
+    }
+
+    // No profiles, in or out.
+    let open = serde_json::json!({"engine": "chromium", "purpose": "test", "policy": "act", "profile": "mine"});
+    let (failed, text) = actor.tool("session_open", open).await;
+    assert!(failed && text.contains("may not use profiles"), "{text}");
+    let (failed, text) = actor.tool("session_close", serde_json::json!({"session": session, "save_profile": "mine"})).await;
+    assert!(failed && text.contains("may not use profiles"), "{text}");
+
+    // It is asked about like any agent, and can answer nothing.
+    let owner = |method: &'static str, path: String| {
+        let (st, bearer) = (st.clone(), format!("Bearer {ACT}"));
+        async move { raw(&st, method, &path, &[("authorization", bearer.as_str()), ("origin", ORIGIN)], Some(serde_json::json!({"answer": "once"}))).await.0 }
+    };
+    for (method, path) in PERSONS_ROUTES {
+        assert_eq!(owner(method, path.into()).await, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+    for (method, path) in [("GET", "/api/me"), ("GET", "/api/sessions"), ("GET", "/api/profiles"), ("POST", "/api/tokens"), ("POST", "/api/sessions")] {
+        assert_eq!(owner(method, path.into()).await, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+    assert_eq!(login_with(&st, ACT).await.0, StatusCode::UNAUTHORIZED);
+
+    // Stop all covers it.
+    let (status, cookie, _) = login_with(&st, OWNER).await;
+    assert!(status.is_success());
+    let cookie = cookie.unwrap().split(';').next().unwrap().to_string();
+    let (s, _, _) = raw(&st, "POST", "/api/stop", &[("cookie", cookie.as_str()), ("origin", ORIGIN)], None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (failed, text) = actor.tool("tabs", on_it).await;
+    assert!(failed && text.contains("agents are stopped"), "{text}");
+}
+
+#[tokio::test]
+async fn without_an_act_token_there_is_none() {
+    let r = chromium();
+    for auth in [base_auth(), base_auth().with_act(None), base_auth().with_act(Some(String::new()))] {
+        let st = with_auth(&r, auth);
+        for bearer in ["Bearer act-token", "Bearer "] {
+            let (s, _, _) = raw(&st, "GET", "/api/me", &[("authorization", bearer)], None).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{bearer}");
+        }
+    }
 }

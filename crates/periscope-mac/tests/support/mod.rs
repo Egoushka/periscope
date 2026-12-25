@@ -163,13 +163,13 @@ impl PageDriver for Shown {
     async fn snapshot(&self) -> DriverResult<Snapshot> {
         Ok(Snapshot::default())
     }
-    async fn click(&self, _: &str) -> DriverResult<()> {
+    async fn click(&self, _: &str, _: &periscope_driver::Seal) -> DriverResult<()> {
         Ok(())
     }
-    async fn type_text(&self, _: &str, _: &str) -> DriverResult<()> {
+    async fn type_text(&self, _: &str, _: &periscope_driver::Seal, _: &str) -> DriverResult<()> {
         Ok(())
     }
-    async fn select(&self, _: &str, _: &str) -> DriverResult<()> {
+    async fn select(&self, _: &str, _: &periscope_driver::Seal, _: &str) -> DriverResult<()> {
         Ok(())
     }
     async fn screenshot_png(&self) -> DriverResult<Vec<u8>> {

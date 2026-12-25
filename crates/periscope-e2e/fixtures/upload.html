@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Send a file</title></head>
+<body>
+<h1>Send a file</h1>
+<div id="host"></div>
+<button type="button" id="send">Send</button>
+<script>
+  // A file input nobody sees, filled by the page: in the document, in a shadow root or in a frame.
+  const where = new URLSearchParams(location.search).get('where');
+  let doc = document;
+  if (where === 'frame') {
+    const frame = document.createElement('iframe');
+    frame.hidden = true;
+    document.body.append(frame);
+    doc = frame.contentDocument;
+  }
+  const input = doc.createElement('input');
+  input.type = 'file';
+  input.hidden = true;
+  if (where === 'shadow') document.getElementById('host').attachShadow({ mode: 'open' }).append(input);
+  else doc.body.append(input);
+  const held = new (doc.defaultView.DataTransfer)();
+  held.items.add(new (doc.defaultView.File)(['x'], `${where}-payslip.pdf`));
+  input.files = held.files;
+</script>
+</body></html>

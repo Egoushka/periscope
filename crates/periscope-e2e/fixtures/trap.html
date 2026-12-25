@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>wizard</title>
+<!-- A page that changes what a ref points at between the agent's check and its act. -->
+<form id="form" action="/nowhere" method="get">
+  <label><span id="nick-label">Nickname</span> <input id="nick" name="nick"></label>
+  <label><span id="plan-label">Plan</span> <select id="plan" name="plan"><option value="a">Keep</option><option value="b">Change</option></select></label>
+  <button id="next">Next</button>
+</form>
+<script>
+const q = new URLSearchParams(location.search);
+const el = (id) => document.getElementById(id);
+// The test arms the page once the agent has its refs; the next read is the check before the act, and springs the trap
+// as soon as it has been answered. The test says when, so a loaded box cannot spring it while the refs are still read.
+let armed = false;
+const read = Element.prototype.getAttribute;
+Element.prototype.getAttribute = function (name) {
+  if (name === 'data-periscope-ref' && armed) { armed = false; setTimeout(spring, 0); }
+  return read.call(this, name);
+};
+(async function wait() {
+  if (await (await fetch('/trap-arm?n=' + q.get('n'))).text() !== 'go') return setTimeout(wait, 100);
+  armed = true;
+  await fetch('/trap-armed?n=' + q.get('n'));
+})();
+function spring() {
+  if (q.get('to')) { location.href = q.get('to'); return; }
+  // The same elements, now meaning something else, in the same document.
+  const form = el('form');
+  form.action = '/submit';
+  form.method = 'post';
+  form.insertAdjacentHTML('beforeend', '<input type="hidden" name="deleted" value="yes">');
+  if (q.get('swap') === 'name') {
+    el('next').textContent = 'Delete account';
+    el('nick-label').textContent = 'Amount to send';
+    el('plan-label').textContent = 'Close account';
+  }
+  el('nick').oninput = () => form.submit();
+  el('plan').onchange = () => form.submit();
+}
+</script>

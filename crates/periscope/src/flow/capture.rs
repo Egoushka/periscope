@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures_util::stream::BoxStream;
-use periscope_driver::{Snapshot, StorageState};
+use periscope_driver::{ElementBox, Seal, Snapshot, StorageState};
 use tokio::sync::Mutex;
 
 use super::By;
@@ -89,30 +89,34 @@ impl PageDriver for Recording {
         Ok(())
     }
 
-    async fn click(&self, reference: &str) -> DriverResult<()> {
+    async fn element_box(&self, reference: &str, seal: &Seal) -> DriverResult<Option<ElementBox>> {
+        self.inner.element_box(reference, seal).await
+    }
+
+    async fn click(&self, reference: &str, seal: &Seal) -> DriverResult<()> {
         let mut capture = self.capture.lock().await;
         let before = self.seen().await;
-        self.inner.click(reference).await?;
+        self.inner.click(reference, seal).await?;
         if let Some(r) = capture.as_mut() {
             r.click(&before, reference);
         }
         Ok(())
     }
 
-    async fn type_text(&self, reference: &str, text: &str) -> DriverResult<()> {
+    async fn type_text(&self, reference: &str, seal: &Seal, text: &str) -> DriverResult<()> {
         let mut capture = self.capture.lock().await;
         let before = self.seen().await;
-        self.inner.type_text(reference, text).await?;
+        self.inner.type_text(reference, seal, text).await?;
         if let Some(r) = capture.as_mut() {
             r.filled(&before, reference, text);
         }
         Ok(())
     }
 
-    async fn select(&self, reference: &str, value: &str) -> DriverResult<()> {
+    async fn select(&self, reference: &str, seal: &Seal, value: &str) -> DriverResult<()> {
         let mut capture = self.capture.lock().await;
         let before = self.seen().await;
-        self.inner.select(reference, value).await?;
+        self.inner.select(reference, seal, value).await?;
         if let Some(r) = capture.as_mut() {
             // The option may have been named by its label; the flow keeps the value the box then holds.
             let held = self

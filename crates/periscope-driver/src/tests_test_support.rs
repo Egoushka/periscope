@@ -28,7 +28,9 @@ async fn an_init_script_is_registered_for_new_documents_and_run_in_this_one() {
     let b = connect(&fake.http, Engine::Chromium).await.unwrap();
     let p = b.default_context().new_page().await.unwrap();
     p.add_init_script("window.__x = 1").await.unwrap();
-    let reg = fake.calls_of("Page.addScriptToEvaluateOnNewDocument");
+    // The press guard is registered too, in a world of its own.
+    let (guard, reg): (Vec<_>, Vec<_>) = fake.calls_of("Page.addScriptToEvaluateOnNewDocument").into_iter().partition(|c| c.params["worldName"].is_string());
+    assert_eq!(guard.len(), 1);
     assert_eq!(reg.len(), 1);
     assert_eq!(reg[0].params["source"], "window.__x = 1");
     let ran = fake.calls_of("Runtime.evaluate").iter().any(|c| c.params["expression"] == "window.__x = 1");

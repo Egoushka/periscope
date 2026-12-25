@@ -26,6 +26,8 @@ async fn form_submit(engine: &str) {
     let rig = Rig::start(engine).await;
     let id = rig.open("act").await;
     rig.navigate(&id, "/form.html").await;
+    // The form takes a card number, so each step on it is asked about.
+    let asks = rig.answer_asks("once").await;
     let snap = rig.snapshot_full(&id).await;
     let name = ref_for(&snap, &["textbox", "\"Full name\""]);
     let email = ref_for(&snap, &["textbox", "\"Email address\""]);
@@ -45,6 +47,7 @@ async fn form_submit(engine: &str) {
     let filled = rig.snapshot_full(&id).await;
     rig.call_ok("click", json!({"session": id, "ref": send})).await;
     rig.call_ok("wait_for", json!({"session": id, "text": "Received", "timeout_ms": 15000})).await;
+    assert_eq!(asks.classes(), ["sensitive_page"; 3], "[{engine}] one question for the fill, the select and the send");
 
     let got = rig.fixture.first_submission(Duration::from_secs(10)).await.unwrap_or_else(|| panic!("[{engine}] the fixture server never saw the form"));
     assert_eq!(got.get("name").map(String::as_str), Some("Ada Lovelace"), "[{engine}] submitted: {got:?}\nbefore the click the page read:\n{filled}");

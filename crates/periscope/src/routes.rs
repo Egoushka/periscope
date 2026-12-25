@@ -12,13 +12,14 @@ use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use futures_util::StreamExt;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tower_http::services::{ServeDir, ServeFile};
 
+use crate::approvals::{Answer, Question};
 use crate::auth::{Auth, AuthError, Role, Tier, Via, agent_name};
 use crate::devices::DeviceSignin;
 use crate::driver_seam::InputEvent;
-use crate::manager::{Manager, ManagerError, OpenRequest, Who};
+use crate::manager::{Manager, ManagerError, OpenRequest, Stopped, Who};
 use crate::mcp::{Read, ReadError, read_checked};
 use crate::people::TokenError;
 use crate::registry::{Driver, Engine};
@@ -50,7 +51,7 @@ impl From<ManagerError> for ApiError {
             ManagerError::Conflict(_) | ManagerError::NotDriving => StatusCode::CONFLICT,
             ManagerError::Capacity(_) => StatusCode::SERVICE_UNAVAILABLE,
             ManagerError::Driver(_) => StatusCode::BAD_GATEWAY,
-            ManagerError::Profile(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            ManagerError::Profile(_) | ManagerError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
             ManagerError::Request(_) => StatusCode::BAD_REQUEST,
         };
         ApiError(code, e.to_string())
@@ -135,6 +136,18 @@ async fn require_auth(
             "cross-site request refused".into(),
         ));
     }
+    // The token of an agent that acts is for `/mcp`, where every step passes the approval rules.
+    if p.tier == Tier::Act {
+        return Err(ApiError(StatusCode::FORBIDDEN, "this token is for /mcp only".into()));
+    }
+    // Agent tokens are shut out while the person has the agents stopped. The owner token stays for the person's own
+    // app; `/mcp` refuses it there, and no session opens for an agent.
+    let mut latch = (p.via == Via::Bearer && p.tier == Tier::Agent).then(|| st.manager.stops().watch(&p.person));
+    let at_start = latch.as_mut().map(|l| *l.borrow_and_update());
+    let stopped = || ApiError(StatusCode::LOCKED, crate::stop::REFUSAL.into());
+    if at_start.is_some_and(|l| l.since.is_some()) {
+        return Err(stopped());
+    }
     let actor = agent_name(name.as_deref());
     req.extensions_mut().insert(Caller {
         tier: p.tier,
@@ -144,7 +157,12 @@ async fn require_auth(
         actor,
         device: p.device,
     });
-    Ok(next.run(req).await)
+    let res = next.run(req).await;
+    // A call that was under way when the person pressed stop gives the agent nothing.
+    if latch.is_some_and(|l| Some(l.borrow().stops) != at_start.map(|a| a.stops)) {
+        return Err(stopped());
+    }
+    Ok(res)
 }
 
 /// Everything a device may call. A route is closed to it until it is named here.
@@ -234,10 +252,70 @@ async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Res<Response>
         .into_response())
 }
 
+/// The person's side of `approvals`. A token is what an agent holds, so only a browser sign-in sees or answers.
+fn in_browser(c: &Caller) -> Res<()> {
+    if c.ambient && c.tier == Tier::Owner {
+        Ok(())
+    } else {
+        Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "this is done in the web UI, not with a token".into(),
+        ))
+    }
+}
+
+async fn stop_state(State(st): State<AppState>, Extension(c): Extension<Caller>) -> Res<Json<Value>> {
+    in_browser(&c)?;
+    let since = st.manager.stops().since(&c.person);
+    Ok(Json(json!({"stopped": since.is_some(), "since": since})))
+}
+
+async fn stop_agents(State(st): State<AppState>, Extension(c): Extension<Caller>) -> Res<Json<Stopped>> {
+    in_browser(&c)?;
+    Ok(Json(st.manager.stop_agents(&c.person, &c.actor).await?))
+}
+
+async fn release_agents(State(st): State<AppState>, Extension(c): Extension<Caller>) -> Res<Json<Value>> {
+    in_browser(&c)?;
+    st.manager.release_agents(&c.person)?;
+    Ok(Json(json!({"stopped": false, "since": null})))
+}
+
+async fn list_approvals(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+) -> Res<Json<Vec<Question>>> {
+    in_browser(&c)?;
+    Ok(Json(st.manager.approvals().waiting(&c.person)))
+}
+
+#[derive(Deserialize)]
+struct AnswerBody {
+    answer: Answer,
+}
+
+async fn answer_approval(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    Json(b): Json<AnswerBody>,
+) -> Res<StatusCode> {
+    in_browser(&c)?;
+    if st.manager.approvals().answer(&c.person, &id, b.answer) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "no such question; it may have run out of time".into(),
+        ))
+    }
+}
+
 async fn me(Extension(c): Extension<Caller>) -> Json<serde_json::Value> {
     let tier = match c.tier {
         Tier::Owner => "owner",
-        Tier::Agent => "agent",
+        // An act token is turned away before any route; it is an agent's.
+        Tier::Act | Tier::Agent => "agent",
         Tier::Device => "device",
     };
     Json(json!({"tier": tier, "person": c.person, "role": c.role.as_str()}))
@@ -407,6 +485,9 @@ async fn revoke_person_tokens(
 pub fn router(st: AppState) -> Router {
     let api = Router::new()
         .route("/me", get(me))
+        .route("/stop", get(stop_state).post(stop_agents).delete(release_agents))
+        .route("/approvals", get(list_approvals))
+        .route("/approvals/{id}", post(answer_approval))
         .route("/tokens", get(list_tokens).post(create_token))
         .route("/tokens/{name}", delete(delete_token))
         .route("/admin/people", get(admin_people))
@@ -581,9 +662,11 @@ async fn close_session(
     if q.save_profile.is_some() {
         c.owner()?;
     }
-    st.manager
-        .close(&c.who(), &id, q.save_profile.as_deref(), &c.actor)
-        .await?;
+    if c.tier == Tier::Owner {
+        st.manager.close(&c.who(), &id, q.save_profile.as_deref(), &c.actor).await?;
+    } else {
+        st.manager.close_by_agent(&c.who(), &id, q.save_profile.as_deref(), &c.actor).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

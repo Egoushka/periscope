@@ -115,7 +115,7 @@ pub(crate) async fn translate(conn: &Arc<Conn>, method: &str, p: Value, session:
             let ctx = ctx_of(session)?;
             let r = raw(
                 "script.evaluate",
-                json!({"expression": p["expression"], "target": {"context": ctx}, "awaitPromise": p.get("awaitPromise").and_then(Value::as_bool).unwrap_or(true), "resultOwnership": "none"}),
+                json!({"expression": p["expression"], "target": {"context": ctx}, "awaitPromise": p.get("awaitPromise").and_then(Value::as_bool).unwrap_or(true), "resultOwnership": "none", "userActivation": p.get("userGesture").and_then(Value::as_bool).unwrap_or(false)}),
             )
             .await?;
             Ok(eval_result(&r))

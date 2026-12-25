@@ -50,13 +50,13 @@ impl PageDriver for FakePage {
     async fn snapshot(&self) -> DriverResult<Snapshot> {
         Ok(Snapshot::default())
     }
-    async fn click(&self, _: &str) -> DriverResult<()> {
+    async fn click(&self, _: &str, _: &periscope_driver::Seal) -> DriverResult<()> {
         Ok(())
     }
-    async fn type_text(&self, _: &str, _: &str) -> DriverResult<()> {
+    async fn type_text(&self, _: &str, _: &periscope_driver::Seal, _: &str) -> DriverResult<()> {
         Ok(())
     }
-    async fn select(&self, _: &str, _: &str) -> DriverResult<()> {
+    async fn select(&self, _: &str, _: &periscope_driver::Seal, _: &str) -> DriverResult<()> {
         Ok(())
     }
     async fn screenshot_png(&self) -> DriverResult<Vec<u8>> {
@@ -587,6 +587,12 @@ async fn a_device_reaches_only_its_tabs() {
         ("GET", "/api/devices/pairings".into()),
         ("POST", "/api/devices/pairings/x/accept".into()),
         ("DELETE", format!("/api/devices/{device}")),
+        // A device answers no question and neither stops nor releases the agents.
+        ("GET", "/api/approvals".into()),
+        ("POST", "/api/approvals/x".into()),
+        ("GET", "/api/stop".into()),
+        ("POST", "/api/stop".into()),
+        ("DELETE", "/api/stop".into()),
     ] {
         let (s, _) = send(&r.state, me, method, &uri, &[], Some(json!({}))).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{method} {uri}");

@@ -1,0 +1,46 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>named</title>
+<!-- Elements named after members of the document and of their form, which take those members' places. -->
+<form id="form" action="/submit" method="post">
+  <label>Nickname <input id="nick" name="nick"></label>
+  <label>Plan <select name="plan"><option value="a">Keep</option><option value="b">Change</option></select></label>
+  <button id="next">Next</button>
+</form>
+<script>
+const form = document.getElementById('form');
+const body = document.body;
+const make = document.createElement.bind(document);
+const named = (tag, name) => { const e = make(tag); e.name = name; return e; };
+for (const name of ['getAttribute', 'setAttribute', 'hasAttribute', 'matches', 'closest', 'contains', 'tagName', 'localName', 'nodeType',
+  'parentElement', 'parentNode', 'getRootNode', 'host', 'firstChild', 'nextSibling', 'children', 'textContent', 'shadowRoot', 'ownerDocument',
+  'isConnected', 'hidden', 'id', 'type', 'action', 'method', 'target', 'elements', 'form', 'control', 'disabled', 'isContentEditable',
+  'querySelector', 'querySelectorAll', 'getBoundingClientRect', 'scrollIntoView', 'dispatchEvent', 'focus', 'click']) {
+  const e = named('input', name);
+  e.type = 'hidden';
+  form.append(e);
+}
+for (const name of ['matches', 'getRootNode', 'host', 'nodeType', 'parentElement', 'querySelector', 'querySelectorAll', 'getElementById',
+  'elementFromPoint', 'activeElement', 'body', 'documentElement', 'defaultView', 'baseURI', 'compatMode', 'title', 'execCommand',
+  '__periscopeDocument', 'open', 'createElement']) {
+  const e = named('img', name);
+  e.alt = '';
+  body.append(e);
+}
+// Told to, the page sends its form elsewhere right after the check before an act (trap.html).
+const q = new URLSearchParams(location.search);
+if (q.has('n')) {
+  let armed = false;
+  const read = Element.prototype.getAttribute;
+  const spring = () => Element.prototype.setAttribute.call(form, 'action', '/submit?elsewhere');
+  Element.prototype.getAttribute = function (name) {
+    if (name === 'data-periscope-ref' && armed) { armed = false; setTimeout(spring, 0); }
+    return read.call(this, name);
+  };
+  (async function wait() {
+    if (await (await fetch('/trap-arm?n=' + q.get('n'))).text() !== 'go') return setTimeout(wait, 100);
+    armed = true;
+    await fetch('/trap-armed?n=' + q.get('n'));
+  })();
+}
+</script>

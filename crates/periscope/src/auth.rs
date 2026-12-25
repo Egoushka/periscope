@@ -124,8 +124,10 @@ pub enum Via {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tier {
-    /// Yehor's own sessions: act and profiles.
+    /// The owner's own sessions: act and profiles. The person's token, never an agent's.
     Owner,
+    /// Agents that act: act sessions over MCP under the approval rules, without a profile and without the REST API.
+    Act,
     /// Reader agents: read sessions without a profile.
     Agent,
     /// A paired app: its person's tabs, watch, take over and hand back, and nothing else (`routes::require_auth`).
@@ -182,6 +184,7 @@ pub enum AuthError {
 #[derive(Debug)]
 pub struct Auth {
     owner: Option<String>,
+    act: Option<String>,
     agent: Option<String>,
     proxy: Option<ProxyConfig>,
     tokens: TokenStore,
@@ -224,6 +227,7 @@ impl Auth {
     pub fn new(owner: Option<String>, agent: Option<String>) -> Self {
         Auth {
             owner: owner.filter(|s| !s.is_empty()),
+            act: None,
             agent: agent.filter(|s| !s.is_empty()),
             proxy: None,
             tokens: TokenStore::default(),
@@ -248,9 +252,22 @@ impl Auth {
             std::env::var("PERISCOPE_OWNER_TOKEN").ok(),
             std::env::var("PERISCOPE_AGENT_TOKEN").ok(),
         )
+        .with_act(std::env::var("PERISCOPE_ACT_TOKEN").ok())
         .with_proxy(ProxyConfig::from_env())
         .with_login_life(Duration::from_secs(secs))
         .with_public_url(std::env::var("PERISCOPE_PUBLIC_URL").ok().as_deref())
+    }
+
+    /// The token of an agent that acts; empty counts as unset. One that is also another tier's token is dropped, so
+    /// no token gains a right by being written twice.
+    pub fn with_act(mut self, token: Option<String>) -> Self {
+        let token = token.filter(|t| !t.is_empty());
+        if token.is_some() && (token == self.owner || token == self.agent) {
+            tracing::warn!("PERISCOPE_ACT_TOKEN is the same as another token; it is ignored");
+            return self;
+        }
+        self.act = token;
+        self
     }
 
     pub fn with_proxy(mut self, p: Option<ProxyConfig>) -> Self {
@@ -503,9 +520,13 @@ impl Auth {
         if token.is_empty() {
             return Err(AuthError::Unauthorized);
         }
-        // Both comparisons always run so timing does not reveal which tier exists.
+        // Every comparison always runs so timing does not reveal which tier exists.
         let owner = self
             .owner
+            .as_ref()
+            .is_some_and(|t| ct_eq(t.as_bytes(), token.as_bytes()));
+        let act = self
+            .act
             .as_ref()
             .is_some_and(|t| ct_eq(t.as_bytes(), token.as_bytes()));
         let agent = self
@@ -515,6 +536,8 @@ impl Auth {
         let person = self.tokens.find(token);
         if owner {
             Ok(Principal::built_in(Tier::Owner, Via::Bearer))
+        } else if act {
+            Ok(Principal::built_in(Tier::Act, Via::Bearer))
         } else if agent {
             Ok(Principal::built_in(Tier::Agent, Via::Bearer))
         } else if let Some(person) = person {
@@ -538,10 +561,10 @@ impl Tier {
             Tier::Agent if policy == Policy::Act => Err(AuthError::Forbidden(
                 "this token may only open read sessions".into(),
             )),
-            Tier::Agent if has_profile => Err(AuthError::Forbidden(
+            Tier::Act | Tier::Agent if has_profile => Err(AuthError::Forbidden(
                 "this token may not use profiles".into(),
             )),
-            Tier::Agent => Ok(()),
+            Tier::Act | Tier::Agent => Ok(()),
             Tier::Device => Err(AuthError::Forbidden(
                 "a device may not open sessions".into(),
             )),

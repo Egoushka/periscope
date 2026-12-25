@@ -7,7 +7,7 @@ section: "Reference"
 
 periscope serves MCP over Streamable HTTP at `/mcp`. The endpoint takes bearer tokens only: `Authorization: Bearer <token>`. Send `X-Periscope-Agent: <name>` as well; the name (control characters removed, 64 characters at most) is written to the audit trail. The tool list is pinned by the test `tool_list_matches_contract` in [crates/periscope/src/mcp.rs](../../crates/periscope/src/mcp.rs).
 
-Every tool except `session_open` takes `session`, the id that `session_open` returns. A session belongs to the person who opened it. Another person's session, and the owner's sessions when you use the agent token, answer "not found".
+Every tool except `session_open` takes `session`, the id that `session_open` returns. A session belongs to the person who opened it. Another person's session, and the owner's sessions when you use the act or agent token, answer "not found".
 
 ## What every result looks like
 
@@ -31,7 +31,7 @@ Opens a browser session and returns its id.
 | `allow` | no | Hosts the session may reach: `bank.example`, or `*.example` for subdomains only (not the apex). |
 | `deny` | no | Hosts the session never reaches. Deny beats allow. |
 
-The agent token may open only `read` sessions and may not use profiles. `allow` and `deny` hold for every connection a page makes, WebSockets, workers and popups included, on `chromium` and `moli`. On `firefox`, `lightpanda` and `fetch` a session with either list is refused; `auto` picks an engine that holds them. An entry that cannot be read refuses the session and is named by its position. Saved origins of a profile that the lists refuse are not restored; the answer carries a warning that names them.
+The agent token may open only `read` sessions. The act token (`PERISCOPE_ACT_TOKEN`) may open `read` and `act` sessions. Neither may use profiles. `allow` and `deny` hold for every connection a page makes, WebSockets, workers and popups included, on `chromium` and `moli`. On `firefox`, `lightpanda` and `fetch` a session with either list is refused; `auto` picks an engine that holds them. An entry that cannot be read refuses the session and is named by its position. Saved origins of a profile that the lists refuse are not restored; the answer carries a warning that names them.
 
 ### navigate
 
@@ -76,9 +76,31 @@ Each picture is a second load of that address, with the screen, pixel ratio, tou
 
 `handoff(session, reason, done_when?)` asks the person to take over. It blocks until they hand back, then returns the new URL and a fresh snapshot. For a card or password reason only the URL comes back. `done_when` takes `url_matches` (a regular expression on the URL) and `text_contains`. When it holds, control returns to you without a click. See [Take over and hand back](handoff.md).
 
+### Steps the person is asked about
+
+A write on a bank, payment, password-manager or account-security page, an upload and a download wait for the person to answer in the web UI. You cannot answer. No answer in a minute is a no. While a question waits, your other writes, `navigate` and `back` in that session are refused. After a no, do not repeat the call (the same kind of step on that site is refused unasked for a minute, a new session or not); use `handoff` if the person has to do it. The person sees every field, so keep steps small: one too long to show whole is refused. See [the contract](../contract.md#asking-the-person-approvals).
+
+If `click`, `type`, `select` or `fill_form` answers `not done: the page changed after eN was checked`, the act did not go through as checked. A Chromium `click` can also answer `the click on eN may have happened`: the press was sent and nothing says what became of it. After either, take a new snapshot and look before you repeat the step, because a handler of the page may already have run. See [the contract](../contract.md#acting-on-what-was-checked).
+
+### run_code
+
+`run_code(session, code)` sends several steps as one script. The person is asked once before it runs, and each step is still checked and may ask on its own. The script is [Rhai](https://rhai.rs/book/): tools are functions that take a map, without `session`, and return the tool's text.
+
+```
+let page = snapshot(#{full: true});
+click(#{ref: ref_of(page, "button", "Next")});
+snapshot(#{full: true})
+```
+
+The last expression is the result. The first call that fails ends the script. See [the contract](../contract.md#code-mode-run_code) for the limits.
+
 ### session_close
 
 `session_close(session, save_profile?)` closes the session. `save_profile` stores its cookies and storage, encrypted, under that name. Owner token only.
+
+### When the person stops the agents
+
+The person can stop all their agents in one step. Every call then fails with `not done: the agents are stopped`, and a call that was waiting returns the same. Do not retry: only the person can let agents back, and your old sessions stay theirs until they hand one back.
 
 ## Refusals you can expect
 
@@ -88,6 +110,10 @@ Each picture is a second load of that address, with the screen, pixel ratio, tou
 | `navigation refused:` | The address is not allowed. |
 | `this session has policy read` | A write on a `read` session. |
 | `Refused:` | A sensitive field. Call `handoff`. |
+| `not done: the agents are stopped` | The person pressed stop. Do not retry. |
+| `not done:` | The person said no or did not answer (now or less than a minute ago), the page changed after it was checked, another question is waiting, or the step is too long to show them. |
+| `a download was not kept` | The person did not allow the download this step started. |
+| `the click on eN may have happened` | The press was sent and the page did not say what became of it. Read the page; click again only if it did not happen. |
 | `unknown ref` | The ref is not on the page now. Take a full snapshot. |
 | `timed out waiting` | `wait_for` ran out of time. |
 
