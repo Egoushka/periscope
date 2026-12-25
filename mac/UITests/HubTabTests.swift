@@ -123,6 +123,10 @@ final class HubTabTests: XCTestCase {
 
         app.menuBars.menuBarItems["Tab"].click()
         app.menuItems["Share with Agents"].click()
+        let confirm = app.buttons["Share"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10), app.debugDescription)
+        shot("local-share-asks")
+        confirm.click()
         XCTAssertTrue(app.descendants(matching: .any)["drive-bar"].firstMatch.waitForExistence(timeout: 10), app.debugDescription)
         shot("local-shared")
 

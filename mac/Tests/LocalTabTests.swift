@@ -26,7 +26,7 @@ final class LocalTabTests: XCTestCase {
         stage = WebStage(frame: NSRect(x: 0, y: 0, width: 1000, height: 700))
         window.contentView = stage
         window.orderFrontRegardless()
-        views = WebViews(stage: stage, data: .nonPersistent())
+        views = WebViews(stage: stage, persons: .nonPersistent(), agents: .nonPersistent())
         control = try await LocalControl.startWithTabs(dir: dir, host: views)
         agent = Agent(socket: control.socketPath(), token: try String(contentsOfFile: dir + "/agent.token", encoding: .utf8))
         try await agent.hello()
@@ -149,13 +149,120 @@ final class LocalTabTests: XCTestCase {
         try await control.takeOver(id: id)
         let own = await control.tabs()
         let view = try XCTUnwrap(own.first { $0.tab.id == id }).view
-        try await views.load(view: view, url: pages.url("/page"))
+        try await views.load(view: view, url: pages.url("/page"), forAgent: false)
         try await pressAsPerson(view, id, selector: "a")
         for _ in 0..<100 where !pages.seen.contains("/leak") { try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertTrue(pages.seen.contains("/leak"), "\(pages.seen)")
     }
 
+    /// An agent's tab has nothing of what the person signed in to in a tab of their own.
+    func testThePersonsTabsAndAnAgentsDoNotShareSignIns() async throws {
+        let mine = try await control.openTab(url: pages.url("/page"))
+        try await eventually("the page", mine.view) { $0.contains("Waiting") }
+        let kept = try await inPage(mine.view, "document.cookie = 'who=person; path=/'; return document.cookie")
+        XCTAssertEqual(kept, "who=person")
+
+        let (_, view) = try await agentsTab("/page2")
+        let seen = try await inPage(view, "return document.cookie")
+        XCTAssertEqual(seen, "")
+    }
+
+    /// A frame of another origin is told who drives as the page is; nobody arms it, so nothing of an agent's gets in.
+    func testAnAgentsPressAndTextDoNotReachAFrameNobodyArmed() async throws {
+        let other = try await Pages.start()
+        defer { other.stop() }
+        let (id, view) = try await agentsTab("/frames/\(other.port)")
+        try await eventually("the frames", view) { $0.contains("other ready") && $0.contains("boxed ready") }
+
+        for y in [20.0, 140.0] { _ = try await views.press(view: view, x: 50, y: y, token: "t") }
+        try await Task.sleep(for: .seconds(1))
+        var said = try await inPage(view, "return document.body.innerText")
+        XCTAssertFalse(said.contains("pressed"), said)
+
+        // The person's presses get there, and leave the other origin's field with the focus.
+        try await control.takeOver(id: id)
+        try await pressAsPerson(view, id, at: CGPoint(x: 50, y: 140))
+        try await eventually("the person's press", view) { $0.contains("boxed pressed") }
+        try await pressAsPerson(view, id, at: CGPoint(x: 250, y: 20))
+        try await control.handBack(id: id)
+        _ = try await views.insert(view: view, text: "agent", token: "u")
+        try await Task.sleep(for: .seconds(1))
+        said = try await inPage(view, "return document.body.innerText")
+        XCTAssertFalse(said.contains("typed agent"), said)
+
+        // The same field takes the person's text, so it was there to be typed into.
+        try await control.takeOver(id: id)
+        let page = try XCTUnwrap(views.page(view))
+        await page.tell()
+        _ = page.web.perform(#selector(NSStandardKeyBindingResponding.insertText(_:)), with: "mine")
+        try await eventually("the person's text", view) { $0.contains("other typed mine") }
+    }
+
+    func testASharedTabOfThePersonsStaysOnTheSiteThatWasShared() async throws {
+        let other = try await Pages.start()
+        defer { other.stop() }
+        let mine = try await control.openTab(url: other.url("/page"))
+        let id = mine.tab.id
+        try await eventually("the page", mine.view) { $0.contains("Waiting") }
+        try await views.load(view: mine.view, url: pages.url("/page"), forAgent: false)
+        try await control.setShared(id: id, shared: true)
+        try await control.handBack(id: id)
+        let page = try await read(id)
+        XCTAssertTrue(page.contains("Waiting"), page)
+
+        let away = try await agent.tool("navigate", ["session": id, "url": other.url("/elsewhere")])
+        XCTAssertTrue(away.failed && away.all.contains("shared this tab for"), away.all)
+        XCTAssertFalse(other.seen.contains("/elsewhere"), "\(other.seen)")
+        _ = try await agent.tool("back", ["session": id])
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(views.page(mine.view)?.web.url?.absoluteString, pages.url("/page"))
+    }
+
+    /// What the person had in the tab while they held it is not an agent's to go back to and read.
+    func testWhatThePersonSawStaysTheirsAfterTheHandBack() async throws {
+        let (id, view) = try await agentsTab("/page")
+        try await control.takeOver(id: id)
+        try await views.load(view: view, url: pages.url("/page-mine"), forAgent: false)
+        try await views.load(view: view, url: pages.url("/page2"), forAgent: false)
+        try await control.handBack(id: id)
+        var page = try await read(id)
+        XCTAssertTrue(page.contains("Waiting"), page)
+
+        _ = try await agent.tool("back", ["session": id])
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(views.page(view)?.web.url?.absoluteString, pages.url("/page-mine"))
+        page = try await read(id)
+        XCTAssertTrue(page.contains("withheld") && !page.contains("Waiting"), page)
+    }
+
+    func testTakingATabStopsAnAgentsLoad() async throws {
+        let (id, view) = try await agentsTab("/page")
+        let slow = pages.url("/slow")
+        let loading = Task { [agent = agent!] in try await agent.tool("navigate", ["session": id, "url": slow]) }
+        for _ in 0..<100 where !pages.seen.contains("/slow") { try await Task.sleep(for: .milliseconds(50)) }
+        try await control.takeOver(id: id)
+        let answer = try await loading.value
+        XCTAssertTrue(answer.failed && answer.all.contains("person"), answer.all)
+        // Past the time the server takes to answer.
+        try await Task.sleep(for: .seconds(4))
+        XCTAssertEqual(views.page(view)?.web.url?.absoluteString, pages.url("/page"))
+    }
+
     // MARK: helpers
+
+    /// A tab an agent opens and takes to `path`, with the view it is shown in.
+    private func agentsTab(_ path: String) async throws -> (id: String, view: String) {
+        let opened = try await agent.tool("session_open", ["engine": "webkit", "purpose": "a test", "policy": "act"])
+        let id = try XCTUnwrap(opened.after("session: "), opened.all)
+        try await act("navigate", ["session": id, "url": pages.url(path)])
+        let own = await control.tabs()
+        return (id, try XCTUnwrap(own.first { $0.tab.id == id }).view)
+    }
+
+    private func inPage(_ view: String, _ script: String) async throws -> String {
+        let web = try XCTUnwrap(views.page(view)).web
+        return try await web.callAsyncJavaScript(script, arguments: [:], in: nil, contentWorld: .page) as? String ?? ""
+    }
 
     private func read(_ id: String) async throws -> String {
         try await agent.tool("snapshot", ["session": id, "full": true]).all
@@ -196,6 +303,15 @@ final class LocalTabTests: XCTestCase {
 
     /// A press that comes to the view as AppKit's would, with the tab shown in the frame.
     private func pressAsPerson(_ view: String, _ id: String, selector: String) async throws {
+        let web = try XCTUnwrap(views.page(view)).web
+        let found = try await web.callAsyncJavaScript(
+            "const r = document.querySelector(selector).getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]",
+            arguments: ["selector": selector], in: nil, contentWorld: .page)
+        let point = try XCTUnwrap(found as? [Double])
+        try await pressAsPerson(view, id, at: CGPoint(x: point[0], y: point[1]))
+    }
+
+    private func pressAsPerson(_ view: String, _ id: String, at point: CGPoint) async throws {
         let page = try XCTUnwrap(views.page(view))
         let tab = WebTabView(page: page, home: stage) { [control = control!] in try await control.personInput(id: id, acts: $0) }
         tab.frame = stage.bounds
@@ -203,11 +319,7 @@ final class LocalTabTests: XCTestCase {
         tab.layout()
         tab.driving = true
         let web = page.web
-        let found = try await web.callAsyncJavaScript(
-            "const r = document.querySelector(selector).getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]",
-            arguments: ["selector": selector], in: nil, contentWorld: .page)
-        let point = try XCTUnwrap(found as? [Double])
-        let at = web.convert(NSPoint(x: point[0], y: web.isFlipped ? point[1] : web.bounds.height - point[1]), to: nil)
+        let at = web.convert(NSPoint(x: point.x, y: web.isFlipped ? point.y : web.bounds.height - point.y), to: nil)
         for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
             let event = try XCTUnwrap(
                 NSEvent.mouseEvent(
@@ -377,7 +489,7 @@ private final class Pages: @unchecked Sendable {
 
     func stop() { listener.cancel() }
 
-    private var port: UInt16 { listener.port?.rawValue ?? 0 }
+    var port: UInt16 { listener.port?.rawValue ?? 0 }
 
     func url(_ path: String) -> String { "http://127.0.0.1:\(port)\(path)" }
 
@@ -392,13 +504,47 @@ private final class Pages: @unchecked Sendable {
             if path == "/hop" {
                 answer = "HTTP/1.1 302 Found\r\nLocation: http://localhost:\(self.port)/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             } else {
-                let body = path.hasPrefix("/page") ? self.page : "<!doctype html><title>Other</title><p>Other</p>"
+                let body: String
+                if path.hasPrefix("/page") {
+                    body = self.page
+                } else if path.hasPrefix("/frames/") {
+                    body = Self.frames(of: path.dropFirst("/frames/".count))
+                } else if path.hasPrefix("/inner") {
+                    body = Self.inner
+                } else {
+                    body = "<!doctype html><title>Other</title><p>Other</p>"
+                }
                 answer = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\n"
                     + "Cache-Control: no-store\r\nConnection: close\r\n\r\n\(body)"
             }
-            connection.send(content: Data(answer.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            DispatchQueue.global().asyncAfter(deadline: .now() + (path == "/slow" ? 3 : 0)) {
+                connection.send(content: Data(answer.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            }
         }
     }
+
+    /// A page with two frames of another origin, one of them sandboxed. What happens in them is listed below them.
+    private static func frames(of port: Substring) -> String {
+        """
+        <!doctype html><meta charset=utf-8><title>Frames</title><body style="margin:0">
+        <p id=said style="position:absolute;top:240px"></p>
+        <script>addEventListener('message', e => said.textContent += e.data + '; ')</script>
+        <iframe src="http://127.0.0.1:\(port)/inner" style="position:absolute;left:0;top:0;width:400px;height:100px;border:0"></iframe>
+        <iframe sandbox="allow-scripts" src="http://127.0.0.1:\(port)/inner?boxed" style="position:absolute;left:0;top:120px;width:400px;height:100px;border:0"></iframe>
+        """
+    }
+
+    private static let inner = """
+        <!doctype html><meta charset=utf-8><title>Inner</title><body style="margin:0">
+        <button style="position:absolute;left:0;top:0;width:100px;height:40px">Go</button>
+        <input style="position:absolute;left:150px;top:0;width:200px;height:40px">
+        <script>
+          const who = location.search ? 'boxed' : 'other';
+          document.querySelector('button').onclick = () => parent.postMessage(who + ' pressed', '*');
+          document.querySelector('input').oninput = e => parent.postMessage(who + ' typed ' + e.target.value, '*');
+          onload = () => parent.postMessage(who + ' ready', '*');
+        </script>
+        """
 
     private var page: String {
         """
