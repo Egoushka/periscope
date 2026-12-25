@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use rand::Rng;
+use rand::RngExt;
 use serde::Deserialize;
 use url::Url;
 
@@ -91,9 +91,9 @@ impl Pairing {
             let base = parse_address(&address)?;
             let http = client(&base, &tls())?;
             let code: String = {
-                let mut rng = rand::thread_rng();
+                let mut rng = rand::rng();
                 (0..CODE_LEN)
-                    .map(|_| char::from(LETTERS[rng.gen_range(0..LETTERS.len())]))
+                    .map(|_| char::from(LETTERS[rng.random_range(0..LETTERS.len())]))
                     .collect()
             };
             let body = serde_json::json!({
