@@ -13,6 +13,8 @@ pub enum Engine {
     Lightpanda,
     Chromium,
     Firefox,
+    /// The system web view of the app this control plane runs inside. It is there only in a hosted registry.
+    Webkit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -23,12 +25,13 @@ pub enum Tier {
     Full,
 }
 
-pub const ALL: [Engine; 5] = [
+pub const ALL: [Engine; 6] = [
     Engine::Fetch,
     Engine::Moli,
     Engine::Lightpanda,
     Engine::Chromium,
     Engine::Firefox,
+    Engine::Webkit,
 ];
 
 impl Engine {
@@ -39,6 +42,7 @@ impl Engine {
             Engine::Lightpanda => "lightpanda",
             Engine::Chromium => "chromium",
             Engine::Firefox => "firefox",
+            Engine::Webkit => "webkit",
         }
     }
 
@@ -58,7 +62,7 @@ impl Engine {
         match self {
             Engine::Fetch => Tier::Fetch,
             Engine::Moli | Engine::Lightpanda => Tier::Light,
-            Engine::Chromium | Engine::Firefox => Tier::Full,
+            Engine::Chromium | Engine::Firefox | Engine::Webkit => Tier::Full,
         }
     }
 
@@ -66,6 +70,7 @@ impl Engine {
         match self {
             Engine::Fetch => "none",
             Engine::Firefox => "bidi",
+            Engine::Webkit => "native",
             _ => "cdp",
         }
     }
@@ -130,6 +135,8 @@ pub struct EngineInfo {
 #[derive(Debug, Clone)]
 pub struct Registry {
     engines: Vec<EngineConfig>,
+    /// The one engine the surrounding app provides itself; then no other engine is there.
+    hosted: Option<Engine>,
 }
 
 fn default_stats(base: &str) -> Option<String> {
@@ -154,7 +161,8 @@ impl Registry {
         let engines = ALL
             .into_iter()
             .map(|e| {
-                if e == Engine::Fetch {
+                // Neither has an address: fetch is built in, and a web view comes with a hosted registry.
+                if matches!(e, Engine::Fetch | Engine::Webkit) {
                     return EngineConfig {
                         engine: e,
                         base_url: None,
@@ -173,7 +181,15 @@ impl Registry {
                 }
             })
             .collect();
-        Registry { engines }
+        Registry { engines, hosted: None }
+    }
+
+    /// A registry for an app that shows the pages itself: `engine` is the only one, and no address is involved.
+    pub fn hosted(engine: Engine) -> Self {
+        Registry {
+            hosted: Some(engine),
+            ..Self::from_vars(&HashMap::new())
+        }
     }
 
     /// Host names of every configured engine and stats URL; page traffic must never reach them.
@@ -196,7 +212,10 @@ impl Registry {
 
     /// Fetch is always there; the rest need a configured URL. Configured is not reachable: `Manager::engines` probes.
     pub fn configured(&self, e: Engine) -> bool {
-        e == Engine::Fetch || self.config(e).is_some_and(|c| c.base_url.is_some())
+        match self.hosted {
+            Some(h) => e == h,
+            None => e == Engine::Fetch || self.config(e).is_some_and(|c| c.base_url.is_some()),
+        }
     }
 
     /// `unreachable` holds, per configured engine that a probe could not reach, the reason.
@@ -206,6 +225,8 @@ impl Registry {
         unreachable: &HashMap<Engine, String>,
     ) -> Vec<EngineInfo> {
         ALL.into_iter()
+            // A server has no web view to offer, so it does not list one.
+            .filter(|e| *e != Engine::Webkit || self.hosted == Some(Engine::Webkit))
             .map(|e| {
                 let configured = self.configured(e);
                 let reason = if configured {
@@ -234,9 +255,10 @@ impl Registry {
                 Engine::Lightpanda,
                 Engine::Chromium,
                 Engine::Firefox,
+                Engine::Webkit,
                 Engine::Fetch,
             ],
-            Driver::Human => &[Engine::Chromium, Engine::Moli, Engine::Firefox],
+            Driver::Human => &[Engine::Chromium, Engine::Moli, Engine::Firefox, Engine::Webkit],
         };
         order
             .iter()
@@ -407,6 +429,20 @@ mod tests {
         assert_eq!(none.auto_order(Driver::Agent), vec![Engine::Fetch]);
         assert!(none.auto_order(Driver::Human).is_empty());
         assert!(none.full_engines().is_empty());
+    }
+
+    #[test]
+    fn a_hosted_registry_has_the_apps_web_view_and_nothing_else() {
+        let app = Registry::hosted(Engine::Webkit);
+        assert_eq!(app.auto_order(Driver::Agent), vec![Engine::Webkit]);
+        assert_eq!(app.auto_order(Driver::Human), vec![Engine::Webkit]);
+        assert!(!app.configured(Engine::Fetch));
+        let listed = |r: &Registry| {
+            r.infos(&CostBook::in_memory(), &HashMap::new()).iter().map(|e| e.name).collect::<Vec<_>>()
+        };
+        assert!(listed(&app).contains(&"webkit"));
+        let server = Registry::from_vars(&vars(&[("PERISCOPE_ENGINE_WEBKIT", "http://w:1")]));
+        assert!(!server.configured(Engine::Webkit) && !listed(&server).contains(&"webkit"));
     }
 
     #[test]

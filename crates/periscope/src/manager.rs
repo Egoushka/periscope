@@ -1557,6 +1557,7 @@ impl Manager {
                     continue;
                 }
                 s.handoff.stop();
+                s.page.person_drives(true);
                 if !s.engine.can_host_input() {
                     closing.push(s.id.clone());
                     continue;
@@ -1840,6 +1841,7 @@ impl Manager {
         let _ = handoff.ready();
         if req.driver == Driver::Human {
             let _ = handoff.takeover();
+            page.person_drives(true);
             page.hold_downloads(false).await;
         }
         let mut audit = AuditLog::persisted(&people::data_root(&self.data_dir, &req.person), &id);
@@ -2125,6 +2127,12 @@ impl Manager {
         Ok(visible(&sessions, id, who)?.handoff.person_drove())
     }
 
+    /// Whether agents can see this session at all.
+    pub async fn shared(&self, who: &Who, id: &str) -> Result<bool, ManagerError> {
+        let sessions = self.sessions.lock().await;
+        Ok(visible(&sessions, id, who)?.owner_tier != Caller::Owner)
+    }
+
     pub async fn is_blocked(&self, who: &Who, id: &str, url: &str) -> Result<bool, ManagerError> {
         let sessions = self.sessions.lock().await;
         Ok(visible(&sessions, id, who)?.blocks.is_blocked(url))
@@ -2160,6 +2168,7 @@ impl Manager {
         s.handoff
             .takeover()
             .map_err(|e| ManagerError::Conflict(e.to_string()))?;
+        s.page.person_drives(true);
         s.url_at_handoff = s.page.url().await.unwrap_or_default();
         // Sticky until the hand-back: a `handoff` call made while the person already drives must not turn
         // their own take-over into one the agent asked for.
@@ -2189,6 +2198,7 @@ impl Manager {
         s.handoff
             .request(reason)
             .map_err(|e| ManagerError::Conflict(e.to_string()))?;
+        s.page.person_drives(true);
         s.last_activity = util::unix_now();
         s.done_when = done_when;
         s.url_at_handoff = s.page.url().await.unwrap_or_default();
@@ -2260,6 +2270,7 @@ impl Manager {
         s.handoff
             .handback()
             .map_err(|e| ManagerError::Conflict(e.to_string()))?;
+        s.page.person_drives(false);
         s.page.hold_downloads(true).await;
         let after = s.page.url().await.unwrap_or_default();
         let before = s.url_at_handoff.clone();
@@ -2279,6 +2290,31 @@ impl Manager {
             .send(json!({"type": "state", "state": s.handoff.state()}));
         s.released.notify_waiters();
         Ok((self.view(s, tier).await, readback))
+    }
+
+    /// The person lets agents see a tab of theirs, or takes that back. A tab an agent is driving when it is
+    /// taken back becomes the person's at once: hiding it must not leave an act running on it.
+    pub async fn share(&self, who: &Who, id: &str, shared: bool, actor: &str) -> Result<SessionView, ManagerError> {
+        if who.tier != Caller::Owner {
+            return Err(ManagerError::NotFound);
+        }
+        let mut sessions = self.sessions.lock().await;
+        let s = visible_mut(&mut sessions, id, who)?;
+        if !shared {
+            if s.handoff.agent_may_act() {
+                s.handoff.takeover().map_err(|e| ManagerError::Conflict(e.to_string()))?;
+                s.page.person_drives(true);
+                s.url_at_handoff = s.page.url().await.unwrap_or_default();
+                s.unasked = true;
+            }
+            self.approvals.withdraw(id);
+        }
+        s.owner_tier = if shared { Caller::Act } else { Caller::Owner };
+        s.last_activity = util::unix_now();
+        let what = if shared { "tab_shared" } else { "tab_private" };
+        s.audit.record(actor, what, "by the person", "ok");
+        let _ = s.events.send(json!({"type": "state", "state": s.handoff.state()}));
+        Ok(self.view(s, who.tier).await)
     }
 
     /// While the person drives, ends the hand-off when its `done_when` holds on the current page.
