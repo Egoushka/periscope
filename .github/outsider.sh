@@ -1,51 +1,86 @@
 #!/usr/bin/env bash
-# Clean-install check: acts as a stranger on a bare machine. Fresh HOME, an empty working directory, a bare PATH, nothing
-# from this checkout. A stranger installs periscope from its published release: the control-plane image that the release
-# tag pushes to ghcr.io. This finds the latest published release, then proves the image for that version can be pulled
-# anonymously (its manifest answers), and that the release names the version the image carries.
-# Exit 0 only when every step worked. No published release is a failure, not a skip.
-# Optional: GH_TOKEN raises the GitHub API rate limit; it is never required.
+# Clean-install check: takes periscope as a stranger would (fresh HOME, empty folder, bare PATH, nothing from
+# this checkout). The repo is a docs-and-compose product with no release object of its own: a stranger clones
+# it and runs the compose file, so this fetches the default branch. It proves the README names a clone that
+# works, every relative Markdown link resolves, every file the README tells you to open exists, every
+# setting the README and the configuration page document is read by the code or the compose file, and the compose file is valid with
+# the control plane and four engines. With docker on the PATH it also validates the rendered compose file and
+# checks that the published images exist, without pulling them. A repo that cannot be fetched is a failure,
+# never a skip.
 set -euo pipefail
 
-REPO=Egoushka/periscope
-IMAGE=egoushka/periscope
+repo=Egoushka/periscope
+name=periscope
 
-fail() { echo "OUTSIDER-FAIL: $*" >&2; exit 1; }
+if [[ -z "${OUTSIDER_CLEAN:-}" ]]; then
+  self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  work=$(mktemp -d)
+  mkdir -p "$work/home" "$work/cwd" "$work/tmp"
+  cd "$work/cwd"
+  exec env -i HOME="$work/home" TMPDIR="$work/tmp" PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \
+    OUTSIDER_CLEAN=1 OUTSIDER_WORK="$work" bash "$self"
+fi
+trap 'rm -rf "$OUTSIDER_WORK"' EXIT
 
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-export HOME="$work/home"
-mkdir -p "$HOME" "$work/empty"
-cd "$work/empty"
-export PATH=/usr/local/bin:/usr/bin:/bin
-unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME
+step() { printf '\n== %s\n' "$*"; }
+die() { printf 'OUTSIDER-FAIL: %s\n' "$*" >&2; exit 1; }
+command -v curl >/dev/null || die "curl is not on the bare PATH"
+command -v tar >/dev/null || die "tar is not on the bare PATH"
 
-command -v curl >/dev/null || fail "curl is required on the machine"
+step "fetch the default branch of $repo"
+mkdir -p "$HOME/src"
+curl -fsSL "https://github.com/$repo/archive/HEAD.tar.gz" -o "$HOME/archive.tar.gz" || die "cannot download $repo: a stranger could not either"
+tar -xzf "$HOME/archive.tar.gz" -C "$HOME/src" --strip-components=1
+cd "$HOME/src"
 
-auth=()
-[ -z "${GH_TOKEN:-}" ] || auth=(-H "Authorization: Bearer $GH_TOKEN")
+step "README names the quick start and a licence"
+grep -q "git clone .*github.com/$repo" README.md || die "README does not clone $repo"
+grep -q 'cargo build -p periscope' README.md || die "README has no 'cargo build -p periscope' quick start"
+grep -rq 'docker compose .*deploy/compose.yaml' README.md docs/guide || die "neither README nor docs/guide starts deploy/compose.yaml"
+[[ -f deploy/compose.yaml ]] || die "the quick start needs deploy/compose.yaml, which is not in the repo"
+[[ -f LICENSE ]] || die "no LICENSE"
 
-echo "== latest release of $REPO"
-code=$(curl -sS -o "$work/latest.json" -w '%{http_code}' ${auth[@]+"${auth[@]}"} \
-  -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/releases/latest") \
-  || fail "could not reach the GitHub API"
-case "$code" in
-  200) ;;
-  404) fail "$REPO has no published release yet; there is nothing to install" ;;
-  403 | 429) fail "GitHub API rate limit (HTTP $code); set GH_TOKEN and retry" ;;
-  *) fail "GitHub API answered HTTP $code" ;;
-esac
-tag=$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' "$work/latest.json" | head -n 1)
-[ -n "$tag" ] || fail "the latest release has no tag_name"
-version=${tag#v}
-echo "latest: $tag"
+step "every relative Markdown link and every file the README names resolves"
+checked=0
+while IFS= read -r file; do
+  dir=$(dirname "$file")
+  while IFS= read -r target; do
+    path=${target%%#*}
+    [[ -n "$path" ]] || continue
+    [[ -e "$dir/$path" ]] || die "$file links $target, which is not in the repo"
+    checked=$((checked + 1))
+  done < <(grep -o ']([^)]*)' "$file" | sed 's/^](\(.*\))$/\1/' | grep -v -E '^(https?:|mailto:|#)' || true)
+done < <(find . -name '*.md' -not -path '*/node_modules/*' | sort)
+for path in $(grep -o '`[A-Za-z0-9_./-]*\.\(md\|yaml\)`' README.md | tr -d '`' | sort -u); do
+  [[ -e "$path" ]] || die "README names $path, which is not in the repo"
+  checked=$((checked + 1))
+done
+echo "$checked references"
 
-echo "== the control-plane image for $version can be pulled anonymously"
-token=$(curl -fsS "https://ghcr.io/token?scope=repository:$IMAGE:pull" | sed -n 's/.*"token": *"\([^"]*\)".*/\1/p') \
-  || fail "ghcr.io gave no anonymous pull token for $IMAGE"
-[ -n "$token" ] || fail "ghcr.io gave no anonymous pull token for $IMAGE"
-code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" \
-  -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json' \
-  "https://ghcr.io/v2/$IMAGE/manifests/$version") || fail "could not reach ghcr.io"
-[ "$code" = 200 ] || fail "ghcr.io/$IMAGE:$version answered HTTP $code; the release has no image to run"
-echo "ghcr.io/$IMAGE:$version is published"
+step "every setting the README and the configuration page document is read by the code or the compose file"
+for var in $(grep -oh '`PERISCOPE_[A-Z_]*`' README.md docs/guide/configuration.md | tr -d '`' | sort -u); do
+  grep -rqs -- "$var" crates deploy || die "the docs name $var, which nothing in crates/ or deploy/ reads"
+  echo "ok   $var"
+done
+
+step "the compose file has the control plane and the four engines"
+for service in periscope chromium firefox moli lightpanda; do
+  grep -q "^  $service:" deploy/compose.yaml || die "deploy/compose.yaml has no service '$service'"
+  echo "ok   $service"
+done
+
+step "first run from the README"
+if command -v docker >/dev/null && docker compose version >/dev/null 2>&1; then
+  PERISCOPE_PROFILE_KEY=placeholder PERISCOPE_OWNER_TOKEN=placeholder PERISCOPE_AGENT_TOKEN=placeholder \
+    docker compose -f deploy/compose.yaml config -q || die "docker compose rejects deploy/compose.yaml"
+  echo "compose file renders"
+  for image in $(sed -n 's/.*image: \${[A-Z_]*:-\([^}]*\)}.*/\1/p' deploy/compose.yaml | sort -u); do
+    docker manifest inspect "$image" >/dev/null 2>&1 || die "the compose file's image $image is not published"
+    echo "ok   $image"
+  done
+else
+  echo "compose render and image check not run: docker with the compose plugin is not on the bare PATH"
+fi
+
+echo
+echo "OUTSIDER-OK: $name: quick start, links, settings and compose file check out from the default branch"
