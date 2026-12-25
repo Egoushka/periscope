@@ -73,7 +73,7 @@ final class HubTabTests: XCTestCase {
         XCTAssertTrue(code.waitForExistence(timeout: 15), app.debugDescription)
         if let name { shot(name) }
         let shown = (code.value as? String ?? code.label).replacingOccurrences(of: " ", with: "")
-        XCTAssertEqual(shown.count, 10)
+        XCTAssertEqual(shown.count, 14)
         XCTAssertEqual(String(decoding: try ask("accept", "POST", shown), as: UTF8.self), "true", "the hub had no such code")
         let account = text("pairing-account")
         XCTAssertTrue(account.waitForExistence(timeout: 15), app.debugDescription)

@@ -31,7 +31,7 @@ The `mac` workflow runs the same and keeps the UI test's screenshots.
 
 ## Sign-in
 
-The app never holds a token of the hub. It makes a P-256 key (in the Secure Enclave when the Mac has one), shows a code of ten letters made from that key and opens the hub's page `/devices` in your browser. You sign in there as usual and accept only if the code is the same. The app then names the account that accepted it; continue only if it is yours. After that the app signs a fresh challenge for each sign-in, which lasts 15 minutes and stays in memory. Removing the Mac on that page ends it at once. The endpoints are in [`docs/contract.md`](../docs/contract.md), the reasons in [`docs/specs/2026-12-24-device-key.md`](../docs/specs/2026-12-24-device-key.md).
+The app never holds a token of the hub. It makes a P-256 key (in the Secure Enclave when the Mac has one), shows a code of fourteen letters made from that key and opens the hub's page `/devices` in your browser. You sign in there as usual and accept only if the code is the same. The app then names the account that accepted it; continue only if it is yours. After that the app signs a fresh challenge for each sign-in, which lasts 15 minutes and stays in memory. Removing the Mac on that page ends it at once. The endpoints are in [`docs/contract.md`](../docs/contract.md), the reasons in [`docs/specs/2026-12-24-device-key.md`](../docs/specs/2026-12-24-device-key.md).
 
 The hub's address, the device's id and its key are one keychain item named `Periscope hub`. The address must be `https`, except on this Mac itself. An owner token that an earlier build kept there is deleted when the app reads it.
 An ad hoc signature changes with every build, so macOS may ask once per build whether the new app may read that item.

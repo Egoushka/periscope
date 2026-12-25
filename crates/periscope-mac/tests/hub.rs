@@ -136,7 +136,7 @@ async fn pairs_once_and_signs_in_again_with_no_question() {
     let key: Arc<dyn DeviceKey> = Arc::new(SoftKey::new());
     let asking = Pairing::start(fake.address(), "Test Mac".into(), key.clone()).await.unwrap();
     let code = asking.code();
-    assert!(code.len() == 10 && code.bytes().all(|b| b"BCDFGHJKLMNPQRSTVWXZ".contains(&b)), "{code}");
+    assert!(code.len() == 14 && code.bytes().all(|b| b"BCDFGHJKLMNPQRSTVWXZ".contains(&b)), "{code}");
     assert_eq!(asking.page(), format!("{}/devices", fake.address()));
     assert_eq!(asking.clone().check().await, Ok(Paired::Waiting));
     assert!(fake.accept(&code));

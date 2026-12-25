@@ -781,13 +781,13 @@ async fn without_a_public_address_only_a_loopback_origin_is_signed() {
     }
 }
 
-/// The code as the two-sided rule gives it, worked out here apart from the hub: ten of twenty letters from a hash of the key.
+/// The code as the two-sided rule gives it, worked out here apart from the hub: fourteen of twenty letters from a hash of the key.
 fn code_of(key: &Key) -> String {
     let mut h = Sha256::new();
     h.update(b"periscope-device-code\n");
     h.update(B64.decode(key.public()).unwrap());
     let mut n = u128::from_be_bytes(h.finalize()[..16].try_into().unwrap());
-    (0..10)
+    (0..14)
         .map(|_| {
             let c = b"BCDFGHJKLMNPQRSTVWXZ"[(n % 20) as usize];
             n /= 20;

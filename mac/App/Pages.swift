@@ -98,8 +98,8 @@ final class SignInPage: NSView, NSTextFieldDelegate {
         problem.words = store.problem ?? ""
         problem.isHidden = store.problem == nil
         let asked = store.waiting
-        // Two groups of five are easier to compare than ten letters in a row.
-        let text = asked.map { "\($0.code.prefix(5)) \($0.code.dropFirst(5))" } ?? ""
+        // Two groups of seven are easier to compare than fourteen letters in a row.
+        let text = asked.map { "\($0.code.prefix(7)) \($0.code.dropFirst(7))" } ?? ""
         code.attributedStringValue = NSAttributedString(
             string: text,
             attributes: [.kern: 4, .font: NSFont.systemFont(ofSize: Size.page, weight: .bold), .foregroundColor: Palette.n12])

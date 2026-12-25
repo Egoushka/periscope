@@ -6,7 +6,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { POLL_MS } from './api';
 import { DevicesPage } from './devices-page';
 
-const asking = { id: 'p1', name: 'Kitchen MacBook', code: 'BCDFGHJKLM', askedAt: '2026-12-25T10:00:00Z' };
+const asking = { id: 'p1', name: 'Kitchen MacBook', code: 'BCDFGHJKLMNPQR', askedAt: '2026-12-25T10:00:00Z' };
 const paired = { id: 'd1', name: 'Desk MacBook', pairedAt: '2026-12-25T09:00:00Z', lastUsed: null };
 
 describe('DevicesPage', () => {
@@ -34,7 +34,7 @@ describe('DevicesPage', () => {
     answer([asking], []);
     const row = el.querySelector('[data-pairing="p1"]')!;
     expect(row.textContent).toContain('Kitchen MacBook');
-    expect(row.textContent).toContain('BCDFG HJKLM');
+    expect(row.textContent).toContain('BCDFGHJ KLMNPQR');
     expect(el.textContent).toContain('Accept only if the Mac is in front of you and shows the same code');
 
     button('[data-pairing="p1"]', 'Accept').click();

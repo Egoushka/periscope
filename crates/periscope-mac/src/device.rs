@@ -124,7 +124,7 @@ impl Pairing {
         .await
     }
 
-    /// The ten letters the person compares with the hub's page.
+    /// The fourteen letters the person compares with the hub's page.
     pub fn code(&self) -> String {
         self.code.clone()
     }

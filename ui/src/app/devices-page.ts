@@ -129,7 +129,7 @@ import { ApiService, Device, PairingRequest, poll } from './api';
     .name { font-size: var(--fs-15); line-height: 20px; font-weight: 600; color: var(--text); }
     .asked { font-size: var(--fs-13); line-height: 20px; color: var(--text-2); }
     .unsaved { display: block; font-size: var(--fs-13); line-height: 20px; color: var(--danger); }
-    .code { font-size: var(--fs-28); line-height: 36px; color: var(--text); font-weight: 600; letter-spacing: 0.08em; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .code { font-size: var(--fs-28); line-height: 36px; color: var(--text); font-weight: 600; letter-spacing: 0.08em; font-variant-numeric: tabular-nums; }
 
     .scroll { overflow-x: auto; padding: 2px; margin: -2px; }
     table { width: 100%; border-collapse: collapse; }
@@ -224,7 +224,7 @@ export class DevicesPage {
   }
 
   protected grouped(code: string) {
-    return `${code.slice(0, 5)} ${code.slice(5)}`;
+    return `${code.slice(0, 7)} ${code.slice(7)}`;
   }
 
   protected ago(iso: string) {

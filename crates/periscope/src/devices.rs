@@ -33,8 +33,9 @@ const MAX_CHALLENGES_PER_WINDOW: usize = 30;
 const MAX_PER_DEVICE: usize = 8;
 /// derive: 64 characters names any Mac and fits the page's row
 const MAX_NAME: usize = 64;
-/// derive: ten of twenty letters are 43 bits, out of reach of grinding keys in the 5 minutes; eight (34.6 bits) are not
-const CODE_LEN: usize = 10;
+/// derive: fourteen of twenty letters are 60 bits. Whoever relays a request is not bound by its 5 minutes, and can search
+/// ten (43 bits) on a few graphics cards.
+const CODE_LEN: usize = 14;
 /// RFC 8628 section 6.1: no vowels, so a code spells no word.
 const CODE_LETTERS: &[u8; 20] = b"BCDFGHJKLMNPQRSTVWXZ";
 /// An uncompressed P-256 point, as `SecureEnclave.P256` exports it (X9.63).

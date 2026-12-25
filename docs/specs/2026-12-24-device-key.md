@@ -10,7 +10,7 @@ The app keeps the hub's owner token in the keychain and sends it with every requ
 
 A device is paired once, in the browser where the person is already signed in to the hub. The Mac makes a key pair, the hub keeps the public half with a name, and the private half never leaves the Mac. The owner token is not typed into the app at any time.
 
-1. The app makes a P-256 key in the Secure Enclave and shows a code of ten letters made from the public key.
+1. The app makes a P-256 key in the Secure Enclave and shows a code of fourteen letters made from the public key.
 2. The app opens the hub's page `/devices` in the browser. The person signs in there as today, sees the device's name and the code, compares it with the app's and accepts. The app then shows whose account accepted it and keeps the pairing only after its person confirms: anyone signed in to the hub can accept a request.
 3. For each connection the app signs a fresh challenge and gets a short sign-in, which it holds in memory only.
 
@@ -18,7 +18,7 @@ A device is paired once, in the browser where the person is already signed in to
 
 | Endpoint | Who may call it | What it does |
 |---|---|---|
-| `POST /api/devices/pairings` `{name, publicKey}` | anyone; rate-limited, at most 5 waiting, gone after 5 minutes | returns `{id, origin}`; the hub and the app each work the ten letters out of the public key, which is never sent as a code, so a key swapped on the way shows other letters; the same key asking again is the same request |
+| `POST /api/devices/pairings` `{name, publicKey}` | anyone; rate-limited, at most 5 waiting, gone after 5 minutes | returns `{id, origin}`; the hub and the app each work the fourteen letters out of the public key, which is never sent as a code, so a key swapped on the way shows other letters; the same key asking again is the same request |
 | `GET /api/devices/pairings/{id}` | the holder of the key, by signature | `waiting`, `accepted` with the device's id, or 404 |
 | `GET /api/devices/pairings`, `POST /api/devices/pairings/{id}/accept` | a signed-in person, cookie or proxy, with the `Origin` check of every write; never a device or an agent | lists what waits; binds the key to that person |
 | `POST /api/devices/{id}/challenge` | anyone; rate-limited | returns 32 random bytes, good once and for 60 seconds |
