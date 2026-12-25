@@ -45,9 +45,35 @@ pub fn cgroup_limit() -> Option<u64> {
     parse_cgroup_limit(&std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok()?)
 }
 
+/// What counts against the limit: the cgroup's memory without the file cache the kernel drops first. The process tree's
+/// RSS cannot say it: pages that processes share are counted once per process (Firefox: twice the real use), and the
+/// tmpfs folders are left out. `None` without a limit: the cgroup may then hold more than this engine.
+pub fn cgroup_used(dir: &Path) -> Option<u64> {
+    parse_cgroup_limit(&std::fs::read_to_string(dir.join("memory.max")).ok()?)?;
+    let current: u64 = std::fs::read_to_string(dir.join("memory.current")).ok()?.trim().parse().ok()?;
+    let stat = std::fs::read_to_string(dir.join("memory.stat")).ok()?;
+    let inactive: u64 = stat.lines().find_map(|l| l.strip_prefix("inactive_file "))?.trim().parse().ok()?;
+    Some(current.saturating_sub(inactive))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn used_is_the_cgroup_without_droppable_cache() {
+        let d = std::env::temp_dir().join(format!("engined-cgroup-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let put = |f: &str, v: &str| std::fs::write(d.join(f), v).unwrap();
+        assert_eq!(cgroup_used(&d), None);
+        put("memory.max", "1000\n");
+        put("memory.current", "700\n");
+        put("memory.stat", "anon 400\ninactive_file 200\nactive_file 100\n");
+        assert_eq!(cgroup_used(&d), Some(500));
+        put("memory.max", "max\n");
+        assert_eq!(cgroup_used(&d), None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn vmrss() {

@@ -216,7 +216,9 @@ impl ContextHost for DriverHost {
             .json()
             .await
             .map_err(|e| Error::Connect(e.to_string()))?;
-        Ok((v["rssBytes"].as_u64(), v["limitBytes"].as_u64()))
+        // usedBytes is null when the engine has no limit of its own.
+        let used = v["usedBytes"].as_u64().or_else(|| v["rssBytes"].as_u64());
+        Ok((used, v["limitBytes"].as_u64()))
     }
 
     async fn disconnect(&self) {
