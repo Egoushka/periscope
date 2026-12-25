@@ -9,6 +9,8 @@ pub mod hub;
 pub mod live;
 pub mod local;
 pub mod route;
+pub mod tabs;
+pub mod webkit;
 
 use std::future::Future;
 use std::sync::OnceLock;
