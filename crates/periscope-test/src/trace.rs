@@ -206,6 +206,11 @@ fn wants_shot(method: &str) -> bool {
     !matches!(method, "page.setViewport" | "page.clock")
 }
 
+/// The steps of one gesture. A swipe is a dozen of them, and a screenshot each would cost more than the gesture.
+fn is_pointer(method: &str) -> bool {
+    matches!(method, "page.mouseMove" | "page.mouseDown" | "page.mouseUp")
+}
+
 /// Calls a test repeats while it waits for something.
 fn only_looks(method: &str) -> bool {
     matches!(
@@ -256,6 +261,32 @@ struct Shot {
     image: std::result::Result<String, String>,
 }
 
+/// The last screenshot taken before an action, while it can still stand for the next one.
+#[derive(Default)]
+struct Recent {
+    shot: Option<Shot>,
+    /// The last call moved or pressed the pointer.
+    pointing: bool,
+}
+
+impl Recent {
+    /// The screenshot `method` can reuse, or `None` when a new one has to be taken.
+    fn before(&mut self, method: &str, page: &str, now: u64) -> Option<Shot> {
+        let pointer = is_pointer(method);
+        // A gesture changes the page, so what follows it is pictured again.
+        if std::mem::replace(&mut self.pointing, pointer) && !pointer {
+            self.shot = None;
+        }
+        self.shot.clone().filter(|s| (only_looks(method) || pointer) && s.page == page && now.saturating_sub(s.at) < SHOT_REUSE.as_millis() as u64)
+    }
+
+    fn done(&mut self, method: &str) {
+        if !only_looks(method) && !is_pointer(method) {
+            self.shot = None;
+        }
+    }
+}
+
 struct Open {
     page: Option<(String, Page)>,
     before: Option<Shot>,
@@ -296,7 +327,7 @@ struct Active {
     routed: HashMap<(String, String), String>,
     paused: HashMap<(String, String), String>,
     last_page: Option<(String, Page)>,
-    last_shot: Option<Shot>,
+    recent: Recent,
     /// Pages that did not draw in time. They are not asked again before an action.
     stuck: BTreeSet<String>,
     /// The pages seen, the frames of each, when each last said what it holds, and those that did not answer.
@@ -619,7 +650,7 @@ impl Recorder {
             routed: HashMap::new(),
             paused: HashMap::new(),
             last_page: None,
-            last_shot: None,
+            recent: Recent::default(),
             stuck: BTreeSet::new(),
             pages: BTreeMap::new(),
             frames: HashMap::new(),
@@ -808,7 +839,7 @@ impl Recorder {
                 a.secrets.typing(action, text);
             }
             a.open.insert(action, Open { page: page.clone(), before: None });
-            let recent = a.last_shot.clone().filter(|s| only_looks(method) && Some(&s.page) == id.as_ref() && now.saturating_sub(s.at) < SHOT_REUSE.as_millis() as u64);
+            let recent = id.as_ref().and_then(|id| a.recent.before(method, id, now));
             (a.run, action, recent, id.is_some_and(|id| a.stuck.contains(&id)))
         })?;
         if let (Some((id, page)), true) = (&page, wants_shot(method)) {
@@ -823,7 +854,7 @@ impl Recorder {
                 if shot.image.is_err() {
                     a.stuck.insert(id.clone());
                 }
-                a.last_shot = Some(shot.clone());
+                a.recent.shot = Some(shot.clone());
                 if let Some(open) = a.open.get_mut(&action) {
                     open.before = Some(shot);
                 }
@@ -891,9 +922,7 @@ impl Recorder {
                 line["error"] = json!({"kind": e.kind, "message": raw_cut(&e.message)});
             }
             a.write(Kind::Test, line);
-            if !only_looks(&s.method) {
-                a.last_shot = None;
-            }
+            a.recent.done(&s.method);
             let open = a.open.remove(&s.action);
             if let Some(message) = message {
                 a.failed.push_back(Failed { action: s.action, message: raw_cut(&message).to_string(), before: open.and_then(|o| o.before), after });
@@ -1377,6 +1406,36 @@ pub fn check(bytes: &[u8]) -> Checked {
 
 #[cfg(test)]
 mod tests {
+    use super::{Recent, Shot};
+
+    #[test]
+    fn the_calls_of_one_pointer_gesture_share_a_screenshot() {
+        let mut recent = Recent::default();
+        // (call, page, when, whether it needs a new screenshot)
+        let calls = [
+            ("locator.boundingBox", "a", 0, true),
+            ("page.mouseMove", "a", 5, false),
+            ("page.mouseDown", "a", 10, false),
+            ("page.mouseMove", "a", 400, false),
+            ("page.mouseMove", "a", 600, true),
+            ("page.mouseUp", "a", 610, false),
+            ("locator.isVisible", "a", 620, true),
+            ("page.mouseMove", "a", 630, false),
+            ("page.mouseMove", "b", 640, true),
+            ("page.mouseUp", "b", 650, false),
+            ("expect.toBeVisible", "b", 660, true),
+            ("page.mouseMove", "b", 670, true),
+            ("locator.click", "b", 680, true),
+            ("page.mouseMove", "b", 690, true),
+        ];
+        for (method, page, now, new) in calls {
+            let kept = recent.before(method, page, now);
+            assert_eq!(kept.is_none(), new, "{method} at {now}");
+            recent.shot = Some(kept.unwrap_or_else(|| Shot { page: page.into(), at: now, image: Ok(String::new()) }));
+            recent.done(method);
+        }
+    }
+
     use super::*;
 
     #[test]

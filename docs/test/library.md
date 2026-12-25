@@ -341,7 +341,9 @@ One JSON object a line. Events are held in memory and written once, when the tes
   already sent; what is not read by then counts as lost.
 - `check` refuses a trace with a count in `dropped`, `lost` or `leftOut`.
 - Before each action the recorder takes a screenshot and keeps it in memory, which slows the test. A page that does
-  not draw within 3 s is not asked again.
+  not draw within 3 s is not asked again. A call that only reads, and the `mouse.move`, `down` and `up` calls of one
+  gesture, reuse a screenshot of the same page younger than 500 ms, so the picture before a step of a gesture can be
+  that much older than the step.
 
 **The screenshots in a trace show the page**, with everything that is readable on it. Cleaning does not touch them.
 Whoever gets the trace, a CI artifact included, sees them. Treat the file as you would treat the page.
