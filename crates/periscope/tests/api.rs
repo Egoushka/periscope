@@ -2853,3 +2853,24 @@ async fn auto_that_settles_for_fetch_says_so_and_names_every_engine_that_refused
     assert_eq!(v["engine"], "fetch");
     assert!(v.get("degraded").is_none(), "{v}");
 }
+
+#[tokio::test]
+async fn flows_are_the_owners_over_rest() {
+    let r = chromium();
+    let body = || Some(serde_json::json!({"action": "start", "name": "x"}));
+    for (method, uri) in [
+        ("GET", "/api/flows"),
+        ("GET", "/api/flows/x"),
+        ("PUT", "/api/flows/x"),
+        ("DELETE", "/api/flows/x"),
+        ("GET", "/api/sessions/s/record"),
+        ("POST", "/api/sessions/s/record"),
+    ] {
+        let (status, _) = call(&r.state, method, uri, Some(AGENT), body()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+    let (status, _) = call(&r.state, "PUT", "/api/flows/x", Some(OWNER), body()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a file that does not parse");
+    let (status, list) = json(&r.state, "GET", "/api/flows", Some(OWNER), None).await;
+    assert_eq!((status, list), (StatusCode::OK, serde_json::json!([])));
+}

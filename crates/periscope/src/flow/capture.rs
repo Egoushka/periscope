@@ -13,6 +13,7 @@ use super::record::Recorder;
 use crate::driver_seam::{
     ByteStream, Download, DriverResult, InputEvent, PageDriver, RenderedPage,
 };
+use crate::handoff::Blocklist;
 use crate::netpolicy::NetPolicy;
 use crate::safety::mask_sensitive;
 
@@ -22,19 +23,38 @@ pub type Capture = Arc<Mutex<Option<Recorder>>>;
 pub struct Recording {
     pub inner: Arc<dyn PageDriver>,
     pub capture: Capture,
+    /// For an agent's recording: the pages withheld from it, which are not read on its behalf either.
+    pub withheld: Option<Blocklist>,
 }
 
 impl Recording {
-    /// The page as the recorder may see it. A page that cannot be read gives an empty one.
-    async fn seen(&self) -> Snapshot {
-        match self.inner.snapshot().await {
-            Ok(snap) => mask_sensitive(snap),
-            Err(_) => Snapshot {
-                url: self.inner.url().await.unwrap_or_default(),
-                title: String::new(),
-                nodes: Vec::new(),
-            },
+    /// The page as the recorder may see it. A page that cannot be read, or one withheld from an agent that
+    /// records, gives an empty one: not even its address goes into the flow.
+    pub async fn seen(&self) -> Snapshot {
+        let empty = || Snapshot {
+            url: String::new(),
+            title: String::new(),
+            nodes: Vec::new(),
+        };
+        let withheld = |url: &str| self.withheld.as_ref().is_some_and(|b| b.is_blocked(url));
+        let before = self.inner.url().await.unwrap_or_default();
+        if withheld(&before) {
+            return empty();
         }
+        let snap = match self.inner.snapshot().await {
+            Ok(snap) => mask_sensitive(snap),
+            Err(_) => {
+                return Snapshot {
+                    url: before,
+                    ..empty()
+                };
+            }
+        };
+        let after = self.inner.url().await.unwrap_or_default();
+        if withheld(&after) || withheld(&snap.url) {
+            return empty();
+        }
+        snap
     }
 
     async fn person(&self, recorder: &mut Recorder, event: &InputEvent) {
@@ -181,5 +201,90 @@ impl PageDriver for Recording {
     }
     fn frames(&self) -> DriverResult<BoxStream<'static, Vec<u8>>> {
         self.inner.frames()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use periscope_driver::Node;
+
+    use super::*;
+
+    const HELD: &str = "https://bank.test/account";
+
+    /// A page that stays on an address withheld from the agent.
+    #[derive(Default)]
+    struct Held(AtomicUsize);
+
+    #[async_trait]
+    impl PageDriver for Held {
+        async fn goto(&self, _: &str) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn back(&self) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn url(&self) -> DriverResult<String> {
+            Ok(HELD.into())
+        }
+        async fn snapshot(&self) -> DriverResult<Snapshot> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Snapshot {
+                url: HELD.into(),
+                title: String::new(),
+                nodes: vec![Node {
+                    role: "heading".into(),
+                    name: "Balance of Ada".into(),
+                    ..Node::default()
+                }],
+            })
+        }
+        async fn click(&self, _: &str) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn type_text(&self, _: &str, _: &str) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn select(&self, _: &str, _: &str) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn screenshot_png(&self) -> DriverResult<Vec<u8>> {
+            Ok(Vec::new())
+        }
+        async fn js_exception_count(&self) -> DriverResult<u32> {
+            Ok(0)
+        }
+        async fn close(&self) -> DriverResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agents_recording_reads_nothing_of_a_page_withheld_from_it() {
+        let page = Arc::new(Held::default());
+        let mut blocks = Blocklist::default();
+        blocks.block(HELD);
+        let capture: Capture = Arc::new(Mutex::new(Some(Recorder::new(
+            "away",
+            By::Agent,
+            vec![],
+            vec![],
+        ))));
+        let watched = Recording {
+            inner: page.clone(),
+            capture: capture.clone(),
+            withheld: Some(blocks),
+        };
+        // Leaving a withheld page is allowed; recording it is not.
+        watched.goto("https://ok.test/a").await.unwrap();
+        watched.goto("https://ok.test/b").await.unwrap();
+        assert_eq!(page.0.load(Ordering::SeqCst), 0);
+        let file = capture.lock().await.take().unwrap().finish(None).to_jsonl();
+        assert!(
+            !file.contains("Balance") && !file.contains("account"),
+            "{file}"
+        );
     }
 }

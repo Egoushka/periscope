@@ -1,4 +1,7 @@
 //! REST + live WebSocket (contract). The router is built from `AppState` so tests drive it directly.
+
+mod flows;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -385,6 +388,7 @@ pub fn router(st: AppState) -> Router {
         .route("/profiles", get(list_profiles))
         .route("/profiles/{name}", delete(delete_profile))
         .route("/profiles/{name}/save-from/{id}", post(save_profile))
+        .merge(flows::routes())
         .layer(middleware::from_fn_with_state(st.clone(), require_auth));
     let index = st.wwwroot.join("index.html");
     let statics = ServeDir::new(&st.wwwroot).fallback(ServeFile::new(index));

@@ -1,5 +1,7 @@
 //! MCP server (Streamable HTTP at `/mcp`). Tools call the session manager; page text is always
 //! wrapped as untrusted, actions return snapshot diffs, safety refusals name `handoff`.
+mod flow_tools;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -288,12 +290,12 @@ impl Mcp {
     pub fn new(m: Arc<Manager>) -> Self {
         Mcp {
             m,
-            tool_router: Self::tool_router(),
+            tool_router: Self::tool_router() + Self::flow_router(),
         }
     }
 
     pub fn tool_names() -> Vec<String> {
-        Self::tool_router()
+        (Self::tool_router() + Self::flow_router())
             .list_all()
             .into_iter()
             .map(|t| t.name.to_string())
@@ -1359,6 +1361,8 @@ mod tests {
         let mut names = Mcp::tool_names();
         names.sort();
         let mut want = [
+            "flow_list",
+            "flow_record",
             "session_open",
             "navigate",
             "snapshot",

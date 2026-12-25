@@ -144,6 +144,9 @@ pub struct Expect {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Step {
     pub method: Method,
+    /// Where the step was recorded: a replay takes it on no other host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<Target>,
     #[serde(default, skip_serializing_if = "Params::is_empty")]
@@ -158,6 +161,7 @@ impl Step {
     pub fn new(method: Method) -> Step {
         Step {
             method,
+            host: None,
             target: None,
             params: Params::default(),
             expect: None,
@@ -270,6 +274,10 @@ impl Step {
         need(
             !self.method.has_target() || self.target.is_some(),
             "a target",
+        )?;
+        need(
+            self.host.as_ref().is_none_or(|h| head.hosts.contains(h)),
+            "a host of the flow",
         )?;
         match self.method {
             Method::Goto => {

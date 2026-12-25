@@ -28,6 +28,7 @@ Proxy and cookie callers are always Owner, and every non-GET request and WebSock
 - `GET /api/sessions/{id}/snapshot?ref=&depth=` -> `{url, title, nodes, text, tokens, pageTokens}`; whole page, or only the subtree under `ref` to `depth` levels below it (0 = the element alone); unknown ref -> 404. Never a diff.
 - `GET /api/sessions/{id}/actions` (audit `{at, actor, tool, summary, outcome}`); `GET /api/sessions/{id}/screenshot` (png, downscaled)
 - `WS /api/sessions/{id}/live`: ONE socket. Server -> client: binary jpeg frames (screencast; every viewer gets the current picture first, a slow one skips the ones between), text JSON events `{type:"state"|"url"|"escalated", ...}`. Client -> server: text JSON input `{type:"click"|"move"|"down"|"up"|"key"|"text"|"scroll", x?, y?, key?, text?, dy?}` honoured only while the human drives (state `human` or `needs-you` after take over). Frame size = page viewport; x/y are in frame pixels. `{type:"url", url}` comes when the socket opens and within about 250 ms of a change; `url` is empty when the page does not say where it is within 2 s.
+- Flows (owner tier only, `docs/specs/2026-12-25-flows.md`): `GET /api/flows` -> `[{name, recordedBy, hosts, steps, personSteps, vars}]`; `GET|PUT|DELETE /api/flows/{name}` (the `.jsonl` file as `text/plain`; `PUT` refuses a file that does not parse); `POST /api/sessions/{id}/record` `{action:"start"|"stop"|"discard", name?}` and `GET` of the same path (what is being recorded, or `null`). No route and no tool runs a flow yet.
 - `GET /api/profiles` `[{name, createdAt}]`; `POST /api/profiles/{name}/save-from/{sessionId}`; `DELETE /api/profiles/{name}`
 - Session: `{id, engine, tier, profile, policy, purpose, state:"starting"|"agent"|"human"|"needs-you"|"closed", driver, url, viewer:"screencast"|"none", escalatedFrom?, handoffReason, createdAt, lastActivityAt, contextCostMb}`. `viewer` is `none` for the fetch tier.
 
@@ -176,6 +177,7 @@ Nothing lives or waits without a bound. Read once at start from the environment 
 Closing or evicting a session also drops its stored snapshot, request cache, in-flight request entries, request budget counters and token state.
 
 ## Owner data
+- A recorded flow never holds what was typed into a sensitive field: the step is left to the person. An agent's recording holds nothing a person did. Other values typed while recording are in the file (mode 0600, in the person's own directory) and are not listed by `flow_list`.
 - Typed text reaches the action log as a length only, for `type` and `fill_form`; `select` never logs the chosen value.
 - Fields the page marks sensitive (password, card, one-time code) are never in a snapshot with their value; only `[value-hidden]` and `[filled]`.
 - An agent `screenshot` is withheld while any such field holds a value; the owner's REST screenshot is unaffected.
