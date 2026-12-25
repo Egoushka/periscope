@@ -111,8 +111,8 @@ impl Page {
 }
 
 fn pixels(png: &[u8]) -> Vec<u8> {
-    let mut r = png::Decoder::new(png).read_info().expect("png");
-    let mut buf = vec![0; r.output_buffer_size()];
+    let mut r = png::Decoder::new(std::io::Cursor::new(png)).read_info().expect("png");
+    let mut buf = vec![0; r.output_buffer_size().expect("a size that fits")];
     let info = r.next_frame(&mut buf).expect("png frame");
     let n = info.color_type.samples();
     buf.chunks(n).flat_map(|p| [p[0], p[1], p[2]]).collect()

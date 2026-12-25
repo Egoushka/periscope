@@ -203,6 +203,8 @@ fn io(e: std::io::Error) -> ProfileError {
 }
 
 /// Generates a fresh identity string; for operators and tests only.
+// The stored profile keys are X25519; a post-quantum identity is another key format and needs a migration.
+#[allow(deprecated)]
 pub fn generate_key() -> String {
     Identity::generate().to_string().expose_secret().to_string()
 }

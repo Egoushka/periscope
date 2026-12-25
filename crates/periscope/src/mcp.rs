@@ -1144,7 +1144,7 @@ fn halve(src: &[u8]) -> Option<Vec<u8>> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(src));
     dec.set_transformations(png::Transformations::EXPAND);
     let mut rd = dec.read_info().ok()?;
-    let mut buf = vec![0; rd.output_buffer_size()];
+    let mut buf = vec![0; rd.output_buffer_size()?];
     let info = rd.next_frame(&mut buf).ok()?;
     if info.bit_depth != png::BitDepth::Eight {
         return None;
