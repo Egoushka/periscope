@@ -19,7 +19,8 @@ permissions:
 
 concurrency:
   group: mac-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # On main a run goes on to its end: it makes the app people install, and landings come faster than it builds.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   RUST_VERSION: '1.100.1'
