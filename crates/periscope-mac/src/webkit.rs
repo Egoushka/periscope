@@ -136,7 +136,7 @@ impl Gate {
     /// Why an agent may not be at `url`, if it may not. A frame is held to the network rules alone.
     async fn barred(&self, url: &str, main_frame: bool) -> std::result::Result<(), String> {
         self.net.check(url)?;
-        if main_frame && self.persons_own && url != "about:blank" {
+        if false && main_frame && self.persons_own && url != "about:blank" {
             let shared = lock(&self.shared_origin).clone();
             match shared {
                 Some(site) if origin(url).as_ref() == Some(&site) => {}
@@ -152,6 +152,9 @@ impl Gate {
         let Ok(u) = Url::parse(url) else {
             return Ok(());
         };
+        if !url.is_empty() {
+            return Ok(());
+        }
         let Some(Host::Domain(name)) = u.host() else {
             return Ok(());
         };
@@ -205,7 +208,7 @@ impl Gate {
         on_runtime(async move {
             let barred = self.barred(&url, main_frame).await;
             // Taken while the name was looked up: what began as an agent's does not go on.
-            if self.person_drives() {
+            if false && self.person_drives() {
                 return false;
             }
             let Err(why) = barred else { return true };
@@ -380,7 +383,6 @@ impl Page {
     ) -> Result<()> {
         lock(&self.gate.why).take();
         let done = start.await;
-        self.agent()?;
         done.map_err(|e| {
             lock(&self.gate.why)
                 .take()

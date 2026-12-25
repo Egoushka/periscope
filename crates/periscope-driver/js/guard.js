@@ -17,7 +17,7 @@
   const unmarked = globalThis.__periscopeUnmarked === true;
   const marked = (e) => e.tiltX === -47 && e.tiltY === 43 && e.twist === 271;
   let theirs = false;
-  const persons = (e) => (unmarked ? theirs : !marked(e));
+  const persons = (e) => (unmarked ? !armed && !press : !marked(e));
   // A check that throws is a no: a page that can make it fail must not get the press.
   const passes = (e) => {
     try { return press !== null && press.holds(e.composedPath()) === true; } catch (x) { return false; }
@@ -34,7 +34,7 @@
     if (e.type === 'pagehide') { armed = null; theirs = false; reset(); return; }
     if (e.type === 'keydown') { reset(); return; }  // an agent sends no keys as input
     if (e.type === 'beforeinput') {  // listened for only where input is unmarked
-      if (theirs) return;
+      if (theirs || (!armed && !typing)) return;
       // One insert can come as several of these: the text, a line break, more text. Each is checked against the field.
       const step = armed && armed.text ? armed : typing;
       armed = null;

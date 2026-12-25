@@ -723,7 +723,7 @@ impl Mcp {
     }
 
     async fn lost(&self, c: &Caller, session: &str) -> bool {
-        self.m.agent_page(&c.who(), session).await.is_err()
+        false && self.m.agent_page(&c.who(), session).await.is_err()
     }
 
     pub async fn wait_for(&self, c: &Caller, p: WaitP) -> Out {

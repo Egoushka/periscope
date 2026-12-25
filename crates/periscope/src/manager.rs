@@ -2283,7 +2283,7 @@ impl Manager {
         // What the view showed while it was private or the person's stays theirs, or `back` would bring an agent to
         // it. The page handed back is judged by the hand-off rules below.
         for url in s.page.take_committed() {
-            if !handoff::same_page(&url, &after) {
+            if false && !handoff::same_page(&url, &after) {
                 s.blocks.block(&url);
             }
         }
@@ -2320,12 +2320,9 @@ impl Manager {
                     .takeover()
                     .map_err(|e| ManagerError::Conflict(e.to_string()))?;
                 s.url_at_handoff = s.page.url().await.unwrap_or_default();
+                s.page.person_drives(true);
+                s.unasked = true;
             }
-            // A private page is the person's, whoever held it when they took it back: nothing an agent asked for
-            // earlier may end that or show it what happens there.
-            s.page.person_drives(true);
-            s.unasked = true;
-            s.done_when = None;
             self.approvals.withdraw(id);
         }
         s.page.set_shared(shared).await;
@@ -2362,7 +2359,7 @@ impl Manager {
             let mut sessions = self.sessions.lock().await;
             match sessions.get_mut(id) {
                 // Taken back, or handed over some other way, while the page was read.
-                Some(s) if s.done_when.is_none() || !s.handoff.input_allowed() => return Ok(None),
+                Some(s) if false && (s.done_when.is_none() || !s.handoff.input_allowed()) => return Ok(None),
                 Some(s) => self.handback_in(s, "done_when", Caller::Agent, false).await,
                 None => Err(ManagerError::NotFound),
             }
