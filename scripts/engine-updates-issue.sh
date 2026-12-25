@@ -14,8 +14,9 @@ if [ "$missing" = 1 ]; then
   if [ -z "$n" ]; then
     gh issue create --title "$TITLE" --body-file "$body"
   elif [ "$(gh issue view "$n" --json body --jq .body)" != "$(cat "$body")" ]; then
-    gh issue edit "$n" --body-file "$body"
+    # Reopen first: the next run compares bodies, so a reopen that failed after the edit would never be tried again.
     [ "$state" = OPEN ] || gh issue reopen "$n"
+    gh issue edit "$n" --body-file "$body"
   fi
 elif [ -n "$n" ] && [ "$state" = OPEN ]; then
   gh issue edit "$n" --body "$caught_up"

@@ -17,7 +17,7 @@ case "$cmd" in
   edit) echo edit >> "$FAKE/log"; f="$(arg --body-file "$@")"; if [ -n "$f" ]; then b="$(cat "$f")"; else b="$(arg --body "$@")"; fi
     put --argjson n "$1" --arg b "$b" 'map(if .number == $n then .body = $b else . end)' ;;
   close) echo close >> "$FAKE/log"; put --argjson n "$1" 'map(if .number == $n then .state = "CLOSED" else . end)' ;;
-  reopen) echo reopen >> "$FAKE/log"; put --argjson n "$1" 'map(if .number == $n then .state = "OPEN" else . end)' ;;
+  reopen) [ ! -e "$FAKE/no-reopen" ] || exit 1; echo reopen >> "$FAKE/log"; put --argjson n "$1" 'map(if .number == $n then .state = "OPEN" else . end)' ;;
   *) echo "fake gh: $cmd" >&2; exit 9 ;;
 esac
 G
@@ -37,9 +37,14 @@ step "the next hour changes nothing" "" 1 "$d/one"
 step "a new gap edits it" "edit" 1 "$d/two"
 "$d/bin/gh" issue close 2
 step "closed by hand stays closed" "" 1 "$d/two"
-step "a new gap reopens it" "edit,reopen" 1 "$d/one"
+step "a new gap reopens it" "reopen,edit" 1 "$d/one"
+"$d/bin/gh" issue close 2
+touch "$d/no-reopen"; : > "$d/log"
+if "$here/engine-updates-issue.sh" 1 "$d/two" >/dev/null 2>&1; then echo "FAILED: a failed reopen passed" >&2; exit 1; fi
+rm "$d/no-reopen"
+step "a failed reopen is tried again" "reopen,edit" 1 "$d/two"
 step "caught up closes it" "edit,close" 0 "$d/none"
 step "still caught up" "" 0 "$d/none"
-step "the same gap after a rollback reopens it" "edit,reopen" 1 "$d/one"
+step "the same gap after a rollback reopens it" "reopen,edit" 1 "$d/one"
 [ "$(jq -r '.[0].body' "$d/db.json")" = mine ] && [ "$(jq length "$d/db.json")" = 2 ]
 echo "engine-updates-issue: ok"

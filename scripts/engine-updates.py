@@ -4,7 +4,7 @@
 engine-updates.py [--dockerfile PATH] [--posts FILE] [--body FILE]
 Exit 0: nothing missing. 1: a fix is missing; the issue text goes to --body or stdout. 3: the pin or the posts could not be read, which
 says nothing about the engine. A newer post that speaks of security fixes but names no severity counts as unread: the format moved."""
-import argparse, json, re, sys, urllib.request
+import argparse, http.client, json, re, sys, urllib.request
 
 FEED = "https://chromereleases.googleblog.com/feeds/posts/default/-/Stable%20updates?alt=json&max-results=50&start-index={}"
 URGENT = ("Critical", "High")
@@ -100,7 +100,7 @@ def main():
         else:
             feed = fetch(have)
         text = report(have, releases(feed, have))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError) as e:
         print(f"engine-updates: the pin or the release posts are not readable: {e}", file=sys.stderr)
         return 3
     if text is None:
