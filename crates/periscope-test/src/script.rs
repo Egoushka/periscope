@@ -94,6 +94,17 @@ impl Page {
         }
     }
 
+    /// Why the press just made missed its element, or `None`. Asked once: a document the press navigated away from
+    /// may never answer, and that press landed.
+    pub(crate) async fn missed(&self, scope: &Scope) -> Option<String> {
+        let ask = "(globalThis.__periscopeTest ? __periscopeTest.landed() : null)";
+        let answer = self.inner.page.evaluate_trusted_in(scope.frame.as_ref(), ask, ANSWER_AFTER_CANCEL);
+        match timeout(ANSWER_AFTER_CANCEL, answer).await {
+            Ok(Ok(why)) => why.as_str().map(str::to_string),
+            _ => None,
+        }
+    }
+
     /// Whether the engine is in place; false when the document went away meanwhile.
     async fn install(&self, scope: &Scope, budget: Duration) -> Result<bool> {
         match self.inner.page.evaluate_trusted_in(scope.frame.as_ref(), &self.inner.install, budget).await {

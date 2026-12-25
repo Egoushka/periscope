@@ -123,6 +123,85 @@ async fn an_element_moving_on_each_frame_is_not_clicked_until_it_stops() {
     assert_eq!(moving, serde_json::json!(false));
 }
 
+/// Holds the transition of `MOVING` at its first moment for a while, frame after frame. A new transition can sit like
+/// this for its first frames on a loaded machine: running, no time passed, so every sample shows where it starts.
+const HELD_AT_ITS_START: &str = r#"() => {
+  window.start();
+  go.getBoundingClientRect();
+  const [transition] = document.getAnimations();
+  const until = performance.now() + 300;
+  const hold = () => {
+    if (performance.now() > until) return;
+    transition.startTime = document.timeline.currentTime;
+    requestAnimationFrame(hold);
+  };
+  hold();
+}"#;
+
+#[tokio::test]
+async fn a_transition_that_has_not_advanced_is_not_taken_for_a_still_element() {
+    let f = Fixture::open(MOVING).await;
+    f.page.evaluate(HELD_AT_ITS_START, None).await.unwrap();
+    f.page.locator("#go").click().await.unwrap();
+    let log = f.page.evaluate("() => window.log", None).await.unwrap();
+    assert_eq!(log, serde_json::json!(["click-after-stop"]));
+}
+
+/// The button jumps right after the point was checked and before the press: on every second look that finds it, while
+/// `window.jumps` lasts.
+const JUMPING: &str = r#"<body style="margin:0">
+<button id="go" style="position:absolute;left:0;top:60px">Go</button>
+<script>
+window.log = [];
+window.jumps = 0;
+for (const type of ['pointerdown', 'touchstart', 'mousedown', 'click'])
+  document.addEventListener(type, (e) => window.log.push(type + ' ' + e.target.tagName), true);
+const go = document.getElementById('go');
+const look = document.elementFromPoint.bind(document);
+let looks = 0;
+document.elementFromPoint = (x, y) => {
+  const hit = look(x, y);
+  if (hit === go && ++looks % 2 === 0 && window.jumps > 0) {
+    window.jumps--;
+    go.style.left = go.style.left === '300px' ? '0px' : '300px';
+  }
+  return hit;
+};
+</script></body>"#;
+
+async fn jumping(jumps: u32) -> Fixture {
+    let f = Fixture::open(JUMPING).await;
+    f.page.evaluate(&format!("() => {{ window.jumps = {jumps}; }}"), None).await.unwrap();
+    f
+}
+
+#[tokio::test]
+async fn a_press_that_would_miss_reaches_nothing_and_is_made_again() {
+    let f = jumping(1).await;
+    f.page.locator("#go").click().await.unwrap();
+    let log = f.page.evaluate("() => window.log", None).await.unwrap();
+    assert_eq!(log, serde_json::json!(["pointerdown BUTTON", "mousedown BUTTON", "click BUTTON"]));
+}
+
+#[tokio::test]
+async fn a_tap_that_would_miss_reaches_nothing_and_is_made_again() {
+    let f = jumping(1).await;
+    f.page.set_touch(true).await.unwrap();
+    f.page.locator("#go").tap().await.unwrap();
+    let log = f.page.evaluate("() => window.log", None).await.unwrap();
+    assert_eq!(log, serde_json::json!(["pointerdown BUTTON", "touchstart BUTTON", "mousedown BUTTON", "click BUTTON"]));
+}
+
+#[tokio::test]
+async fn a_click_that_never_lands_is_not_reported_as_done() {
+    let f = jumping(1_000_000).await;
+    let e = f.page.locator("#go").with_timeout(Duration::from_millis(1500)).click().await.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Timeout);
+    assert!(e.message.contains("intercepts pointer events"), "{e}");
+    let log = f.page.evaluate("() => window.log", None).await.unwrap();
+    assert_eq!(log, serde_json::json!([]));
+}
+
 #[tokio::test]
 async fn an_element_below_the_fold_is_scrolled_into_view_before_the_click() {
     let f = Fixture::open(r#"<body style="margin:0"><div style="height:4000px"></div><button id="far" onclick="window.hit = scrollY">Far</button></body>"#).await;

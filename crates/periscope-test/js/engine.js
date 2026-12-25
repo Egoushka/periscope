@@ -474,6 +474,42 @@
     return describeEl(hit) + ' intercepts pointer events';
   }
 
+  // An animation of the element, or of something around it, that has moved nothing yet. Its first frames can come back
+  // to back and all show where it starts, which looks like an element that holds still.
+  function aboutToMove(el) {
+    const notStarted = (a) => a.pending || (a.playState === 'running' && a.currentTime <= 0);
+    for (let n = el; n; n = parentOf(n)) if (n.getAnimations && n.nodeType === 1 && n.getAnimations().some(notStarted)) return true;
+    return false;
+  }
+
+  // ---- the press -----------------------------------------------------------------------------------------------
+
+  // A press goes where the point is when the browser gets it, and the element can have moved since the point was
+  // checked. From `guard` until `landed`, a press that arrives anywhere else is swallowed: nothing acts on it, so the
+  // runner can press again without a second click. Listening from the start puts this before the page's own handlers.
+  const PRESS_STARTS = ['pointerdown', 'touchstart', 'mousedown'];
+  let guarded = null;
+  function guard(el) { guarded = { el, seen: false, missed: null }; }
+  function landed() {
+    const g = guarded;
+    guarded = null;
+    return g && g.missed;
+  }
+  function onPress(e) {
+    const g = guarded;
+    if (!g || !e.isTrusted) return;
+    if (!g.seen) {
+      if (!PRESS_STARTS.includes(e.type)) return;
+      g.seen = true;
+      const at = e.touches ? e.touches[0] : e;
+      g.missed = e.composedPath().includes(g.el) ? null : hitBlocker(g.el, { x: at.clientX, y: at.clientY });
+    }
+    if (g.missed) { e.preventDefault(); e.stopImmediatePropagation(); }
+  }
+  for (const type of [...PRESS_STARTS, 'pointerup', 'touchend', 'mouseup', 'click', 'auxclick', 'dblclick', 'contextmenu']) {
+    addEventListener(type, onPress, { capture: true, passive: false });
+  }
+
   function rectKey(el) {
     const r = el.getBoundingClientRect();
     return r.x + ',' + r.y + ',' + r.width + ',' + r.height;
@@ -615,6 +651,7 @@
       }
       case 'hit': {
         const why = hitBlocker(el, { x: op.x, y: op.y });
+        if (!why && op.press) guard(el);
         return why ? { ok: false, reason: why } : { ok: true };
       }
       case 'dispatch': {
@@ -724,6 +761,7 @@
         }
         // Two matching samples on animation frames after the first: a transition may not have
         // moved the element yet on the first frame, so one match is too early to click.
+        if (aboutToMove(el)) { w.rect = null; w.still = 0; }
         if (w.still < 2) { w.last = 'element is not stable'; return undefined; }
       }
       if (req.enabled && isDisabled(el)) { w.last = 'element is not enabled'; return undefined; }
@@ -878,6 +916,6 @@
     }
   }
 
-  const api = { v: 1, held: null, heldAll: null, waitAct, waitAssert, judgeNone, cancel, peek };
+  const api = { v: 1, held: null, heldAll: null, waitAct, waitAssert, judgeNone, cancel, peek, landed };
   Object.defineProperty(globalThis, NS, { value: api, enumerable: false, configurable: true, writable: false });
 })

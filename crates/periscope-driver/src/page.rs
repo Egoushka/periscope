@@ -785,9 +785,16 @@ impl Page {
     pub async fn mouse_click_with_options(&self, x: f64, y: f64, button: MouseButton, click_count: u32, delay_ms: u64, modifiers: &[String]) -> Result<()> {
         self.require_layout().await?;
         let extra = input::from_names(modifiers)?.cdp();
+        self.mouse("mouseMoved", x, y, MouseButton::Left, 0, 0, extra).await?;
+        self.mouse_click_in_place(x, y, button, click_count, delay_ms, modifiers).await
+    }
+
+    /// `mouse_click_with_options` for a pointer that is already on the point: no move is sent.
+    pub async fn mouse_click_in_place(&self, x: f64, y: f64, button: MouseButton, click_count: u32, delay_ms: u64, modifiers: &[String]) -> Result<()> {
+        self.require_layout().await?;
+        let extra = input::from_names(modifiers)?.cdp();
         let clicks = click_count.max(1);
         let delay = Duration::from_millis(delay_ms);
-        self.mouse("mouseMoved", x, y, MouseButton::Left, 0, 0, extra).await?;
         for cc in 1..=clicks {
             let held = {
                 let mut s = self.inner.state.lock().unwrap();

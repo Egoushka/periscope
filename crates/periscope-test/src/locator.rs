@@ -228,37 +228,45 @@ impl Locator {
             if gesture != Gesture::Tap {
                 self.page.pointer_move(x, y, &o.modifiers).await?;
             }
-            let reason = if o.force {
-                None
+            // A press that lands elsewhere is swallowed by the page script; `force` presses the point, whatever is there.
+            let watched = matches!(gesture, Gesture::Press | Gesture::Tap) && !o.force && !o.trial;
+            let (reason, armed) = if o.force {
+                (None, a.scope.clone())
             } else {
-                let (hit, scope) = self.page.peek(&self.steps, json!({"name": "hit", "x": inner.0, "y": inner.1}), &self.describe()).await?;
+                let (hit, scope) = self.page.peek(&self.steps, json!({"name": "hit", "x": inner.0, "y": inner.1, "press": watched}), &self.describe()).await?;
                 let now = self.page.outward(&scope, inner.0, inner.1, true).await?;
                 let moved = (now.x - x).abs() > 1.0 || (now.y - y).abs() > 1.0;
-                match (hit["status"].as_str(), &hit["value"]) {
+                let reason = match (hit["status"].as_str(), &hit["value"]) {
                     (Some("ok"), v) if v["ok"] == true => now.blocked.or(moved.then(|| "the frame is moving".to_string())),
                     (Some("ok"), v) => Some(v["reason"].as_str().unwrap_or("the click point is covered").to_string()),
                     _ => Some("element is gone".to_string()),
-                }
+                };
+                (reason, scope)
             };
-            match reason {
+            let reason = match reason {
                 None => {
-                    match gesture {
-                        _ if o.trial => {}
-                        Gesture::Hover | Gesture::Drop(_) => {}
+                    let sent = match gesture {
+                        _ if o.trial => Ok(()),
+                        Gesture::Hover | Gesture::Drop(_) => Ok(()),
                         Gesture::Grab => {
                             self.page.press_is_in(a.scope.frame.clone());
-                            page.mouse_down(x, y, o.button).await?
+                            page.mouse_down(x, y, o.button).await
                         }
-                        Gesture::Tap => page.touch_tap_with(x, y, &o.modifiers).await?,
-                        Gesture::Press => {
-                            page.mouse_click_with_options(x, y, o.button, o.click_count, o.delay.as_millis() as u64, &o.modifiers).await?
-                        }
-                    }
-                    return Ok(());
+                        Gesture::Tap => page.touch_tap_with(x, y, &o.modifiers).await,
+                        // The pointer was moved there above.
+                        Gesture::Press => page.mouse_click_in_place(x, y, o.button, o.click_count, o.delay.as_millis() as u64, &o.modifiers).await,
+                    };
+                    let missed = if watched { self.page.missed(&armed).await } else { None };
+                    sent?;
+                    let Some(why) = missed else { return Ok(()) };
+                    why
                 }
-                Some(r) if Instant::now() >= deadline => return Err(self.timed_out(what, limit, &Value::String(r))),
-                Some(r) => seen = Value::String(r),
+                Some(why) => why,
+            };
+            if Instant::now() >= deadline {
+                return Err(self.timed_out(what, limit, &Value::String(reason)));
             }
+            seen = Value::String(reason);
         }
     }
 

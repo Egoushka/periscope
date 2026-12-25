@@ -15,7 +15,9 @@ expect(&page.locator("#status")).to_have_text("saved").await?;
 
 ## Actionability
 
-An action waits, in this order, for: attached (exactly one element), scrolled into view, visible, stable (same box on three consecutive animation frames), enabled, editable (fill only), and receiving events (the point it will click is not covered; the timeout names the covering element). `Last check:` in a timeout message is the reason the last attempt failed. A locator that matches several elements fails at once with the count and tags, never waits.
+An action waits, in this order, for: attached (exactly one element), scrolled into view, visible, stable (same box on three consecutive animation frames, and no animation or transition on it or around it still waiting to start: the first frames of a new one can all show where it begins), enabled, editable (fill only), and receiving events (the point it will click is not covered; the timeout names the covering element). `Last check:` in a timeout message is the reason the last attempt failed. A locator that matches several elements fails at once with the count and tags, never waits.
+
+`click`, `dblclick` and `tap` also check the press as it arrives: the element can move between the check and the press. A press that would land elsewhere is swallowed by the page script before the page sees it, and the action waits and presses again within its timeout, so it never reports a click that hit nothing and never clicks twice. `force` skips this.
 
 ## Locators
 
