@@ -5,6 +5,15 @@ use std::time::Duration;
 
 use periscope_mac::device::DeviceKey;
 use periscope_mac::hub::{Hub, HubError};
+use periscope_mac::route::{Route, SystemRoutes};
+
+struct Plain;
+
+impl SystemRoutes for Plain {
+    fn routes(&self, _: String) -> Vec<Route> {
+        vec![Route::Direct]
+    }
+}
 
 /// The request fails before anything is signed.
 struct NoKey;
@@ -43,8 +52,8 @@ fn a_hub_on_this_mac_is_asked_without_the_proxy() {
     }
     // A port nobody listens on: only a proxy could answer.
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let hub = Hub::new(format!("http://{free}"), "dev1".into(), std::sync::Arc::new(NoKey)).unwrap();
+    let hub = Hub::new(format!("http://{free}"), "dev1".into(), std::sync::Arc::new(NoKey), std::sync::Arc::new(Plain)).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    assert_eq!(rt.block_on(hub.sign_in()), Err(HubError::Unreachable));
+    assert!(matches!(rt.block_on(hub.sign_in()), Err(HubError::Unreachable(_))));
     assert!(asked.recv_timeout(Duration::from_millis(300)).is_err(), "the proxy was asked");
 }

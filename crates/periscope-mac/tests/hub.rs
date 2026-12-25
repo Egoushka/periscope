@@ -9,6 +9,7 @@ use periscope_mac::device::{DeviceKey, Paired, Pairing};
 use periscope_mac::hub::{Address, Drive, Hub, HubError};
 use periscope_mac::live::{Health, Link, LiveInput, LiveObserver};
 use support::key::SoftKey;
+use support::Plain;
 use support::{BUTTON, FIELD, FakeHub};
 
 #[derive(Default)]
@@ -57,7 +58,7 @@ async fn until(what: &str, mut ok: impl FnMut() -> bool) {
 
 /// Pairs `key` with the fake hub and returns the device id.
 async fn pair(fake: &FakeHub, key: Arc<dyn DeviceKey>) -> String {
-    let asking = Pairing::start(fake.address(), "Test Mac".into(), key).await.unwrap();
+    let asking = Pairing::start(fake.address(), "Test Mac".into(), key, Arc::new(Plain)).await.unwrap();
     assert!(fake.accept(&asking.code()), "no pairing waits with the shown code");
     match asking.check().await {
         Ok(Paired::Accepted { device }) => device,
@@ -69,12 +70,12 @@ async fn pair(fake: &FakeHub, key: Arc<dyn DeviceKey>) -> String {
 async fn paired(fake: &FakeHub) -> Arc<Hub> {
     let key: Arc<dyn DeviceKey> = Arc::new(SoftKey::new());
     let device = pair(fake, key.clone()).await;
-    Hub::new(fake.address(), device, key).unwrap()
+    Hub::new(fake.address(), device, key, Arc::new(Plain)).unwrap()
 }
 
 /// A hub for one address with a key that was never paired there.
 fn unpaired(at: String) -> Arc<Hub> {
-    Hub::new(at, "dev1".into(), Arc::new(SoftKey::new())).unwrap()
+    Hub::new(at, "dev1".into(), Arc::new(SoftKey::new()), Arc::new(Plain)).unwrap()
 }
 
 fn address(scheme: &str, site: &str, path: &str) -> Address {
@@ -134,7 +135,7 @@ fn middle([x, y, w, h]: [f64; 4]) -> LiveInput {
 async fn pairs_once_and_signs_in_again_with_no_question() {
     let fake = FakeHub::start(0);
     let key: Arc<dyn DeviceKey> = Arc::new(SoftKey::new());
-    let asking = Pairing::start(fake.address(), "Test Mac".into(), key.clone()).await.unwrap();
+    let asking = Pairing::start(fake.address(), "Test Mac".into(), key.clone(), Arc::new(Plain)).await.unwrap();
     let code = asking.code();
     assert!(code.len() == 14 && code.bytes().all(|b| b"BCDFGHJKLMNPQRSTVWXZ".contains(&b)), "{code}");
     assert_eq!(asking.page(), format!("{}/devices", fake.address()));
@@ -144,12 +145,12 @@ async fn pairs_once_and_signs_in_again_with_no_question() {
         panic!("not accepted");
     };
     for start in 1..=2 {
-        let hub = Hub::new(fake.address(), device.clone(), key.clone()).unwrap();
+        let hub = Hub::new(fake.address(), device.clone(), key.clone(), Arc::new(Plain)).unwrap();
         assert_eq!(hub.sign_in().await, Ok("owner".into()), "start {start}");
     }
-    let hub = Hub::new(fake.address(), device, key).unwrap();
+    let hub = Hub::new(fake.address(), device, key, Arc::new(Plain)).unwrap();
     fake.down();
-    assert_eq!(hub.sign_in().await, Err(HubError::Unreachable));
+    assert!(matches!(hub.sign_in().await, Err(HubError::Unreachable(_))));
 }
 
 /// A name the Mac gives itself cannot break the hub's page, and never stops a pairing.
@@ -157,7 +158,7 @@ async fn pairs_once_and_signs_in_again_with_no_question() {
 async fn any_name_the_mac_has_is_accepted() {
     let fake = FakeHub::start(0);
     for name in ["", "  ", "Mac\nSafe\u{202e}", &"ї".repeat(200)] {
-        Pairing::start(fake.address(), name.into(), Arc::new(SoftKey::new()))
+        Pairing::start(fake.address(), name.into(), Arc::new(SoftKey::new()), Arc::new(Plain))
             .await
             .unwrap_or_else(|e| panic!("{name:?}: {e}"));
     }
@@ -167,7 +168,7 @@ async fn any_name_the_mac_has_is_accepted() {
 async fn a_key_the_hub_does_not_know_is_refused() {
     let fake = FakeHub::start(0);
     let device = pair(&fake, Arc::new(SoftKey::new())).await;
-    let other = Hub::new(fake.address(), device, Arc::new(SoftKey::new())).unwrap();
+    let other = Hub::new(fake.address(), device, Arc::new(SoftKey::new()), Arc::new(Plain)).unwrap();
     assert_eq!(other.sign_in().await, Err(HubError::Refused));
 }
 
@@ -195,7 +196,7 @@ async fn a_mac_removed_on_the_hub_is_told_so() {
 async fn the_code_is_made_from_this_macs_key() {
     let fake = FakeHub::start(0);
     let key: Arc<dyn DeviceKey> = Arc::new(SoftKey::new());
-    let start = || Pairing::start(fake.address(), "Test Mac".into(), key.clone());
+    let start = || Pairing::start(fake.address(), "Test Mac".into(), key.clone(), Arc::new(Plain));
     let first = start().await.unwrap();
     assert_eq!(first.code(), pairing_code(&key.public_key()));
     assert_eq!(start().await.unwrap().code(), first.code());
@@ -208,7 +209,7 @@ async fn the_code_is_made_from_this_macs_key() {
     })
     .await;
     *at.lock().unwrap() = relay.clone();
-    let through = Pairing::start(relay, "Test Mac".into(), key.clone()).await.unwrap();
+    let through = Pairing::start(relay, "Test Mac".into(), key.clone(), Arc::new(Plain)).await.unwrap();
     assert_eq!(through.code(), pairing_code(&key.public_key()));
     assert!(!asked.lock().unwrap()[0].contains("\"code\""), "the app sends no code");
 }

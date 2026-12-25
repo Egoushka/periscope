@@ -9,9 +9,10 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, header};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config};
+use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
 use crate::hub::{Address, Drive, Hub, HubError, Signin, check};
+use crate::route::Conn;
 use crate::runtime;
 
 const CONNECT: Duration = Duration::from_secs(10);
@@ -134,7 +135,7 @@ impl Drop for LiveTab {
 }
 
 type InputSlot = Arc<Mutex<Option<mpsc::Sender<InputEvent>>>>;
-type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+type Socket = WebSocketStream<Conn>;
 
 async fn run(hub: Arc<Hub>, id: String, seen: Arc<dyn LiveObserver>, slot: InputSlot) {
     let mut wait = RETRY_FIRST;
@@ -180,7 +181,7 @@ enum End {
 async fn dial(hub: &Hub, id: &str) -> Result<(Socket, Signin), End> {
     let signin = match hub.signin().await {
         Ok(s) => s,
-        Err(HubError::Unreachable | HubError::Failed(_) | HubError::Busy) => return Err(End::Lost),
+        Err(HubError::Unreachable(_) | HubError::Failed(_) | HubError::Busy) => return Err(End::Lost),
         Err(e) => return Err(End::Stop(e.to_string())),
     };
     let mut url = hub.url(&["sessions", id, "live"]);
@@ -197,14 +198,16 @@ async fn dial(hub: &Hub, id: &str) -> Result<(Socket, Signin), End> {
     let limits = WebSocketConfig::default()
         .max_message_size(Some(MESSAGE_MAX))
         .max_frame_size(Some(MESSAGE_MAX));
-    let tls = Connector::Rustls(hub.tls.clone());
-    let dial = connect_async_tls_with_config(req, Some(limits), true, Some(tls));
-    match tokio::time::timeout(CONNECT, dial).await {
+    let Ok(conn) = hub.net.dial().await else {
+        return Err(End::Lost);
+    };
+    let upgrade = client_async_with_config(req, conn, Some(limits));
+    match tokio::time::timeout(CONNECT, upgrade).await {
         Ok(Ok((ws, _))) => Ok((ws, signin)),
         Ok(Err(WsError::Http(r))) => {
             Err(match check(r.status().as_u16()) {
                 // The next sign-in says whether the key is still good.
-                Err(HubError::Unreachable | HubError::Failed(_) | HubError::Refused) | Ok(()) => End::Lost,
+                Err(HubError::Unreachable(_) | HubError::Failed(_) | HubError::Refused) | Ok(()) => End::Lost,
                 Err(e) => End::Stop(e.to_string()),
             })
         }

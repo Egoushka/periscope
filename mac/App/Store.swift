@@ -49,15 +49,19 @@ final class Store {
     private(set) var changing = false
     var changed: () -> Void = {}
 
+    /// What was tried when the hub was last out of reach.
+    private(set) var tried = ""
     private let keychain: Keychain
+    private let routes: any SystemRoutes
     private let open: (URL) -> Void
     private var poll: Task<Void, Never>?
     private var pairing: Task<Void, Never>?
     /// The hub that has said this Mac's sign-in is a device's. Nothing is listed from one that has not.
     private var verified: Hub?
 
-    init(keychain: Keychain = Keychain(), open: @escaping (URL) -> Void = { Settings.open($0) }) {
+    init(keychain: Keychain = Keychain(), routes: any SystemRoutes = MacRoutes(), open: @escaping (URL) -> Void = { Settings.open($0) }) {
         self.keychain = keychain
+        self.routes = routes
         self.open = open
     }
 
@@ -76,7 +80,7 @@ final class Store {
                 problem = "This Mac's key can't be read. Pair this Mac again."
                 return changed()
             }
-            follow(try Hub(address: saved.address, device: saved.device, key: key))
+            follow(try Hub(address: saved.address, device: saved.device, key: key, routes: routes))
         } catch {
             problem = Self.words(error)
         }
@@ -141,7 +145,7 @@ final class Store {
     private func ask(_ address: String) async {
         do {
             let key = try MacKey.make()
-            let asked = try await Pairing.start(address: address, name: Settings.deviceName, key: key)
+            let asked = try await Pairing.start(address: address, name: Settings.deviceName, key: key, routes: routes)
             try Task.checkCancellation()
             guard let page = URL(string: asked.page()) else { return stopPairing("That is not a hub address.") }
             waiting = Waiting(code: asked.code(), page: page)
@@ -157,7 +161,7 @@ final class Store {
                 case .waiting: continue
                 case .gone: return stopPairing("The code ran out. Pair again for a new one.")
                 case .accepted(let device):
-                    let new = try Hub(address: address, device: device, key: key)
+                    let new = try Hub(address: address, device: device, key: key, routes: routes)
                     let person = try await Self.person(on: new)
                     try Task.checkCancellation()
                     waiting = nil
@@ -254,7 +258,10 @@ final class Store {
             if Self.endsSignIn(error) {
                 leave()
                 problem = Self.words(error)
-            } else if case .offline(let since, _) = phase {
+                return changed()
+            }
+            tried = (error as? HubError)?.tried ?? ""
+            if case .offline(let since, _) = phase {
                 phase = .offline(since: since, last: .now)
             } else {
                 phase = .offline(since: .now, last: .now)

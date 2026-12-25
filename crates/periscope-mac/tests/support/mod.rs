@@ -22,6 +22,17 @@ use tokio::sync::Notify;
 #[allow(dead_code)]
 pub mod key;
 
+/// A Mac with no proxy set.
+// Used by the tests of the hub client only.
+#[allow(dead_code)]
+pub struct Plain;
+
+impl periscope_mac::route::SystemRoutes for Plain {
+    fn routes(&self, _: String) -> Vec<periscope_mac::route::Route> {
+        vec![periscope_mac::route::Route::Direct]
+    }
+}
+
 pub const OWNER: &str = "fake-owner-token";
 pub const AGENT: &str = "fake-agent-token";
 pub const WIDTH: usize = 1280;
@@ -225,6 +236,11 @@ pub struct FakeHub {
 
 impl FakeHub {
     pub fn start(port: u16) -> Self {
+        Self::published(port, None)
+    }
+
+    /// A hub whose people know it as `public`, behind something that ends TLS.
+    pub fn published(port: u16, public: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let pages = Arc::new(Mutex::new(Vec::new()));
         let vars = HashMap::from([(
@@ -240,7 +256,7 @@ impl FakeHub {
         );
         let state = AppState {
             manager: Arc::new(manager),
-            auth: Arc::new(Auth::new(Some(OWNER.into()), Some(AGENT.into()))),
+            auth: Arc::new(Auth::new(Some(OWNER.into()), Some(AGENT.into())).with_public_url(public)),
             wwwroot: dir.path().join("www"),
         };
         let probe = std::net::TcpListener::bind(("127.0.0.1", port)).expect("port");
@@ -320,7 +336,11 @@ impl FakeHub {
 
     /// Opens a tab as an agent would and puts it on `url`.
     pub async fn open(&self, purpose: &str, url: &str) -> String {
-        let r = reqwest::Client::new()
+        let r = reqwest::Client::builder()
+            // One test binary names dead proxies in its environment.
+            .no_proxy()
+            .build()
+            .unwrap()
             .post(format!("{}/api/sessions", self.address()))
             .bearer_auth(OWNER)
             .json(&serde_json::json!({"engine": "chromium", "purpose": purpose, "policy": "act"}))

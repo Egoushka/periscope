@@ -4,7 +4,7 @@ use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use periscope_core::wire::{self, TabState};
-use reqwest::{Method, StatusCode};
+use hyper::{Method, StatusCode};
 use serde::Deserialize;
 use tokio::time::Instant;
 use url::{Host, Url};
@@ -13,12 +13,11 @@ use crate::device::{DeviceKey, signature};
 use periscope::people::valid_person;
 use crate::live::{LiveObserver, LiveTab};
 use crate::on_runtime;
+use crate::route::{ANSWER, DIAL, LOOKUP, Net, SystemRoutes};
 
-const TIMEOUT: Duration = Duration::from_secs(10);
-/// Far above any tab list. More than this is not a hub's answer.
-const ANSWER_MAX: usize = 4 << 20;
-/// derive: a sign-in is renewed before it ends, by longer than one request may take
-const RENEW_BEFORE: Duration = Duration::from_secs(TIMEOUT.as_secs() * 2);
+/// derive: a sign-in is renewed before it ends, by longer than one request may take to arrive
+const RENEW_BEFORE: Duration = Duration::from_secs(ANSWER.as_secs() * 2);
+const _: () = assert!(RENEW_BEFORE.as_secs() > LOOKUP.as_secs() + DIAL.as_secs());
 
 /// No variant carries a sign-in or an address with a query.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
@@ -44,8 +43,9 @@ pub enum HubError {
     OtherAddress(String),
     #[error("This address answers, but not as a hub.")]
     NotAHub,
-    #[error("The hub can't be reached.")]
-    Unreachable,
+    /// What was tried follows the first sentence.
+    #[error("The hub can't be reached.{0}")]
+    Unreachable(String),
     #[error("This tab is gone from the hub.")]
     Gone,
     #[error("The hub answered with error {0}.")]
@@ -186,31 +186,10 @@ pub(crate) struct Signin {
 /// A hub this Mac is paired with. Each sign-in is a signature by the Mac's key over a fresh challenge.
 #[derive(uniffi::Object)]
 pub struct Hub {
-    pub(crate) base: Url,
-    pub(crate) tls: Arc<rustls::ClientConfig>,
-    http: reqwest::Client,
+    pub(crate) net: Net,
     device: String,
     key: Arc<dyn DeviceKey>,
     held: tokio::sync::Mutex<Option<Signin>>,
-}
-
-/// A client that sends only where the person said: no redirect, no decompression, no proxy for this Mac.
-pub(crate) fn client(base: &Url, tls: &Arc<rustls::ClientConfig>) -> Result<reqwest::Client, HubError> {
-    let mut http = reqwest::Client::builder()
-        .use_preconfigured_tls((**tls).clone())
-        // A redirect would carry the request somewhere the person did not name.
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(TIMEOUT)
-        // Another crate in the app turns decompression on for every client.
-        .no_gzip()
-        .no_brotli()
-        .no_zstd()
-        .no_deflate();
-    if base.scheme() == "http" {
-        // This Mac itself. A proxy from the environment would get the sign-in in the clear.
-        http = http.no_proxy();
-    }
-    http.build().map_err(|_| HubError::Unreachable)
 }
 
 /// `/api/<parts>`; each part is one path segment, so an id from the hub cannot leave the path.
@@ -224,6 +203,9 @@ pub(crate) fn url_of(base: &Url, parts: &[&str]) -> Url {
     u
 }
 
+/// The header that goes with a JSON body.
+pub(crate) const JSON: (&str, &str) = ("content-type", "application/json");
+
 /// An id, challenge or token from the hub that is safe inside a signed message, a path or a header.
 pub(crate) fn plain(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -231,13 +213,13 @@ pub(crate) fn plain(text: &str) -> bool {
 
 impl fmt::Debug for Hub {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Hub").field("base", &self.base.as_str()).finish_non_exhaustive()
+        f.debug_struct("Hub").field("base", &self.net.base().as_str()).finish_non_exhaustive()
     }
 }
 
 impl Hub {
     pub(crate) fn url(&self, parts: &[&str]) -> Url {
-        url_of(&self.base, parts)
+        url_of(self.net.base(), parts)
     }
 
     /// Signs a fresh challenge. A live socket gets its own; requests share one until it is nearly over. A challenge can
@@ -260,32 +242,35 @@ impl Hub {
             token: String,
             expires_in: u64,
         }
-        let post = |path: [&str; 3]| self.http.post(self.url(&path));
-        let r = post(["devices", &self.device, "challenge"])
-            .send()
-            .await
-            .map_err(|_| HubError::Unreachable)?;
-        match r.status().as_u16() {
+        let (status, answer) = self
+            .net
+            .send(Method::POST, &self.url(&["devices", &self.device, "challenge"]), &[], Vec::new())
+            .await?;
+        match status {
             404 => return Err(HubError::Removed),
             429 => return Err(HubError::Busy),
             s => check(s)?,
         }
-        let Challenge { challenge } = read(r).await?;
+        let Challenge { challenge } = read(&answer)?;
         if !plain(&challenge) {
             return Err(HubError::NotAHub);
         }
         // The origin is the one this app sends to, so a server that relays cannot have it sign for another.
-        let origin = self.base.origin().ascii_serialization();
+        let origin = self.net.base().origin().ascii_serialization();
         let message = format!("periscope-device-signin\n{origin}\n{}\n{challenge}", self.device);
         let body = serde_json::json!({"challenge": challenge, "signature": signature(&*self.key, message)?});
         let asked = Instant::now();
-        let r = post(["devices", &self.device, "signin"])
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| HubError::Unreachable)?;
-        check(r.status().as_u16())?;
-        let t: Token = read(r).await?;
+        let (status, answer) = self
+            .net
+            .send(
+                Method::POST,
+                &self.url(&["devices", &self.device, "signin"]),
+                &[JSON],
+                body.to_string().into_bytes(),
+            )
+            .await?;
+        check(status)?;
+        let t: Token = read(&answer)?;
         if !plain(&t.token) {
             return Err(HubError::NotAHub);
         }
@@ -306,24 +291,22 @@ impl Hub {
         Ok(token)
     }
 
-    async fn send(&self, method: Method, parts: &[&str]) -> Result<reqwest::Response, HubError> {
+    /// An answer with a success, as the person signed in.
+    async fn send(&self, method: Method, parts: &[&str]) -> Result<Vec<u8>, HubError> {
         let mut again = true;
         loop {
-            let token = self.token().await?;
-            let r = self
-                .http
-                .request(method.clone(), self.url(parts))
-                .bearer_auth(token)
-                .send()
-                .await
-                .map_err(|_| HubError::Unreachable)?;
-            // A hub that restarted has forgotten the sign-in; make one more.
-            if r.status() == StatusCode::UNAUTHORIZED && std::mem::take(&mut again) {
+            let bearer = format!("Bearer {}", self.token().await?);
+            let (status, answer) = self
+                .net
+                .send(method.clone(), &self.url(parts), &[("authorization", &bearer)], Vec::new())
+                .await?;
+            // A hub that restarted has forgotten the sign-in and has done nothing; make one more.
+            if status == StatusCode::UNAUTHORIZED.as_u16() && std::mem::take(&mut again) {
                 *self.held.lock().await = None;
                 continue;
             }
-            check(r.status().as_u16())?;
-            return Ok(r);
+            check(status)?;
+            return Ok(answer);
         }
     }
 }
@@ -331,24 +314,15 @@ impl Hub {
 impl Hub {
     async fn change(self: Arc<Self>, id: String, verb: &'static str) -> Result<HubSession, HubError> {
         on_runtime(async move {
-            let r = self.send(Method::POST, &["sessions", &id, verb]).await?;
-            let s: wire::Session = read(r).await?;
+            let s: wire::Session = read(&self.send(Method::POST, &["sessions", &id, verb]).await?)?;
             Ok(s.into())
         })
         .await
     }
 }
 
-/// An answer of a hub's size. The client asks for no compression, so what arrives is what is counted.
-pub(crate) async fn read<T: serde::de::DeserializeOwned>(mut r: reqwest::Response) -> Result<T, HubError> {
-    let mut body = Vec::new();
-    while let Some(part) = r.chunk().await.map_err(|_| HubError::Unreachable)? {
-        if body.len() + part.len() > ANSWER_MAX {
-            return Err(HubError::NotAHub);
-        }
-        body.extend_from_slice(&part);
-    }
-    serde_json::from_slice(&body).map_err(|_| HubError::NotAHub)
+pub(crate) fn read<T: serde::de::DeserializeOwned>(answer: &[u8]) -> Result<T, HubError> {
+    serde_json::from_slice(answer).map_err(|_| HubError::NotAHub)
 }
 
 /// What a status means to the person.
@@ -361,7 +335,7 @@ pub(crate) fn check(status: u16) -> Result<(), HubError> {
         Ok(StatusCode::FORBIDDEN) => Err(HubError::NotDevice),
         Ok(StatusCode::NOT_FOUND) => Err(HubError::Gone),
         Ok(StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT) => {
-            Err(HubError::Unreachable)
+            Err(HubError::Unreachable(" The server in front of it says it is not running.".into()))
         }
         _ => Err(HubError::Failed(status)),
     }
@@ -371,17 +345,18 @@ pub(crate) fn check(status: u16) -> Result<(), HubError> {
 impl Hub {
     /// The hub this Mac was paired with as `device`; nothing is sent yet.
     #[uniffi::constructor]
-    pub fn new(address: String, device: String, key: Arc<dyn DeviceKey>) -> Result<Arc<Self>, HubError> {
+    pub fn new(
+        address: String,
+        device: String,
+        key: Arc<dyn DeviceKey>,
+        routes: Arc<dyn SystemRoutes>,
+    ) -> Result<Arc<Self>, HubError> {
         let base = parse_address(&address)?;
         if !plain(&device) {
             return Err(HubError::Removed);
         }
-        let tls = tls();
-        let http = client(&base, &tls)?;
         Ok(Arc::new(Hub {
-            base,
-            tls,
-            http,
+            net: Net::new(base, tls(), routes),
             device,
             key,
             held: tokio::sync::Mutex::new(None),
@@ -390,12 +365,12 @@ impl Hub {
 
     /// The address to keep and show: scheme, host and port.
     pub fn address(&self) -> String {
-        self.base.origin().ascii_serialization()
+        self.net.base().origin().ascii_serialization()
     }
 
     /// The first word of the host name, for a chip: `nickel` for `nickel.example.net`.
     pub fn name(&self) -> String {
-        match self.base.host() {
+        match self.net.base().host() {
             Some(Host::Domain(d)) => d.split('.').next().unwrap_or(d).to_string(),
             Some(h) => h.to_string(),
             None => String::new(),
@@ -405,11 +380,11 @@ impl Hub {
     /// Proves the key to the hub. Only a device's sign-in is accepted. Returns the person whose sign-in it is.
     pub async fn sign_in(self: Arc<Self>) -> Result<String, HubError> {
         on_runtime(async move {
-            let r = match self.send(Method::GET, &["me"]).await {
+            let answer = match self.send(Method::GET, &["me"]).await {
                 Err(HubError::Gone) => return Err(HubError::NotAHub),
                 r => r?,
             };
-            let me: serde_json::Value = read(r).await?;
+            let me: serde_json::Value = read(&answer)?;
             match me["tier"].as_str() {
                 Some("device") => me["person"]
                     .as_str()
@@ -426,8 +401,7 @@ impl Hub {
     /// Open tabs, oldest first, so a row keeps its place.
     pub async fn sessions(self: Arc<Self>) -> Result<Vec<HubSession>, HubError> {
         on_runtime(async move {
-            let r = self.send(Method::GET, &["sessions"]).await?;
-            let list: Vec<wire::Session> = read(r).await?;
+            let list: Vec<wire::Session> = read(&self.send(Method::GET, &["sessions"]).await?)?;
             Ok(list
                 .into_iter()
                 .filter(|s| s.state != TabState::Closed)
@@ -475,6 +449,14 @@ mod tests {
         }
     }
 
+    struct NoRoutes;
+
+    impl SystemRoutes for NoRoutes {
+        fn routes(&self, _: String) -> Vec<crate::route::Route> {
+            Vec::new()
+        }
+    }
+
     struct NoKey;
 
     impl DeviceKey for NoKey {
@@ -488,7 +470,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_sign_in_is_not_printed_and_an_id_stays_one_segment() {
-        let new = |device: &str| Hub::new("https://hub.test".into(), device.into(), Arc::new(NoKey));
+        let new = |device: &str| Hub::new("https://hub.test".into(), device.into(), Arc::new(NoKey), Arc::new(NoRoutes));
         let hub = new("dev1").unwrap();
         *hub.held.lock().await = Some(Signin {
             token: "psd_s3cret".into(),

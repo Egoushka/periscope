@@ -10,6 +10,11 @@ extension HubError {
         }
     }
 
+    /// What was tried, without the sentence a title has already said.
+    var tried: String {
+        if case .Unreachable = self { words.replacingOccurrences(of: "The hub can't be reached.", with: "") } else { "" }
+    }
+
     /// The hub no longer takes this Mac's key, or what answers is not a device sign-in: nothing of the hub is shown.
     var endsSignIn: Bool {
         switch self {
