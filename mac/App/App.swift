@@ -1,4 +1,5 @@
 import AppKit
+import WebKit
 import os
 
 @main
@@ -30,9 +31,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         store.start()
         window.main.focus()
         NSApp.activate()
+        let views = WebViews(stage: window.main.stage, data: Settings.keepsWebData ? WebViews.saved() : .nonPersistent())
+        window.main.webViews = views
         Task {
             do {
-                control = try await LocalControl.start(dir: Settings.controlDirectory)
+                let started = try await LocalControl.startWithTabs(dir: Settings.controlDirectory, host: views)
+                control = started
+                store.attach(started) { [weak views] in views?.page($0)?.web.title.flatMap { $0.isEmpty ? nil : $0 } }
             } catch {
                 log.error("local control did not start: \(Store.words(error), privacy: .public)")
             }
@@ -71,6 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         bar.addItem(sub("Periscope", [
             item("About Periscope", #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
             .separator(),
+            item("Sign In to a Hub", #selector(signIn)),
             item("Sign Out of the Hub", #selector(signOut)),
             .separator(),
             item("Hide Periscope", #selector(NSApplication.hide(_:)), "h"),
@@ -85,6 +91,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         ]))
         bar.addItem(sub("View", [item("Hide or Show Sidebar", #selector(toggleSidebar), "s")]))
         bar.addItem(sub("Tab", [
+            item("New Tab", #selector(newTab), "t"),
+            item("Share with Agents", #selector(shareShown)),
+            item("Stop All Agents", #selector(stopAgents)),
+            .separator(),
             item("Take Over", #selector(takeOver), "t", [.command, .shift]),
             item("Hand Back", #selector(handBack), "\r", [.command, .shift]),
             .separator(),
@@ -93,7 +103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         ] + (1...9).map { item("Tab \($0)", #selector(selectTab(_:)), "\($0)", tag: $0) }))
         let windows = sub("Window", [
             item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
-            item("Close", #selector(NSWindow.performClose(_:)), "w"),
+            item("Close", #selector(closeShown), "w"),
         ])
         bar.addItem(windows)
         NSApp.windowsMenu = windows.submenu
@@ -102,16 +112,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
-        case #selector(signOut): store.hub != nil
-        case #selector(takeOver): store.tab?.yours == false && !store.isOffline
-        case #selector(handBack): store.tab?.yours == true && !store.isOffline
-        case #selector(step(_:)): store.tabs.count > 1
-        case #selector(selectTab(_:)): store.tabs.count >= item.tag
-        default: true
+        case #selector(signOut): return store.hub != nil
+        case #selector(signIn): return store.hub == nil && store.local(store.selected) != nil
+        case #selector(takeOver): return store.tab?.yours == false && !(store.isOffline && store.local(store.selected) == nil)
+        case #selector(handBack):
+            let own = store.local(store.selected)
+            return store.tab?.yours == true && (own?.shared ?? !store.isOffline)
+        case #selector(step(_:)): return store.tabs.count > 1
+        case #selector(selectTab(_:)): return store.tabs.count >= item.tag
+        case #selector(newTab): return store.control != nil
+        case #selector(shareShown):
+            item.title = store.local(store.selected)?.shared == true ? "Stop Sharing" : "Share with Agents"
+            return store.local(store.selected) != nil
+        case #selector(stopAgents):
+            item.title = control?.agentsStopped() == true ? "Let Agents Back In" : "Stop All Agents"
+            return control != nil
+        case #selector(closeShown):
+            item.title = store.local(store.selected) != nil ? "Close Tab" : "Close"
+            return true
+        default: return true
         }
     }
 
     @objc private func signOut() { store.signOut() }
+    @objc private func signIn() { store.deselect() }
+    @objc private func newTab() { window?.main.newTab() }
+
+    @objc private func shareShown() {
+        guard let own = store.local(store.selected) else { return }
+        Task { window?.main.note(await store.share(own.tab.id, !own.shared)) }
+    }
+
+    @objc private func stopAgents() {
+        guard let control else { return }
+        let stop = !control.agentsStopped()
+        Task { window?.main.note(await store.stopAgents(stop)) }
+    }
+
+    @objc private func closeShown() {
+        guard let own = store.local(store.selected) else {
+            NSApp.keyWindow?.performClose(nil)
+            return
+        }
+        Task { window?.main.note(await store.close(own.tab.id)) }
+    }
     @objc private func toggleSidebar() { window?.main.toggleSidebar() }
     @objc private func takeOver() { window?.main.takeOver() }
     @objc private func handBack() { window?.main.handBack() }

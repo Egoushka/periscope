@@ -27,6 +27,8 @@ targets:
         CFBundleDisplayName: Periscope
         LSApplicationCategoryType: public.app-category.productivity
         NSHighResolutionCapable: true
+        # A page served on this machine or the local network over plain http opens in a local tab; anywhere else needs https.
+        NSAppTransportSecurity: { NSAllowsLocalNetworking: true }
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.egoushka.periscope

@@ -35,7 +35,7 @@ extension HubError {
 extension LocalError {
     var words: String {
         switch self {
-        case .AlreadyRunning(let m), .NotPrivate(let m), .PathTooLong(let m), .Io(let m): m
+        case .AlreadyRunning(let m), .NotPrivate(let m), .PathTooLong(let m), .Io(let m), .Refused(let m): m
         }
     }
 }
