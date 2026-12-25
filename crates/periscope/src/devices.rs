@@ -48,6 +48,8 @@ pub enum DeviceError {
     Busy,
     #[error("not found")]
     NotFound,
+    #[error("this hub has no public address; set PERISCOPE_PUBLIC_URL")]
+    NoAddress,
     #[error("the signature or the challenge is not accepted")]
     Refused,
     #[error("the device list could not be kept: {0}")]

@@ -308,7 +308,9 @@ async fn open_tab(st: &AppState) -> String {
 async fn a_paired_device_signs_in_with_its_key() {
     let r = rig();
     let key = Key::new();
-    let pairing = ask_to_pair(&r.state, &key, "ABCDEFGH").await;
+    let (s, v) = send(&r.state, As::Nobody, "POST", "/api/devices/pairings", &[], Some(pairing_body(&key, "Test Mac", "ABCDEFGH"))).await;
+    assert_eq!((s, v["origin"].as_str()), (StatusCode::OK, Some(ORIGIN)));
+    let pairing = v["id"].as_str().unwrap().to_string();
     let (s, v) = pairing_status(&r.state, &key, ORIGIN, &pairing).await;
     assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("waiting")));
 
@@ -744,7 +746,27 @@ async fn without_a_public_address_only_a_loopback_origin_is_signed() {
         ..r.state.clone()
     };
     let key = Key::new();
-    let id = ask_to_pair(&st, &key, "ABCDEFGH").await;
+    let ask = |host: &'static str| {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/devices/pairings")
+            .header("host", host)
+            .header("content-type", "application/json")
+            .body(Body::from(pairing_body(&key, "Test Mac", "ABCDEFGH").to_string()))
+            .unwrap();
+        let app = router(st.clone());
+        async move {
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+        }
+    };
+    // Nothing could be signed for this name, so the hub says why at the first step.
+    assert_eq!(ask("hub.example").await.0, StatusCode::SERVICE_UNAVAILABLE);
+    let (s, v) = ask("127.0.0.1:8080").await;
+    assert_eq!((s, v["origin"].as_str()), (StatusCode::OK, Some("http://127.0.0.1:8080")));
+    let id = v["id"].as_str().unwrap().to_string();
     let proof = |origin: &str| key.sign(&format!("periscope-device-pairing\n{origin}\n{id}"));
     let uri = format!("/api/devices/pairings/{id}");
     for (host, origin, want) in [

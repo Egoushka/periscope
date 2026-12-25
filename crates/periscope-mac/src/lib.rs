@@ -4,6 +4,7 @@
 
 uniffi::setup_scaffolding!();
 
+pub mod device;
 pub mod hub;
 pub mod live;
 pub mod local;

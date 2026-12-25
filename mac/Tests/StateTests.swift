@@ -1,4 +1,6 @@
 import AppKit
+import CryptoKit
+import Security
 import XCTest
 
 @testable import Periscope
@@ -8,13 +10,42 @@ final class KeychainTests: XCTestCase {
 
     override func tearDownWithError() throws { try keychain.forget() }
 
-    func testKeepsOneSignInAndForgetsIt() throws {
+    func testKeepsOnePairingAndForgetsIt() throws {
         XCTAssertNil(try keychain.load())
-        try keychain.save(SignIn(address: "https://one.example", token: "first"))
-        try keychain.save(SignIn(address: "https://two.example", token: "second"))
-        XCTAssertEqual(try keychain.load(), SignIn(address: "https://two.example", token: "second"))
+        let first = SignIn(address: "https://one.example", device: "d1", key: try MacKey.make().stored)
+        let second = SignIn(address: "https://two.example", device: "d2", key: try MacKey.make().stored)
+        try keychain.save(first)
+        try keychain.save(second)
+        XCTAssertEqual(try keychain.load(), second)
         try keychain.forget()
         XCTAssertNil(try keychain.load())
+    }
+
+    func testAnOwnerTokenAnEarlierBuildKeptIsDeleted() throws {
+        let old: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword, kSecAttrService: keychain.service,
+            kSecAttrAccount: "https://one.example", kSecValueData: Data("an-owner-token".utf8),
+        ]
+        XCTAssertEqual(SecItemAdd(old as CFDictionary, nil), errSecSuccess)
+        XCTAssertNil(try keychain.load())
+        let left: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: keychain.service]
+        XCTAssertEqual(SecItemCopyMatching(left as CFDictionary, nil), errSecItemNotFound)
+    }
+}
+
+final class KeyTests: XCTestCase {
+    func testAReloadedKeySignsWhatItsPublicKeyVerifies() throws {
+        // Which kind of key this run exercised.
+        print("SecureEnclave.isAvailable: \(SecureEnclave.isAvailable)")
+        let key = try MacKey.make()
+        XCTAssertEqual(key.stored.enclave, SecureEnclave.isAvailable)
+        XCTAssertEqual(key.publicKey().count, 65)
+        let again = try MacKey(key.stored)
+        XCTAssertEqual(again.publicKey(), key.publicKey())
+        let message = Data("periscope".utf8)
+        let signature = try P256.Signing.ECDSASignature(derRepresentation: try XCTUnwrap(again.sign(message: message)))
+        let publicKey = try P256.Signing.PublicKey(x963Representation: key.publicKey())
+        XCTAssertTrue(publicKey.isValidSignature(signature, for: message))
     }
 }
 
@@ -54,8 +85,8 @@ final class LookTests: XCTestCase {
     }
 
     func testAnUnsafeAddressIsRefusedInWords() async {
-        let store = Store(keychain: Keychain(service: "Periscope unit test none"))
-        await store.signIn(address: "http://hub.example.net", token: "t")
+        let store = Store(keychain: Keychain(service: "Periscope unit test none"), open: { _ in XCTFail("a page was opened") })
+        await store.pair(address: "http://hub.example.net").value
         XCTAssertEqual(store.phase, .signedOut)
         XCTAssertEqual(store.problem?.contains("https"), true)
     }

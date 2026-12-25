@@ -12,6 +12,14 @@ enum Settings {
 
     static var keychainService: String { override("PERISCOPE_KEYCHAIN_SERVICE") ?? "Periscope hub" }
 
+    /// What the hub's page calls this Mac.
+    static var deviceName: String { Host.current().localizedName ?? "Mac" }
+
+    /// Opens the hub's page in the person's browser. A test keeps it shut.
+    static func open(_ page: URL) {
+        if override("PERISCOPE_NO_BROWSER") == nil { NSWorkspace.shared.open(page) }
+    }
+
     static var controlDirectory: String {
         override("PERISCOPE_CONTROL_DIR")
             ?? URL.applicationSupportDirectory.appending(path: "Periscope/control", directoryHint: .isDirectory).path(percentEncoded: false)

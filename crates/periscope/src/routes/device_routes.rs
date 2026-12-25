@@ -37,6 +37,7 @@ impl From<DeviceError> for ApiError {
             DeviceError::Duplicate => StatusCode::CONFLICT,
             DeviceError::Busy => StatusCode::TOO_MANY_REQUESTS,
             DeviceError::NotFound => StatusCode::NOT_FOUND,
+            DeviceError::NoAddress => StatusCode::SERVICE_UNAVAILABLE,
             DeviceError::Refused => StatusCode::UNAUTHORIZED,
             DeviceError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -52,9 +53,15 @@ struct AskBody {
     code: String,
 }
 
-async fn ask(State(st): State<AppState>, Json(b): Json<AskBody>) -> Res<Json<serde_json::Value>> {
+/// The answer names the origin the hub will accept signatures for, so an app at another address can say so.
+async fn ask(
+    State(st): State<AppState>,
+    h: HeaderMap,
+    Json(b): Json<AskBody>,
+) -> Res<Json<serde_json::Value>> {
+    let origin = st.auth.device_origin(&h).ok_or(DeviceError::NoAddress)?;
     let id = st.auth.devices().ask(&b.name, &b.public_key, &b.code)?;
-    Ok(Json(json!({"id": id})))
+    Ok(Json(json!({"id": id, "origin": origin})))
 }
 
 async fn pairing(

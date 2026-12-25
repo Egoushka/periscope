@@ -3,9 +3,22 @@ use std::io::{Read, Write};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use periscope_mac::device::DeviceKey;
 use periscope_mac::hub::{Hub, HubError};
 
-/// A proxy set for the Mac's shell would get the token of a hub on this Mac in the clear.
+/// The request fails before anything is signed.
+struct NoKey;
+
+impl DeviceKey for NoKey {
+    fn public_key(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn sign(&self, _: Vec<u8>) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+/// A proxy set for the Mac's shell would get the sign-in of a hub on this Mac in the clear.
 #[test]
 fn a_hub_on_this_mac_is_asked_without_the_proxy() {
     let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -30,7 +43,7 @@ fn a_hub_on_this_mac_is_asked_without_the_proxy() {
     }
     // A port nobody listens on: only a proxy could answer.
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let hub = Hub::new(format!("http://{free}"), "fake-owner-token".into()).unwrap();
+    let hub = Hub::new(format!("http://{free}"), "dev1".into(), std::sync::Arc::new(NoKey)).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     assert_eq!(rt.block_on(hub.sign_in()), Err(HubError::Unreachable));
     assert!(asked.recv_timeout(Duration::from_millis(300)).is_err(), "the proxy was asked");

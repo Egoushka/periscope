@@ -18,6 +18,10 @@ use periscope::routes::{AppState, router};
 use periscope_driver::{Error, Snapshot, StorageState};
 use tokio::sync::Notify;
 
+// The fake_hub example pairs no key of its own.
+#[allow(dead_code)]
+pub mod key;
+
 pub const OWNER: &str = "fake-owner-token";
 pub const AGENT: &str = "fake-agent-token";
 pub const WIDTH: usize = 1280;
@@ -277,6 +281,21 @@ impl FakeHub {
         let app = router(self.state.clone());
         rt.spawn(async move { axum::serve(listener, app).await });
         *self.server.lock().unwrap() = Some(rt);
+    }
+
+    /// The person accepts the waiting pairing that shows `code`, as on the hub's page.
+    pub fn accept(&self, code: &str) -> bool {
+        let devices = self.state.auth.devices();
+        let waiting = devices.waiting().into_iter().find(|p| p.code == code);
+        waiting.is_some_and(|p| devices.accept(&p.id, "owner").is_ok())
+    }
+
+    /// The person removes every paired Mac.
+    pub fn remove_devices(&self) {
+        let devices = self.state.auth.devices();
+        for d in devices.list("owner") {
+            devices.remove(&d.id, "owner").expect("remove");
+        }
     }
 
     /// Every connection breaks at once.
