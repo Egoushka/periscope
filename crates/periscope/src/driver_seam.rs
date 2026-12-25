@@ -95,6 +95,20 @@ pub trait PageDriver: Send + Sync {
     /// The page changed hands. It is called the moment the person takes it, before anything that can wait, so
     /// an engine that delivers the agent's input itself can stop an act that is half done.
     fn person_drives(&self, _yes: bool) {}
+    /// The person's own load. An engine that holds an agent's loads back while the person drives lets this through.
+    async fn open_for_person(&self, url: &str) -> DriverResult<()> {
+        self.goto(url).await
+    }
+    /// The person lets agents see the page, or takes that back.
+    async fn set_shared(&self, _shared: bool) {}
+    /// The addresses the page showed while the person held it, since the last call, where the engine is told of them.
+    fn take_committed(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Whether the person opened this page for themselves, with their own sign-ins.
+    fn persons_own(&self) -> bool {
+        false
+    }
     /// The name of the view that shows this page, where the surrounding app shows pages itself.
     fn view_key(&self) -> Option<String> {
         None
@@ -150,6 +164,15 @@ pub trait ContextHost: Send + Sync {
         state: Option<&StorageState>,
         net: &NetPolicy,
     ) -> DriverResult<Box<dyn PageDriver>>;
+    /// A page the person opens for themselves. An app that shows pages itself keeps the sign-ins of these apart from
+    /// those of agents' pages; a server engine has one kind of page.
+    async fn new_person_page(
+        &self,
+        state: Option<&StorageState>,
+        net: &NetPolicy,
+    ) -> DriverResult<Box<dyn PageDriver>> {
+        self.new_page(state, net).await
+    }
     /// Engine process memory (rss, limit) as reported by its stats port.
     async fn stats(&self) -> DriverResult<(Option<u64>, Option<u64>)>;
     /// Says goodbye to the engine so it frees whatever this connection held (a BiDi session).

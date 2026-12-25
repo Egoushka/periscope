@@ -266,6 +266,11 @@ pub fn scrub_urls(text: &str) -> String {
 
 pub const WITHHELD_NOTICE: &str = "This page was handled by the person (card or password hand-off), so its content is withheld. Navigate elsewhere to continue.";
 
+/// Whether two addresses are one page to the blocklist.
+pub fn same_page(a: &str, b: &str) -> bool {
+    origin_path_raw(a) == origin_path_raw(b)
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Blocklist {
     urls: HashSet<String>,
