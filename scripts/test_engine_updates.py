@@ -39,6 +39,14 @@ class EngineUpdates(unittest.TestCase):
     def test_posts_that_cannot_be_read_are_not_a_pass(self):
         self.assertEqual(self.go("9.0.1.2", "not json")[0], 3)
         self.assertEqual(self.go("9.0.1.2", [])[0], 3)
+        self.assertEqual(self.go("9.0.1.2", '{"feed": null}')[0], 3)
+        self.assertEqual(self.go("", [post("10.0.1.1", [])])[0], 3)
+
+    def test_a_post_whose_format_moved_is_not_a_pass(self):
+        for text in ("Stable is 10.0.1.1. CVE-2026-1 (Critical)", "Stable is 10.0.1.1. This update includes 12 security fixes.", "Stable is Chrome 10"):
+            moved = post("10.0.1.1", [])
+            moved["content"]["$t"] = text
+            self.assertEqual(self.go("9.0.1.2", [moved, post("9.0.1.2", [])])[0], 3, text)
 
 
 if __name__ == "__main__":

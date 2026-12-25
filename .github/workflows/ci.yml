@@ -81,7 +81,7 @@ jobs:
       - name: Version check can pass and fail
         run: scripts/test-check-version-tag.sh
       - name: Engine update check can pass and fail
-        run: python3 scripts/test_engine_updates.py
+        run: python3 scripts/test_engine_updates.py && scripts/test-engine-updates-issue.sh
       # Each check must be able to fail: plant a hit in a throwaway copy and expect the script to reject it.
       - name: Self-test of the checks
         run: |

@@ -2,11 +2,17 @@
 """Does the pinned Chromium lack a Critical or High security fix? Reads CHROME_VERSION in session/Dockerfile and Chrome's stable release posts.
 
 engine-updates.py [--dockerfile PATH] [--posts FILE] [--body FILE]
-Exit 0: nothing missing. 1: a fix is missing; the issue text goes to --body or stdout. 3: the posts could not be read, which says nothing about the engine."""
+Exit 0: nothing missing. 1: a fix is missing; the issue text goes to --body or stdout. 3: the pin or the posts could not be read, which
+says nothing about the engine. A newer post that speaks of security fixes but names no severity counts as unread: the format moved."""
 import argparse, json, re, sys, urllib.request
 
-FEED = "https://chromereleases.googleblog.com/feeds/posts/default/-/Stable%20updates?alt=json&max-results=50"
+FEED = "https://chromereleases.googleblog.com/feeds/posts/default/-/Stable%20updates?alt=json&max-results=50&start-index={}"
 URGENT = ("Critical", "High")
+PAGES = 20
+
+
+class NoPosts(ValueError):
+    pass
 
 
 def number(version):
@@ -20,7 +26,7 @@ def pinned(text):
     return m.group(1)
 
 
-def releases(feed):
+def releases(feed, have):
     """Desktop stable posts: [(version, [(severity, cve)], url)], newest version first."""
     found = []
     for e in feed["feed"].get("entry", []):
@@ -30,13 +36,33 @@ def releases(feed):
         text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", e["content"]["$t"].replace("&nbsp;", " ")))
         versions = re.findall(r"\b\d+\.0\.\d+\.\d+\b", text)
         if not versions:
-            continue
+            raise ValueError("a desktop stable post names no version")
         cves = list(dict.fromkeys(re.findall(r"\b(Critical|High|Medium|Low)\s+(CVE-\d{4}-\d+)", text)))
         url = next((x["href"] for x in e.get("link", []) if x.get("rel") == "alternate"), "")
-        found.append((max(versions, key=number), cves, url))
+        version = max(versions, key=number)
+        if number(version) > number(have) and not cves and re.search(r"CVE-|security fix", text, re.I):
+            raise ValueError(f"the post for {version} speaks of security fixes but no severity can be read")
+        found.append((version, cves, url))
     if not found:
-        raise ValueError("no desktop stable post in the feed")
+        raise NoPosts("no desktop stable post in the feed")
     return sorted(found, key=lambda r: number(r[0]), reverse=True)
+
+
+def fetch(have):
+    """The feed's pages back to the pinned version. Blogger returns fewer posts than asked for, and its own next link skips the rest."""
+    entries = []
+    for _ in range(PAGES):
+        with urllib.request.urlopen(FEED.format(len(entries) + 1), timeout=30) as r:
+            page = json.load(r)["feed"].get("entry", [])
+        if not page:
+            break
+        entries += page
+        try:
+            if number(releases({"feed": {"entry": page}}, have)[-1][0]) <= number(have):
+                return {"feed": {"entry": entries}}
+        except NoPosts:
+            pass
+    raise ValueError(f"no stable post as old as {have}")
 
 
 def report(have, posts):
@@ -65,18 +91,17 @@ def main():
     a.add_argument("--posts")
     a.add_argument("--body")
     args = a.parse_args()
-    with open(args.dockerfile, encoding="utf-8") as f:
-        have = pinned(f.read())
     try:
+        with open(args.dockerfile, encoding="utf-8") as f:
+            have = pinned(f.read())
         if args.posts:
             with open(args.posts, encoding="utf-8") as f:
                 feed = json.load(f)
         else:
-            with urllib.request.urlopen(FEED, timeout=30) as r:
-                feed = json.load(r)
-        text = report(have, releases(feed))
-    except (OSError, ValueError, KeyError) as e:
-        print(f"engine-updates: release posts not readable: {e}", file=sys.stderr)
+            feed = fetch(have)
+        text = report(have, releases(feed, have))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        print(f"engine-updates: the pin or the release posts are not readable: {e}", file=sys.stderr)
         return 3
     if text is None:
         print(f"engine-updates: {have} has every Critical and High fix of the stable posts")
