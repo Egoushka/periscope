@@ -124,8 +124,12 @@ jobs:
           ditto -x -k build/dist/Periscope.zip build/check
           codesign --verify --strict build/check/Periscope.app
           scripts/closed.sh build/check/Periscope.app
+      # Kept for pushes only, so no pull request can put a build where one for a Mac is taken from.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push'
         with:
           name: periscope-app
           path: mac/build/dist/
           if-no-files-found: error
+          # derive: an install follows its landing within days; a later one runs the workflow again
+          retention-days: 7

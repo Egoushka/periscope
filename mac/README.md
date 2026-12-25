@@ -25,8 +25,11 @@ The `mac` workflow keeps the app it built as the artifact `periscope-app`: `Peri
 ```sh
 run=$(gh run list --repo Egoushka/periscope --workflow mac --branch main --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId')
 gh run download "$run" --repo Egoushka/periscope -n periscope-app -D periscope-app
-(cd periscope-app && shasum -a 256 -c Periscope.zip.sha256) && ditto -x -k periscope-app/Periscope.zip /Applications
+(cd periscope-app && shasum -a 256 -c Periscope.zip.sha256) && new=$(mktemp -d) && ditto -x -k periscope-app/Periscope.zip "$new" \
+  && rm -rf /Applications/Periscope.app && mv "$new/Periscope.app" /Applications/
 ```
+
+The old app goes first: unpacked over it, files that a newer build no longer has would stay and break the signature. The artifact is kept for 7 days; after that, run the workflow of that push again.
 
 `gh` puts no quarantine mark on what it downloads, so macOS opens the app. The same zip fetched with a web browser is marked, and macOS refuses it. A Developer ID signature and notarisation come with updates (slice B-j).
 
