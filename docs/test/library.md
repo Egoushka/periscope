@@ -346,6 +346,8 @@ One JSON object a line. Events are held in memory and written once, when the tes
   not draw within 3 s is not asked again. A call that only reads, and the `mouse.move`, `down` and `up` calls of one
   gesture, reuse a screenshot of the same page younger than 500 ms, so the picture before a step of a gesture can be
   that much older than the step.
+  On a screen denser than one device pixel per CSS pixel (a phone profile) a `before` picture has one pixel per CSS
+  pixel; an `after` picture, taken only of a failure, keeps the device's own.
 
 **The screenshots in a trace show the page**, with everything that is readable on it. Cleaning does not touch them.
 Whoever gets the trace, a CI artifact included, sees them. Treat the file as you would treat the page.

@@ -24,6 +24,8 @@ pub(crate) struct PageInner {
     pub(crate) touch: AtomicBool,
     /// How many steps the page's clock has gone through.
     pub(crate) clock_steps: AtomicU64,
+    /// The bits of the device scale factor the runner gave the page; 0 while it has the browser's own.
+    pub(crate) scale: AtomicU64,
     /// Emulated media features by name (`prefers-color-scheme`, `prefers-reduced-motion`), so setting one keeps the other.
     pub(crate) media: Mutex<BTreeMap<String, String>>,
     /// Who takes the page's dialogs; with nobody there they are closed.
@@ -53,7 +55,7 @@ impl Page {
     fn over(page: periscope_driver::Page, context: Context) -> Page {
         let cfg = context.cfg.clone();
         let install = install_source(&cfg.test_id_attribute);
-        let page = Page { inner: Arc::new(PageInner { page, cfg, context, install, drag: Mutex::default(), tokens: AtomicU64::new(0), touch: AtomicBool::new(false), clock_steps: AtomicU64::new(0), media: Mutex::new(BTreeMap::new()), dialogs: Mutex::default() }) };
+        let page = Page { inner: Arc::new(PageInner { page, cfg, context, install, drag: Mutex::default(), tokens: AtomicU64::new(0), touch: AtomicBool::new(false), clock_steps: AtomicU64::new(0), scale: AtomicU64::new(0), media: Mutex::new(BTreeMap::new()), dialogs: Mutex::default() }) };
         page.watch_dialogs();
         page
     }

@@ -181,6 +181,34 @@ fn secrets_that_no_header_or_key_press_showed_are_not_in_the_trace() {
     assert_eq!(loud.iter().filter(|e| e["type"] == "console" && e["text"].as_str().unwrap().starts_with("[redacted] [redacted]")).count(), 2000);
 }
 
+/// Width, height and size of a screenshot in a trace.
+fn picture(line: &Value) -> (u16, u16, usize) {
+    use base64::Engine as _;
+    let jpeg = base64::engine::general_purpose::STANDARD.decode(line["jpeg"].as_str().unwrap_or_else(|| panic!("no picture in {line}"))).unwrap();
+    // The frame header: marker ff c0..c2, length, precision, height, width.
+    let at = jpeg.windows(2).position(|w| w[0] == 0xff && (0xc0..=0xc2).contains(&w[1])).expect("a frame header");
+    let number = |i: usize| u16::from_be_bytes([jpeg[at + i], jpeg[at + i + 1]]);
+    (number(7), number(5), jpeg.len())
+}
+
+/// A screenshot before each call at a phone's own scale costs more than the call. One pixel per CSS pixel says
+/// what the page showed; the picture of the failure keeps every pixel.
+#[test]
+fn on_a_dense_screen_the_pictures_before_calls_are_in_css_pixels() {
+    let suite = Suite::new("hidpi", "hidpi", "use: { trace: 'retain-on-failure' }");
+    let ran = suite.run();
+    assert_eq!(ran.code, Some(1), "{}", ran.text);
+    let all = events(&ran.trace("fails after scrolling"));
+    let failed = all.iter().find(|e| e["type"] == "begin" && e["method"] == "expect.toHaveText").unwrap_or_else(|| panic!("no expectation:\n{}", ran.text));
+    let shot = |when: &str| picture(all.iter().find(|e| e["type"] == "screenshot" && e["when"] == when && e["action"] == failed["action"]).unwrap_or_else(|| panic!("no picture {when} the failure")));
+    let (width, height, bytes) = shot("before");
+    assert_eq!((width, height), (400, 600));
+    // What the viewport showed after the scroll, not the empty top of the document.
+    assert!(bytes > 20_000, "{bytes} bytes: the picture is of an empty part of the page");
+    let (width, height, _) = shot("after");
+    assert_eq!((width, height), (1200, 1800));
+}
+
 #[test]
 fn a_passing_test_keeps_a_trace_only_when_asked() {
     let suite = Suite::new("passing", "plain", "use: { trace: 'retain-on-failure', screenshot: 'only-on-failure' }");

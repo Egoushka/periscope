@@ -466,8 +466,28 @@ async fn field_is_secret(page: Option<&Page>, locator: Option<&Locator>) -> Opti
     tokio::time::timeout(SHOT_BEFORE, ask).await.ok().flatten()
 }
 
-async fn shoot(page: &Page, limit: Duration) -> std::result::Result<String, String> {
-    let shot = page.protocol_call("Page.captureScreenshot", json!({"format": "jpeg", "quality": 70}));
+/// The viewport as one pixel per CSS pixel, for a screen denser than that. A phone's own pixels are several times
+/// as many, take several times as long to encode, and a picture is taken before most calls.
+async fn css_pixels(page: &Page) -> Option<Value> {
+    let dense = f64::from_bits(page.inner.scale.load(Ordering::Relaxed));
+    if dense <= 1.0 {
+        return None;
+    }
+    let metrics = page.protocol_call("Page.getLayoutMetrics", json!({})).await.ok()?;
+    let view = &metrics["cssVisualViewport"];
+    let number = |key: &str| view[key].as_f64();
+    Some(json!({"x": number("pageX")?, "y": number("pageY")?, "width": number("clientWidth")?, "height": number("clientHeight")?, "scale": number("scale")? / dense}))
+}
+
+/// A screenshot of the viewport: `small` before a call, else with every pixel, for what a failure left behind.
+async fn shoot(page: &Page, limit: Duration, small: bool) -> std::result::Result<String, String> {
+    let shot = async {
+        let mut how = json!({"format": "jpeg", "quality": 70});
+        if let Some(clip) = if small { css_pixels(page).await } else { None } {
+            how["clip"] = clip;
+        }
+        page.protocol_call("Page.captureScreenshot", how).await
+    };
     match tokio::time::timeout(limit, shot).await {
         Ok(Ok(r)) => r["data"].as_str().map(str::to_string).ok_or_else(|| "the browser returned no image".to_string()),
         Ok(Err(e)) => Err(e.to_string()),
@@ -846,7 +866,7 @@ impl Recorder {
             let shot = match recent {
                 Some(s) => s,
                 None => {
-                    let image = if stuck { Err("the page did not draw in time for an earlier action".into()) } else { shoot(page, SHOT_BEFORE).await };
+                    let image = if stuck { Err("the page did not draw in time for an earlier action".into()) } else { shoot(page, SHOT_BEFORE, true).await };
                     Shot { page: id.clone(), at: self.during(run, |a| a.now())?, image }
                 }
             };
@@ -881,7 +901,7 @@ impl Recorder {
             None => return,
         };
         let after = match (&s.page, &message) {
-            (Some((id, page)), Some(_)) => Some(Shot { page: id.clone(), at: now, image: shoot(page, SHOT_AFTER).await }),
+            (Some((id, page)), Some(_)) => Some(Shot { page: id.clone(), at: now, image: shoot(page, SHOT_AFTER, false).await }),
             _ => None,
         };
         if let Some((text, locator, before)) = &s.typed {
@@ -1068,7 +1088,7 @@ impl Recorder {
         let end_shot = match (failed && known.is_none(), stuck.as_ref().map(|s| s.1.clone()).unwrap_or(last_page)) {
             (true, Some((id, page))) => {
                 let at = self.during(run, |a| a.now()).unwrap_or(0);
-                Some(Shot { page: id, at, image: shoot(&page, SHOT_AFTER).await })
+                Some(Shot { page: id, at, image: shoot(&page, SHOT_AFTER, false).await })
             }
             _ => None,
         };

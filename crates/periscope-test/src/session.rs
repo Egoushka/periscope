@@ -87,6 +87,7 @@ impl Page {
             p["screenHeight"] = json!(sh);
         }
         self.inner.page.protocol_call("Emulation.setDeviceMetricsOverride", p).await?;
+        self.inner.scale.store(device_scale_factor.to_bits(), std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
