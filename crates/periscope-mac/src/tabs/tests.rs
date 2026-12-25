@@ -291,7 +291,7 @@ async fn taking_the_tab_ends_a_wait_under_way() {
             control.clone().take_over(id.clone()).await.unwrap();
         }
     );
-    assert!(failed(&answer) && answer.contains("the person took the tab"), "{answer}");
+    assert!(failed(&answer) && answer.contains("the person has the page"), "{answer}");
     assert!(began.elapsed() < std::time::Duration::from_secs(5), "{:?}", began.elapsed());
     control.stop().await;
 }

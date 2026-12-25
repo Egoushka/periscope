@@ -72,7 +72,7 @@ final class LocalTabTests: XCTestCase {
         let taken = ContinuousClock.now
         try await control.takeOver(id: id)
         let cut = try await waiting.value
-        XCTAssertTrue(cut.failed && cut.all.contains("the person took the tab"), cut.all)
+        XCTAssertTrue(cut.failed && cut.all.contains("the person has the page"), cut.all)
         XCTAssertLessThan(ContinuousClock.now - taken, .seconds(5))
 
         let refused = try await agent.tool("click", ["session": id, "ref": press])
