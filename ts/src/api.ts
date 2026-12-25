@@ -905,6 +905,12 @@ export class WebSocket {
   }
 }
 
+// Not a live reference to an object in the page: what the function returned, copied once. It has no properties to
+// walk and cannot be handed back to `evaluate`.
+function valueHandle(value: any) {
+  return { asElement: () => null, jsonValue: async () => value, dispose: async () => {} };
+}
+
 class Mouse {
   page: Page;
   x = 0;
@@ -958,8 +964,7 @@ class Frame {
     return this.page._evaluateInFrame(this._frameId ?? '', fn, arg);
   }
   async evaluateHandle(fn: any, arg?: any) {
-    const value = await this.evaluate(fn, arg);
-    return { asElement: () => null, jsonValue: async () => value, dispose: async () => {} };
+    return valueHandle(await this.evaluate(fn, arg));
   }
   url() { return this._main ? this.page._url : this._url; }
   isDetached() { return this._detached; }
@@ -1377,12 +1382,7 @@ export class Page {
   }
 
   async evaluateHandle(fn: any, arg?: any) {
-    const value = await this.evaluate(fn, arg);
-    return {
-      asElement: () => null,
-      jsonValue: async () => value,
-      dispose: async () => {},
-    };
+    return valueHandle(await this.evaluate(fn, arg));
   }
 
   waitForTimeout(ms: number) {
@@ -1769,11 +1769,14 @@ export class Locator {
     const r = await this.evaluateAll((els: Element[]) => els.map((e) => (e as HTMLElement).innerText ?? ''));
     return (r ?? []).map(String);
   }
-  async evaluate(fn: any, arg?: any) {
+  async evaluate(fn: any, arg?: any, opts?: any) {
     const params: any = { function: String(fn) };
     if (arg !== undefined) params.arg = arg;
-    const r = await this._act('evaluate', params);
+    const r = await this._act('evaluate', params, opts);
     return r.value;
+  }
+  async evaluateHandle(fn: any, arg?: any, opts?: any) {
+    return valueHandle(await this.evaluate(fn, arg, opts));
   }
   async evaluateAll(fn: any, arg?: any) {
     const params: any = { function: String(fn) };

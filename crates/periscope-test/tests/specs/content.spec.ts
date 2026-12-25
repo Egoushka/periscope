@@ -67,3 +67,19 @@ test('a locator names the page it is on', async ({ page }) => {
   expect(page.locator('body').getByRole('button').first().page()).toBe(page);
   expect(page.frameLocator('iframe').locator('p').page()).toBe(page);
 });
+
+test('locator.evaluateHandle waits for the element as locator.evaluate does', async ({ page }) => {
+  await page.setContent('<ul></ul><script>setTimeout(() => document.querySelector("ul").innerHTML = "<li id=a>first</li>", 300)</script>');
+  const handle = await page.locator('li').evaluateHandle((el: any, suffix: string) => el.id + suffix, '!');
+  expect(await handle.jsonValue()).toBe('a!');
+  expect(handle.asElement()).toBeNull();
+  await handle.dispose();
+
+  const missing = page.locator('#missing');
+  const id = (el: any) => el.id;
+  for (const call of [missing.evaluate(id, undefined, { timeout: 500 }), missing.evaluateHandle(id, undefined, { timeout: 500 })]) {
+    expect(await failure(call)).toContain('Timeout 500ms exceeded');
+  }
+  await page.setContent('<p>a</p><p>b</p>');
+  expect(await failure(page.locator('p').evaluateHandle(id))).toContain('strict mode violation');
+});

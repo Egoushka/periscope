@@ -202,7 +202,8 @@ A step is tagged by `kind`: `css {selector}`, `role {role, name?, level?, checke
 ## Limits
 
 - Chromium over CDP only. Firefox is not built.
-- In Rust there are no `Frame` objects; in TypeScript a `Frame` from `page.frames()` has only `url()` and `evaluate()`, and there is no `page.frame(name)`. Use a frame locator. Init scripts do not run in a frame Chromium puts in another process, and `toBeInViewport` in such a frame does not see clipping by the page around it.
+- In Rust there are no `Frame` objects; in TypeScript a `Frame` from `page.frames()` has only `url()`, `evaluate()` and `evaluateHandle()`, and there is no `page.frame(name)`. Use a frame locator. Init scripts do not run in a frame Chromium puts in another process, and `toBeInViewport` in such a frame does not see clipping by the page around it.
+- `evaluateHandle` (page, frame, locator) returns a copy of the result, not a live handle: `jsonValue()` and `dispose()` work, `asElement()` is `null`, and it has no properties and cannot be passed back to `evaluate`.
 - No list form of `to_have_text` (one element per assertion).
 - An action does not wait for a navigation it started; follow it with an `expect` or `wait_for`.
 - A scroll into view uses one alignment (centre).
@@ -393,15 +394,19 @@ What it does not recognise:
 
 ## Runner: `periscope-test run`
 
-`periscope-test run [filters...] [--config path] [--project name...] [--grep pattern] [--retries N] [--timeout ms] [--workers N] [--reporter list|json] [--forbid-only]`
+`periscope-test run [filters...] [--config path] [--project name...] [--grep pattern] [--retries N] [--timeout ms] [--workers N] [--reporter list|json] [--forbid-only] [--pass-with-no-tests]`
 
 A filter is a part of a file name or of a title. A flag the runner does not know, a flag without its value and a value
 that does not parse end the run with exit code 2 and name the flag, so a value never turns into a filter. `--project`,
 `--grep` (`-g`), `--retries` and `--timeout` do what they do in Playwright: a project name ignores case and may hold
-`*`, `--project a b` names two, and a name no project has ends the run with code 2; `--grep` is a regular expression (`/source/flags`, or a source that
-ignores case) on project, file, describe titles and title, and a run it leaves empty exits 1 with `No tests found`;
-`--retries` and `--timeout` override the config. The pattern syntax is Rust's `regex`, without look-around and
-backreferences. Playwright's other flags are refused.
+`*`, `--project a b` names two, and a name no project has ends the run with code 1; `--grep` is a regular expression (`/source/flags`, or a source that
+ignores case) on project, file, describe titles and title. The pattern syntax is Rust's `regex`, without look-around and
+backreferences.
+`--retries` and `--timeout` override the config. A run that finds no test at all exits 1 with `No tests found` and names
+the filter or `--grep` that matched nothing; `--pass-with-no-tests` makes it exit 0 (it does not excuse an unknown
+project). As in Playwright only the whole run counts, so one filter of two may match nothing. `--reporter` takes `list` or
+`json` and refuses anything else; a reporter the config names that is neither runs as `list`.
+Playwright's other flags are refused.
 
 - Finds `playwright.config.{ts,mts,mjs,cjs,js}` in the cwd or `--config`; loads it with Node
   (`worker.ts config`) so TypeScript/ESM configs work. Reads `testDir`, `projects` (`use`),
@@ -427,13 +432,13 @@ backreferences. Playwright's other flags are refused.
   `retries`, and reports in list format or the JSON shape `{durationMs, passed, failed,
   skipped, results:[{file, project, title, titlePath, status, durationMs, error, trace?,
   traceFile?, screenshots?}]}`.
-  Positional filters are case-insensitive substrings matched against the full title path.
-- Exit code is `0` when no test failed, `1` when tests failed, `2` for usage/setup errors.
+  Positional filters are substrings of the file name or of the title path.
+- Exit code is `0` when no test failed, `1` when tests failed, none was found or a named project is unknown, `2` for
+  usage/setup errors.
   `--reporter json` writes only JSON to stdout (progress goes to stderr).
 - `PERISCOPE_TEST_PACKAGE` overrides the `ts/` package location; `NODE` overrides the Node
   binary.
-- Limits today: no trace viewer, no sharding, no JUnit, no `--project`
-  filter, no `--grep` flag (use a title substring positional filter), and `--last-failed`/UI
+- Limits today: no trace viewer, no sharding, no JUnit, and `--last-failed`/UI
   mode are not built.
 
 ## Bench: `periscope-test bench`

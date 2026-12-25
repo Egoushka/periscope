@@ -156,7 +156,7 @@ fn project_runs_the_named_projects_only() {
     let (code, text) = run("projects", TWO_PROJECTS, NAMED, &["--project", "phone", "desktop"]);
     assert!(code == 0 && text.contains("6 passed"), "{text}");
     let (code, text) = run("project-none", TWO_PROJECTS, NAMED, &["--project", "tablet"]);
-    assert!(code == 2 && text.contains("tablet") && text.contains("desktop, phone"), "{code}\n{text}");
+    assert!(code == 1 && text.contains("tablet") && text.contains("desktop, phone"), "{code}\n{text}");
 }
 
 #[test]
@@ -187,5 +187,69 @@ fn retries_and_timeout_on_the_command_line_override_the_config() {
     let (code, text) = run("timeout", "", slow, &["--timeout", "200"]);
     assert!(code == 1 && text.contains("Test timeout of 200ms exceeded"), "{text}");
     let (code, text) = run("timeout-raised", "timeout: 100", slow, &["--timeout=20000"]);
+    assert!(code == 0 && text.contains("1 passed"), "{text}");
+}
+
+const ONE: &[(&str, &str)] = &[("a.spec.ts", "test('one', () => {});")];
+
+#[test]
+fn a_run_that_finds_no_tests_fails_and_names_what_matched_nothing() {
+    for (args, named) in [
+        (&["nope"][..], "file filter \"nope\" matched no test"),
+        (&["nope", "gone"], "file filters \"nope\", \"gone\" matched no test"),
+        (&["--grep", "absent"], "--grep \"absent\" matched no test"),
+        (&["a.spec", "-g", "absent"], "--grep \"absent\" matched no test"),
+        (&["--grep", "one", "nope"], "file filter \"nope\" matched no test"),
+    ] {
+        let (code, text) = run("empty", "", ONE, args);
+        assert!(code == 1 && text.contains("No tests found") && text.contains(named), "{args:?}: {code}\n{text}");
+        assert!(!text.contains("passed") && !text.contains("skipped"), "{args:?}\n{text}");
+    }
+    for (name, specs) in [("no-files", &[][..]), ("no-tests", &[("a.spec.ts", "")][..])] {
+        let (code, text) = run(name, "", specs, &[]);
+        assert!(code == 1 && text.contains("No tests found"), "{name}: {code}\n{text}");
+    }
+}
+
+#[test]
+fn a_run_with_some_tests_or_only_skipped_ones_is_not_empty() {
+    // As in Playwright, only the whole run counts: one filter of two may match nothing.
+    let (code, text) = run("one-of-two", "", ONE, &["a.spec", "nope"]);
+    assert!(code == 0 && text.contains("1 passed"), "{code}\n{text}");
+    let (code, text) = run("skipped-only", "", &[("a.spec.ts", "test.skip('later', () => {});")], &["a.spec"]);
+    assert!(code == 0 && text.contains("1 skipped"), "{code}\n{text}");
+}
+
+#[test]
+fn pass_with_no_tests_lets_an_empty_run_pass() {
+    for (name, specs, args) in [
+        ("filter", ONE, &["--pass-with-no-tests", "nope"][..]),
+        ("grep", ONE, &["--grep", "absent", "--pass-with-no-tests"]),
+        ("files", &[], &["--pass-with-no-tests"]),
+    ] {
+        let (code, text) = run(&format!("pass-{name}"), "", specs, args);
+        assert!(code == 0 && text.contains("0 passed"), "{name}: {code}\n{text}");
+    }
+    for specs in [ONE, &[]] {
+        let (code, text) = run("pass-json", "", specs, &["--pass-with-no-tests", "--reporter", "json", "nope"]);
+        assert!(code == 0 && text.trim_start().starts_with('{') && text.contains("\"passed\": 0"), "{code}\n{text}");
+    }
+    // Playwright refuses a project it does not have before it looks for tests.
+    let (code, text) = run("pass-project", TWO_PROJECTS, NAMED, &["--pass-with-no-tests", "--project", "tablet"]);
+    assert!(code == 1 && text.contains("tablet"), "{code}\n{text}");
+}
+
+#[test]
+fn an_unknown_reporter_is_refused_with_the_valid_ones() {
+    for args in [&["--reporter", "dot"][..], &["--reporter=html"], &["--reporter=list,json"]] {
+        let (code, text) = run("reporter", "", ONE, args);
+        let value = args.last().unwrap().trim_start_matches("--reporter=");
+        assert!(code == 2 && text.contains(value) && text.contains("list, json"), "{args:?}: {code}\n{text}");
+        assert!(!text.contains("passed"), "{args:?} ran tests:\n{text}");
+    }
+    let (code, text) = run("reporter-list", "", ONE, &["--reporter", "list"]);
+    assert!(code == 0 && text.contains("1 passed"), "{text}");
+    // A config written for Playwright may name a reporter of Playwright's; it still runs, as `list`.
+    let (code, text) = run("reporter-config", "reporter: 'html'", ONE, &[]);
     assert!(code == 0 && text.contains("1 passed"), "{text}");
 }

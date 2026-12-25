@@ -24,12 +24,16 @@ struct Options {
     retries: Option<usize>,
     timeout: Option<u64>,
     projects: Vec<String>,
-    grep: Option<Regex>,
+    /// As typed, to name it when it matches nothing, and compiled.
+    grep: Option<(String, Regex)>,
     forbid_only: bool,
+    pass_with_no_tests: bool,
     filters: Vec<String>,
 }
 
-const RUN_FLAGS: &str = "--config/-c, --project, --grep/-g, --retries, --timeout, --workers/-j, --reporter, --forbid-only";
+const RUN_FLAGS: &str = "--config/-c, --project, --grep/-g, --retries, --timeout, --workers/-j, --reporter, --forbid-only, --pass-with-no-tests";
+
+const REPORTERS: [&str; 2] = ["list", "json"];
 
 /// Refuses what it does not know: a flag ignored here would hand its value to the file filters.
 fn parse_run_args(args: &[String]) -> Result<Options, String> {
@@ -52,6 +56,10 @@ fn parse_run_args(args: &[String]) -> Result<Options, String> {
             o.forbid_only = true;
             continue;
         }
+        if flag == "--pass-with-no-tests" && inline.is_none() {
+            o.pass_with_no_tests = true;
+            continue;
+        }
         if !["--config", "-c", "--reporter", "--workers", "-j", "--retries", "--timeout", "--grep", "-g", "--project"].contains(&flag) {
             return Err(format!("unknown flag {arg} (known: {RUN_FLAGS})"));
         }
@@ -59,11 +67,16 @@ fn parse_run_args(args: &[String]) -> Result<Options, String> {
         let bad = |why: &dyn std::fmt::Display| format!("bad {flag} {value}: {why}");
         match flag {
             "--config" | "-c" => o.config = Some(PathBuf::from(value)),
-            "--reporter" => o.reporter = Some(value.to_string()),
+            "--reporter" => {
+                if !REPORTERS.contains(&value) {
+                    return Err(bad(&format!("valid reporters are {}", REPORTERS.join(", "))));
+                }
+                o.reporter = Some(value.to_string());
+            }
             "--workers" | "-j" => o.workers = Some(value.parse().map_err(|e| bad(&e))?),
             "--retries" => o.retries = Some(value.parse().map_err(|e| bad(&e))?),
             "--timeout" => o.timeout = Some(value.parse().map_err(|e| bad(&e))?),
-            "--grep" | "-g" => o.grep = Some(title_pattern(value).map_err(|e| bad(&e))?),
+            "--grep" | "-g" => o.grep = Some((value.to_string(), title_pattern(value).map_err(|e| bad(&e))?)),
             _ => {
                 o.projects.push(value.to_string());
                 // As in Playwright, `--project a b` names two projects.
@@ -112,6 +125,21 @@ fn chosen_projects(cfg: &Value, wanted: &[String]) -> Result<Vec<Value>, String>
         }
     }
     Ok(all.into_iter().zip(chosen).filter(|(_, chosen)| wanted.is_empty() || *chosen).map(|(p, _)| p).collect())
+}
+
+/// Playwright's rule: a run that finds no test at all fails, unless `--pass-with-no-tests`.
+fn no_tests(pass: bool, reporter: &str, why: &str) -> i32 {
+    if !pass {
+        eprintln!("Error: No tests found: {why}");
+        return 1;
+    }
+    if reporter == "json" {
+        let out = json!({"results": [], "passed": 0, "failed": 0, "skipped": 0, "durationMs": 0});
+        println!("{out:#}");
+    } else {
+        println!("\n0 passed");
+    }
+    0
 }
 
 /// The TypeScript package a suite in `base` runs with: `PERISCOPE_TEST_PACKAGE`, then the nearest installed
@@ -629,7 +657,14 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
     // JSON drops a function, so the package says whether there is a globalSetup. One that does not say may have one.
     let has_global_setup = cfg.as_object_mut().and_then(|c| c.remove("__periscopeGlobalSetup")) != Some(Value::Bool(false));
     check_modes(&cfg)?;
-    let projects = chosen_projects(&cfg, &opts.projects)?;
+    // As in Playwright, exit code 1, and `--pass-with-no-tests` does not excuse a project that does not exist.
+    let projects = match chosen_projects(&cfg, &opts.projects) {
+        Ok(projects) => projects,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return Ok(1);
+        }
+    };
     // Written into the config, so that the workers and `testInfo` see what the run does.
     if let Some(retries) = opts.retries {
         cfg["retries"] = json!(retries);
@@ -638,6 +673,18 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
         cfg["timeout"] = json!(timeout);
     }
     let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+
+    let reporter = opts.reporter.clone()
+        .or_else(|| match cfg.get("reporter") {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Array(a)) => a.first().and_then(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Array(pair) => pair.first().and_then(Value::as_str).map(str::to_string),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .unwrap_or_else(|| "list".to_string());
 
     let mut webserver = start_web_server(&cfg, &base).await?;
 
@@ -657,22 +704,11 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
     }
     if specs.is_empty() {
         if let Some(mut ws) = webserver.take() { ws.stop().await; }
-        return Err(format!("no spec files under {}", test_dir.display()));
+        let why = format!("no spec files under {}", test_dir.display());
+        return Ok(no_tests(opts.pass_with_no_tests, &reporter, &why));
     }
 
     let retries = cfg.get("retries").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let reporter = opts.reporter.clone()
-        .or_else(|| match cfg.get("reporter") {
-            Some(Value::String(s)) => Some(s.clone()),
-            Some(Value::Array(a)) => a.first().and_then(|v| match v {
-                Value::String(s) => Some(s.clone()),
-                Value::Array(pair) => pair.first().and_then(Value::as_str).map(str::to_string),
-                _ => None,
-            }),
-            _ => None,
-        })
-        .unwrap_or_else(|| "list".to_string());
-
     let requested_workers = opts.workers
         .or_else(|| cfg.get("workers").and_then(Value::as_u64).map(|n| n as usize))
         .or_else(|| std::env::var("PERISCOPE_WORKERS").ok().and_then(|s| s.parse().ok()))
@@ -728,6 +764,7 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
         }
     };
     let mut tests: Vec<Value> = tests_msg.get("tests").and_then(Value::as_array).cloned().unwrap_or_default();
+    let listed = tests.len();
     if !opts.filters.is_empty() {
         tests.retain(|t| {
             let file = t.get("file").and_then(Value::as_str).unwrap_or("");
@@ -736,6 +773,7 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
         });
     }
 
+    let unfiltered = tests.len();
     let forbidden = if opts.forbid_only {
         Some("'--forbid-only' CLI flag".to_string())
     } else if cfg.get("forbidOnly").and_then(Value::as_bool).unwrap_or(false) {
@@ -772,7 +810,7 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
         for t in &tests {
             let file = t.get("file").and_then(Value::as_str).unwrap_or("");
             let title = t.get("title").and_then(Value::as_str).unwrap_or("");
-            if let Some(grep) = &opts.grep {
+            if let Some((_, grep)) = &opts.grep {
                 // The worker names a file from the config's directory; Playwright's title has it from `testDir`.
                 let abs = base.join(file);
                 let rel = abs.strip_prefix(&test_dir).unwrap_or(Path::new(file)).to_string_lossy();
@@ -802,9 +840,18 @@ async fn run_suite(opts: Options) -> Result<i32, String> {
         first.shutdown().await;
         if let Some(gs) = global_setup { gs.stop().await; }
         if let Some(mut ws) = webserver.take() { ws.stop().await; }
-        if skipped.is_empty() && opts.grep.is_some() {
-            eprintln!("Error: No tests found");
-            return Ok(1);
+        if skipped.is_empty() {
+            let why = match &opts.grep {
+                _ if listed == 0 => format!("the spec files under {} define none", test_dir.display()),
+                _ if unfiltered == 0 => {
+                    let plural = if opts.filters.len() > 1 { "s" } else { "" };
+                    let named: Vec<String> = opts.filters.iter().map(|f| format!("\"{f}\"")).collect();
+                    format!("file filter{plural} {} matched no test", named.join(", "))
+                }
+                Some((text, _)) => format!("--grep \"{text}\" matched no test"),
+                None => "nothing to run".to_string(),
+            };
+            return Ok(no_tests(opts.pass_with_no_tests, &reporter, &why));
         }
         for (name, _) in &skipped {
             println!("-  {name}");
