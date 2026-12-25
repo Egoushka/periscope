@@ -23,7 +23,6 @@ Not checked yet:
 
 - The web view resolves a name again for itself, so a name whose answer changes between the check and the load (DNS rebinding) is not caught.
 - What a page loads or calls on its own (images, scripts, `fetch`, WebSockets) is not checked, so a page an agent visits can reach the addresses it could reach in any browser. Closing this and the point above needs a resolving proxy in front of the agents' store, which needs a TCP listener the app does not have.
-- A frame sandboxed without scripts runs no script of the app's either. A press is not sent into one the page shows openly, but one inside a closed shadow root or a frame of another origin is not seen.
 
 ## Build
 

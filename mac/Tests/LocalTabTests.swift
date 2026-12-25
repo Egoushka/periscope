@@ -137,10 +137,11 @@ final class LocalTabTests: XCTestCase {
         var page = try await read(id)
 
         // A link and a redirect to a name the rules refuse: the server there hears nothing.
-        try await act("click", ["session": id, "ref": try ref(of: "link \"Out", in: page)])
+        // The answer can be the refusal itself, when the page is read back while the address is still being judged.
+        _ = try await agent.tool("click", ["session": id, "ref": try ref(of: "link \"Out", in: page)])
         try await Task.sleep(for: .seconds(2))
         page = try await read(id)
-        try await act("click", ["session": id, "ref": try ref(of: "link \"Hop", in: page)])
+        _ = try await agent.tool("click", ["session": id, "ref": try ref(of: "link \"Hop", in: page)])
         try await Task.sleep(for: .seconds(2))
         XCTAssertTrue(pages.seen.contains("/hop"), "\(pages.seen)")
         XCTAssertFalse(pages.seen.contains("/leak"), "\(pages.seen)")
@@ -175,7 +176,7 @@ final class LocalTabTests: XCTestCase {
         try await eventually("the frames", view) { $0.contains("other ready") && $0.contains("boxed ready") }
         for _ in 0..<100 where !other.seen.contains("/form") { try await Task.sleep(for: .milliseconds(50)) }
         try await Task.sleep(for: .seconds(1))
-        // The frame with the form runs no script, the app's included.
+        // The frame with the form is sandboxed without scripts of its own; the app's guard is there all the same.
         _ = try? await views.press(view: view, x: 50, y: 260, token: "t")
 
         for y in [20.0, 140.0] { _ = try await views.press(view: view, x: 50, y: y, token: "t") }
