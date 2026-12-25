@@ -1,19 +1,29 @@
 import Foundation
 import Security
 
+/// A paired hub: where it is, what it calls this Mac, and the key that proves it.
 struct SignIn: Equatable {
     var address: String
-    var token: String
+    var device: String
+    var key: MacKey.Stored
 }
 
-/// The hub sign-in as one keychain item: the address is its account, the token its secret. Nothing goes to defaults.
+/// The pairing as one keychain item: the address is its account, the device and its key the secret. Nothing goes to
+/// defaults, and no token is kept.
 struct Keychain {
     struct Failure: Error, Equatable { let status: OSStatus }
+
+    private struct Secret: Codable {
+        var device: String
+        var key: MacKey.Stored
+    }
 
     var service = Settings.keychainService
 
     private var item: [CFString: Any] { [kSecClass: kSecClassGenericPassword, kSecAttrService: service] }
 
+    /// Nil when this Mac is not paired. An item that is not a pairing is the owner token an earlier build kept: it is
+    /// deleted unread.
     func load() throws -> SignIn? {
         var query = item
         query[kSecReturnAttributes] = true
@@ -24,18 +34,22 @@ struct Keychain {
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess else { throw Failure(status: status) }
         guard let found = out as? [CFString: Any], let address = found[kSecAttrAccount] as? String,
-            let data = found[kSecValueData] as? Data, let token = String(data: data, encoding: .utf8)
-        else { return nil }
-        return SignIn(address: address, token: token)
+            let data = found[kSecValueData] as? Data, let secret = try? JSONDecoder().decode(Secret.self, from: data)
+        else {
+            try forget()
+            return nil
+        }
+        return SignIn(address: address, device: secret.device, key: secret.key)
     }
 
-    /// One hub at a time: a new sign-in replaces the old one.
+    /// One hub at a time: a new pairing replaces the old one.
     func save(_ s: SignIn) throws {
+        let secret = try JSONEncoder().encode(Secret(device: s.device, key: s.key))
         try forget()
         var new = item
         new[kSecAttrAccount] = s.address
-        new[kSecAttrLabel] = "Periscope hub sign-in"
-        new[kSecValueData] = Data(s.token.utf8)
+        new[kSecAttrLabel] = "Periscope hub pairing"
+        new[kSecValueData] = secret
         let status = SecItemAdd(new as CFDictionary, nil)
         guard status == errSecSuccess else { throw Failure(status: status) }
     }

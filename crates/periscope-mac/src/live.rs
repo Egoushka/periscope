@@ -9,9 +9,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, header};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-use tokio_tungstenite::{Connector, connect_async_tls_with_config};
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config};
 
-use crate::hub::{Address, Drive, Hub, HubError, check};
+use crate::hub::{Address, Drive, Hub, HubError, Signin, check};
 use crate::runtime;
 
 const CONNECT: Duration = Duration::from_secs(10);
@@ -19,7 +19,11 @@ const PING_EVERY: Duration = Duration::from_secs(2);
 /// No answer to a ping this long means the link is dead, even when the system still holds the socket.
 const PONG_WITHIN: Duration = Duration::from_secs(10);
 const RETRY_FIRST: Duration = Duration::from_millis(500);
+/// derive: the hub and the app each time the sign-in from their own side of one request
+const CLOCK_SLACK: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(10);
+/// derive: a renewal is two requests and a dial, well inside this on a good link; only a slow one dims the window
+const RENEW_QUIET: Duration = Duration::from_secs(1);
 /// A frame is one JPEG of a viewport.
 const MESSAGE_MAX: usize = 32 << 20;
 /// Input waiting for the socket. When it is full the newest is dropped: late clicks land on another page.
@@ -130,39 +134,64 @@ impl Drop for LiveTab {
 }
 
 type InputSlot = Arc<Mutex<Option<mpsc::Sender<InputEvent>>>>;
+type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn run(hub: Arc<Hub>, id: String, seen: Arc<dyn LiveObserver>, slot: InputSlot) {
     let mut wait = RETRY_FIRST;
+    // Set after a planned renewal, which the window is told about only when it takes long.
+    let mut renewing = false;
     loop {
-        seen.link(Link::Connecting);
+        let quiet = std::mem::take(&mut renewing);
+        if !quiet {
+            seen.link(Link::Connecting);
+        }
         let up = Instant::now();
-        let end = connect(&hub, &id, &*seen, &slot).await;
+        let end = connect(&hub, &id, &*seen, &slot, quiet).await;
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        if let Some(why) = end {
-            seen.link(Link::Ended { why });
-            return;
+        match end {
+            End::Stop(why) => {
+                seen.link(Link::Ended { why });
+                return;
+            }
+            // A hub that ends sign-ins as they are made gets the same wait as a broken one.
+            End::Renew if up.elapsed() > RETRY_FIRST => renewing = true,
+            End::Renew | End::Lost => {
+                seen.link(Link::Lost);
+                if up.elapsed() > RETRY_MAX {
+                    wait = RETRY_FIRST;
+                }
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(RETRY_MAX);
+            }
         }
-        seen.link(Link::Lost);
-        if up.elapsed() > RETRY_MAX {
-            wait = RETRY_FIRST;
-        }
-        tokio::time::sleep(wait).await;
-        wait = (wait * 2).min(RETRY_MAX);
     }
 }
 
-/// One connection, until it ends. `Some(why)` when trying again cannot help.
-async fn connect(
-    hub: &Hub,
-    id: &str,
-    seen: &dyn LiveObserver,
-    slot: &InputSlot,
-) -> Option<String> {
+/// Why a connection is over.
+enum End {
+    /// Trying again cannot help.
+    Stop(String),
+    /// The hub closed it because its sign-in ran out; sign in again at once.
+    Renew,
+    Lost,
+}
+
+/// A signed-in socket to the tab's live view, or why there is none.
+async fn dial(hub: &Hub, id: &str) -> Result<(Socket, Signin), End> {
+    let signin = match hub.signin().await {
+        Ok(s) => s,
+        Err(HubError::Unreachable | HubError::Failed(_) | HubError::Busy) => return Err(End::Lost),
+        Err(e) => return Err(End::Stop(e.to_string())),
+    };
     let mut url = hub.url(&["sessions", id, "live"]);
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
     url.set_scheme(scheme).expect("http and ws are both special schemes");
-    let mut req = url.as_str().into_client_request().ok()?;
-    let mut bearer = HeaderValue::from_str(&format!("Bearer {}", hub.token)).ok()?;
+    let Ok(mut req) = url.as_str().into_client_request() else {
+        return Err(End::Lost);
+    };
+    let Ok(mut bearer) = HeaderValue::from_str(&format!("Bearer {}", signin.token)) else {
+        return Err(End::Lost);
+    };
     bearer.set_sensitive(true);
     req.headers_mut().insert(header::AUTHORIZATION, bearer);
     let limits = WebSocketConfig::default()
@@ -170,15 +199,40 @@ async fn connect(
         .max_frame_size(Some(MESSAGE_MAX));
     let tls = Connector::Rustls(hub.tls.clone());
     let dial = connect_async_tls_with_config(req, Some(limits), true, Some(tls));
-    let mut ws = match tokio::time::timeout(CONNECT, dial).await {
-        Ok(Ok((ws, _))) => ws,
+    match tokio::time::timeout(CONNECT, dial).await {
+        Ok(Ok((ws, _))) => Ok((ws, signin)),
         Ok(Err(WsError::Http(r))) => {
-            return match check(r.status().as_u16()) {
-                Err(HubError::Unreachable | HubError::Failed(_)) | Ok(()) => None,
-                Err(e) => Some(e.to_string()),
-            };
+            Err(match check(r.status().as_u16()) {
+                // The next sign-in says whether the key is still good.
+                Err(HubError::Unreachable | HubError::Failed(_) | HubError::Refused) | Ok(()) => End::Lost,
+                Err(e) => End::Stop(e.to_string()),
+            })
         }
-        _ => return None,
+        _ => Err(End::Lost),
+    }
+}
+
+/// One connection, until it ends.
+async fn connect(
+    hub: &Hub,
+    id: &str,
+    seen: &dyn LiveObserver,
+    slot: &InputSlot,
+    renewing: bool,
+) -> End {
+    let setup = dial(hub, id);
+    tokio::pin!(setup);
+    let set = tokio::select! {
+        r = &mut setup => r,
+        // The old picture is still on the screen: it is not called live while a renewal drags.
+        _ = tokio::time::sleep(RENEW_QUIET), if renewing => {
+            seen.link(Link::Connecting);
+            setup.await
+        }
+    };
+    let (mut ws, signin) = match set {
+        Ok(up) => up,
+        Err(end) => return end,
     };
     let (tx, mut input) = mpsc::channel(INPUT_QUEUE);
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
@@ -204,7 +258,7 @@ async fn connect(
                         let state = Drive::from(state);
                         seen.drive(state);
                         if state == Drive::Closed {
-                            return Some("This tab was closed.".into());
+                            return End::Stop("This tab was closed.".into());
                         }
                     }
                     LiveMessage::Rejected(why) => seen.refused(why),
@@ -218,31 +272,40 @@ async fn connect(
                         frames_per_second: frames.last_second(Instant::now()),
                     });
                 },
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return closed(signin.until),
                 Some(Ok(_)) => {}
             },
             ev = input.recv() => {
-                let ev = ev?;
-                let text = serde_json::to_string(&ev).ok()?;
+                let Some(ev) = ev else { return End::Lost };
+                let Ok(text) = serde_json::to_string(&ev) else { return End::Lost };
                 // A move or a scroll comes many times a second and would hide how long a click takes.
                 if !matches!(ev.kind.as_str(), "move" | "scroll") {
                     acted = Some(Instant::now());
                 }
                 if ws.send(Message::text(text)).await.is_err() {
-                    return None;
+                    return closed(signin.until);
                 }
             }
             _ = tick.tick() => match pinged {
-                Some(t) if t.elapsed() > PONG_WITHIN => return None,
+                Some(t) if t.elapsed() > PONG_WITHIN => return End::Lost,
                 Some(_) => {}
                 None => {
                     pinged = Some(Instant::now());
                     if ws.send(Message::Ping(Default::default())).await.is_err() {
-                        return None;
+                        return closed(signin.until);
                     }
                 }
             },
         }
+    }
+}
+
+/// What a socket the hub closed means: its sign-in ran out, or the link broke.
+fn closed(until: tokio::time::Instant) -> End {
+    if tokio::time::Instant::now() + CLOCK_SLACK >= until {
+        End::Renew
+    } else {
+        End::Lost
     }
 }
 

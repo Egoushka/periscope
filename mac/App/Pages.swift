@@ -1,12 +1,18 @@
 import AppKit
 
-/// First run: where the hub is and the token that proves it is yours.
+/// First run: where the hub is, and the code the person compares on the hub's page. No password or token goes into the app.
 final class SignInPage: NSView, NSTextFieldDelegate {
     private let store: Store
-    private let address = Field(icon: "server", secret: false, id: "hub-address", hint: "hub.example.net")
-    private let token = Field(icon: "key-round", secret: true, id: "hub-token", hint: "Access token")
+    private let address = Field(icon: "server", id: "hub-address", hint: "hub.example.net")
+    private let code = label("", Size.page, .bold)
+    private let waiting = paragraph("", Size.small, width: 512)
     private let problem = paragraph("", Size.small, Palette.bad11, width: 504)
-    private let go = Button("Connect this Mac", icon: "link", look: .ink, big: true, id: "connect")
+    private let account = paragraph("", Size.body, Palette.n12, width: 512)
+    private let go = Button("Pair this Mac", icon: "link", look: .ink, big: true, id: "connect")
+    private let again = Button("Open the hub's page", icon: "globe", look: .ink, big: true, id: "open-hub-page")
+    private let cancel = Button("Cancel", icon: nil, look: .plain, big: true, id: "cancel-pairing")
+    private let keep = Button("Continue", icon: nil, look: .ink, big: true, id: "confirm-account")
+    private let refuse = Button("Not me", icon: nil, look: .plain, big: true, id: "refuse-account")
     private let hubName = label("Your hub", Size.body, .semibold)
 
     init(store: Store) {
@@ -14,19 +20,25 @@ final class SignInPage: NSView, NSTextFieldDelegate {
         super.init(frame: .zero)
         go.act = { [weak self] in self?.submit() }
         go.keyEquivalent = "\r"
+        again.act = { [weak self] in self?.store.openPage() }
+        cancel.act = { [weak self] in self?.store.cancelPairing() }
+        keep.act = { [weak self] in self?.store.confirmAccount() }
+        refuse.act = { [weak self] in self?.store.refuseAccount() }
+        account.setAccessibilityIdentifier("pairing-account")
         problem.setAccessibilityIdentifier("sign-in-problem")
+        code.setAccessibilityIdentifier("pairing-code")
         address.input.delegate = self
-        token.input.delegate = self
-        address.input.nextKeyView = token.input
 
         let title = label("Connect this Mac to your hub", Size.page, .bold)
         let intro = paragraph("Hub tabs run on your box, where agents can work while you watch and take over.", width: 560)
         let left = stack(.vertical, 24, [
             stack(.vertical, 12, [title, intro]),
-            step(1, "Hub address", "The box that runs your hub tabs.", address),
-            step(2, "Access token", "The owner token of the hub. It stays in this Mac's keychain; no agent sees it.", token),
-            stack(.vertical, 12, [problem, go]),
+            step(1, "Hub address", "The box that runs your hub tabs.", [address]),
+            step(2, "Sign in on the hub", "Its page opens in your browser. You sign in there as usual; this app never asks for a password.", []),
+            step(3, "Check the code", "Accept on the hub only if it shows the same code as this Mac.", [code, waiting, account]),
+            stack(.vertical, 12, [problem, stack(.horizontal, 12, [go, again, cancel, keep, refuse])]),
         ])
+        address.widthAnchor.constraint(equalToConstant: 512).isActive = true
         let columns = stack(.horizontal, 48, [left, diagram()])
         columns.setVisibilityPriority(.detachOnlyIfNecessary, for: columns.arrangedSubviews[1])
         columns.setClippingResistancePriority(.defaultLow, for: .horizontal)
@@ -42,13 +54,12 @@ final class SignInPage: NSView, NSTextFieldDelegate {
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
-    private func step(_ n: Int, _ name: String, _ text: String, _ field: Field) -> NSView {
+    private func step(_ n: Int, _ name: String, _ text: String, _ rest: [NSView]) -> NSView {
         let circle = Box(fill: Palette.n3, radius: 16)
         circle.pin(width: 32, height: 32)
         circle.center(label("\(n)", Size.body, .semibold))
-        let words = stack(.vertical, 4, [label(name, Size.body, .semibold), paragraph(text, width: 512), field])
-        words.setCustomSpacing(12, after: words.arrangedSubviews[1])
-        field.widthAnchor.constraint(equalToConstant: 512).isActive = true
+        let words = stack(.vertical, 4, [label(name, Size.body, .semibold), paragraph(text, width: 512)] + rest)
+        if !rest.isEmpty { words.setCustomSpacing(12, after: words.arrangedSubviews[1]) }
         let row = stack(.horizontal, 16, [circle, words])
         row.alignment = .top
         return row
@@ -86,26 +97,35 @@ final class SignInPage: NSView, NSTextFieldDelegate {
         if address.input.stringValue.isEmpty { address.input.stringValue = store.address }
         problem.words = store.problem ?? ""
         problem.isHidden = store.problem == nil
-        go.rename(store.phase == .connecting ? "Connecting" : "Connect this Mac")
-        for i in [address.input, token.input] { i.isEnabled = store.phase != .connecting }
+        let asked = store.waiting
+        // Two groups of seven are easier to compare than fourteen letters in a row.
+        let text = asked.map { "\($0.code.prefix(7)) \($0.code.dropFirst(7))" } ?? ""
+        code.attributedStringValue = NSAttributedString(
+            string: text,
+            attributes: [.kern: 4, .font: NSFont.systemFont(ofSize: Size.page, weight: .bold), .foregroundColor: Palette.n12])
+        code.isHidden = asked == nil
+        waiting.words = asked.map { "Waiting for you to accept it at \($0.page.absoluteString)" } ?? ""
+        waiting.isHidden = asked == nil
+        let joined = store.account.map(Store.named)
+        account.words = joined.map { "The hub says this Mac now belongs to \($0). Continue only if that is your account." } ?? ""
+        account.isHidden = joined == nil
+        keep.isHidden = joined == nil
+        refuse.isHidden = joined == nil
+        go.isHidden = asked != nil || joined != nil
+        again.isHidden = asked == nil
+        cancel.isHidden = asked == nil && store.phase != .connecting
+        go.rename(store.phase == .connecting ? "Asking the hub" : "Pair this Mac")
+        address.input.isEnabled = store.phase == .signedOut
         check()
     }
 
     func controlTextDidChange(_ obj: Notification) { check() }
 
-    private func check() {
-        go.isEnabled = store.phase == .signedOut && !address.input.stringValue.isEmpty && !token.input.stringValue.isEmpty
-    }
+    private func check() { go.isEnabled = store.phase == .signedOut && !address.input.stringValue.isEmpty }
 
-    private func submit() {
-        let (a, t) = (address.input.stringValue, token.input.stringValue)
-        Task {
-            await store.signIn(address: a, token: t)
-            if store.hub != nil { token.input.stringValue = "" }
-        }
-    }
+    private func submit() { store.pair(address: address.input.stringValue) }
 
-    func focus() { window?.makeFirstResponder(address.input.stringValue.isEmpty ? address.input : token.input) }
+    func focus() { window?.makeFirstResponder(address.input) }
 }
 
 private final class Dashes: NSView {
@@ -132,8 +152,8 @@ private final class Dashes: NSView {
 private final class Field: Box {
     let input: NSTextField
 
-    init(icon: String, secret: Bool, id: String, hint: String) {
-        input = secret ? NSSecureTextField() : NSTextField()
+    init(icon: String, id: String, hint: String) {
+        input = NSTextField()
         super.init(fill: Palette.n1, stroke: Palette.n8, radius: 8)
         input.isBordered = false
         input.drawsBackground = false
@@ -143,7 +163,7 @@ private final class Field: Box {
         input.placeholderAttributedString = NSAttributedString(
             string: hint, attributes: [.foregroundColor: Palette.n10, .font: NSFont.systemFont(ofSize: Size.body)])
         input.cell?.isScrollable = true
-        input.contentType = secret ? .password : .URL
+        input.contentType = .URL
         input.setAccessibilityIdentifier(id)
         input.setContentHuggingPriority(.defaultLow, for: .horizontal)
         pin(height: 40)

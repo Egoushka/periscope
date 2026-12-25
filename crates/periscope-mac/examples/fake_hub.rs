@@ -1,6 +1,7 @@
 //! A hub for the Mac app's UI test: `cargo run -p periscope-mac --example fake_hub -- HUB_PORT CONTROL_PORT`.
 //! The control port answers `GET /seen` (what reached the first page) and `POST /up`, `/down`; `/open` adds a tab on an
-//! http page with a long host, `/go` sends its page elsewhere and `/close` closes it.
+//! http page with a long host, `/go` sends its page elsewhere and `/close` closes it. `/accept` takes a pairing code and
+//! accepts it as the person would on the hub's page; `/remove` removes every paired Mac.
 #[path = "../tests/support/mod.rs"]
 mod support;
 
@@ -48,6 +49,8 @@ async fn main() {
     hub.open("Compare tram timetables", "https://tram.example/18").await;
     let app = axum::Router::new()
         .route("/seen", get(|State(h): Hub| async move { Json(h.seen(0)) }))
+        .route("/accept", post(|State(h): Hub, code: String| async move { h.accept(code.trim()).to_string() }))
+        .route("/remove", post(|State(h): Hub| async move { h.remove_devices() }))
         .route("/up", post(|State(h): Hub| async move { h.up() }))
         .route("/down", post(|State(h): Hub| async move { h.down() }))
         .route("/open", post(|State(h): Hub| async move { h.open("Check the tram card", LONG).await }))
@@ -64,6 +67,6 @@ async fn main() {
         )
         .with_state(hub.clone());
     let control = tokio::net::TcpListener::bind(("127.0.0.1", port(2))).await.expect("control port");
-    println!("fake hub {} token {}", hub.address(), support::OWNER);
+    println!("fake hub {}", hub.address());
     axum::serve(control, app).await.expect("control");
 }

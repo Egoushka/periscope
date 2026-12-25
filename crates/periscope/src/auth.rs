@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, header};
 
+use crate::devices::{self, DeviceSignin, Devices};
 use crate::people::{self, TokenStore};
 use crate::safety::Policy;
 use crate::util::{ct_eq, random_id};
@@ -25,6 +26,8 @@ pub struct ProxyConfig {
     /// Subset of `users` with the Admin role.
     pub admins: Vec<String>,
     pub secret: String,
+    /// The proxy user who is the built-in person, so their devices and browser show that person's sessions.
+    pub owner: Option<String>,
 }
 
 impl ProxyConfig {
@@ -51,6 +54,7 @@ impl ProxyConfig {
             users,
             admins: Vec::new(),
             secret: secret.to_string(),
+            owner: None,
         })
     }
 
@@ -61,7 +65,20 @@ impl ProxyConfig {
             &get("PERISCOPE_PROXY_USERS"),
             &get("PERISCOPE_PROXY_SECRET"),
         )
-        .map(|p| p.with_admins(&get("PERISCOPE_ADMINS")))
+        .map(|p| {
+            p.with_admins(&get("PERISCOPE_ADMINS"))
+                .with_owner(&get("PERISCOPE_PROXY_OWNER"))
+        })
+    }
+
+    /// The name of one proxy user; a name that is not one is ignored.
+    pub fn with_owner(mut self, owner: &str) -> Self {
+        let owner = owner.trim();
+        self.owner = self.users.iter().find(|u| *u == owner).cloned();
+        if !owner.is_empty() && self.owner.is_none() {
+            tracing::warn!(user = %owner, "PERISCOPE_PROXY_OWNER is not a proxy user; ignored");
+        }
+        self
     }
 
     /// Comma list; a name that is not also a proxy user is ignored.
@@ -111,6 +128,8 @@ pub enum Tier {
     Owner,
     /// Reader agents: read sessions without a profile.
     Agent,
+    /// A paired app: its person's tabs, watch, take over and hand back, and nothing else (`routes::require_auth`).
+    Device,
 }
 
 /// What a person may do beyond their own things. Admin is not yet used to open anyone else's data.
@@ -136,6 +155,8 @@ pub struct Principal {
     pub role: Role,
     pub tier: Tier,
     pub via: Via,
+    /// Set when a paired device signed in with its key.
+    pub device: Option<DeviceSignin>,
 }
 
 impl Principal {
@@ -145,6 +166,7 @@ impl Principal {
             role: Role::Admin,
             tier,
             via,
+            device: None,
         }
     }
 }
@@ -163,8 +185,11 @@ pub struct Auth {
     agent: Option<String>,
     proxy: Option<ProxyConfig>,
     tokens: TokenStore,
+    devices: Devices,
     login_life: Duration,
     public_host: Option<String>,
+    /// The configured origin, which a device signs.
+    public_origin: Option<String>,
     sessions: Mutex<HashMap<String, Instant>>,
     /// Ids of cookie sign-ins that were ended by logout, so open sockets of that sign-in can close.
     ended: tokio::sync::broadcast::Sender<String>,
@@ -177,6 +202,14 @@ impl Default for Auth {
     fn default() -> Self {
         Self::new(None, None)
     }
+}
+
+/// The token of an `Authorization: Bearer` value.
+fn bearer(header: Option<&str>) -> Option<&str> {
+    let h = header?;
+    h.strip_prefix("Bearer ")
+        .or_else(|| h.strip_prefix("bearer "))
+        .map(str::trim)
 }
 
 /// `host[:port]` of an origin or URL such as `https://a.example:8443/x`.
@@ -194,8 +227,10 @@ impl Auth {
             agent: agent.filter(|s| !s.is_empty()),
             proxy: None,
             tokens: TokenStore::default(),
+            devices: Devices::default(),
             login_life: Duration::from_secs(DEFAULT_LOGIN_SECS),
             public_host: None,
+            public_origin: None,
             sessions: Mutex::new(HashMap::new()),
             ended: tokio::sync::broadcast::channel(64).0,
             switched_off: tokio::sync::broadcast::channel(64).0,
@@ -223,10 +258,15 @@ impl Auth {
         self
     }
 
-    /// Per-person agent tokens live under this directory.
+    /// Per-person agent tokens and the paired devices live under this directory.
     pub fn with_data_dir(mut self, dir: &std::path::Path) -> Self {
         self.tokens = TokenStore::load(dir);
+        self.devices = Devices::load(dir);
         self
+    }
+
+    pub fn devices(&self) -> &Devices {
+        &self.devices
     }
 
     pub fn tokens(&self) -> &TokenStore {
@@ -240,18 +280,54 @@ impl Auth {
 
     pub fn with_public_url(mut self, url: Option<&str>) -> Self {
         self.public_host = url.and_then(authority).map(|a| a.to_ascii_lowercase());
+        self.public_origin = url
+            .and_then(|u| url::Url::parse(u.trim()).ok())
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|u| u.origin().ascii_serialization());
         self
+    }
+
+    /// The origin a device's signature must name: the configured public address. Without one only a loopback address
+    /// is believed, because a relaying server would have the app sign for the relay's own name.
+    pub fn device_origin(&self, headers: &HeaderMap) -> Option<String> {
+        if let Some(o) = &self.public_origin {
+            return Some(o.clone());
+        }
+        let host = headers.get(header::HOST)?.to_str().ok()?;
+        let url = url::Url::parse(&format!("http://{host}")).ok()?;
+        let loopback = match url.host()? {
+            url::Host::Domain(d) => d == "localhost",
+            url::Host::Ipv4(a) => a.is_loopback(),
+            url::Host::Ipv6(a) => a.is_loopback(),
+        };
+        let bare = url.username().is_empty() && url.password().is_none() && url.path() == "/";
+        (loopback && bare).then(|| url.origin().ascii_serialization())
     }
 
     pub fn login_life(&self) -> Duration {
         self.login_life
     }
 
-    /// Bearer, then proxy identity, then session cookie. The last two are always Owner tier.
+    /// Device sign-in, else bearer, then proxy identity, then session cookie. The last two are always Owner tier.
     pub fn authenticate_request(&self, headers: &HeaderMap) -> Result<Principal, AuthError> {
         let authz = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok());
+        // A device token is judged as one and nothing else: an expired or removed one never turns into another identity.
+        if let Some(token) = bearer(authz).filter(|t| t.starts_with(devices::TOKEN_PREFIX)) {
+            let signin = self
+                .devices
+                .signin(token)
+                .filter(|d| self.may_sign_in(&d.person))
+                .ok_or(AuthError::Unauthorized)?;
+            return Ok(Principal {
+                person: signin.person.clone(),
+                role: Role::Member,
+                tier: Tier::Device,
+                via: Via::Bearer,
+                device: Some(signin),
+            });
+        }
         if let Ok(p) = self.authenticate_bearer(authz) {
             return Ok(p);
         }
@@ -262,12 +338,17 @@ impl Auth {
             if self.tokens.is_disabled(user.0) {
                 return Err(AuthError::Unauthorized);
             }
+            // The proxy user named as the hub's owner is the built-in person.
+            if self.proxy.as_ref().is_some_and(|p| p.owner.as_deref() == Some(user.0)) {
+                return Ok(Principal::built_in(Tier::Owner, Via::Ambient));
+            }
             let role = if user.1 { Role::Admin } else { Role::Member };
             return Ok(Principal {
                 person: user.0.to_string(),
                 role,
                 tier: Tier::Owner,
                 via: Via::Ambient,
+                device: None,
             });
         }
         if self.session_valid(headers) {
@@ -364,6 +445,14 @@ impl Auth {
         self.ended.subscribe()
     }
 
+    /// Whether a paired device of `person` may still sign in: not switched off, and still the built-in person or one
+    /// of the proxy's users.
+    pub fn may_sign_in(&self, person: &str) -> bool {
+        let known = person == people::BUILT_IN
+            || self.proxy.as_ref().is_some_and(|p| p.users.iter().any(|u| u == person));
+        known && !self.tokens.is_disabled(person)
+    }
+
     pub fn is_disabled(&self, person: &str) -> bool {
         self.tokens.is_disabled(person)
     }
@@ -410,13 +499,7 @@ impl Auth {
 
     /// Fixed tokens are the built-in person; a per-person token is that person at Agent tier.
     pub fn authenticate_bearer(&self, header: Option<&str>) -> Result<Principal, AuthError> {
-        let token = header
-            .and_then(|h| {
-                h.strip_prefix("Bearer ")
-                    .or_else(|| h.strip_prefix("bearer "))
-            })
-            .map(str::trim)
-            .unwrap_or("");
+        let token = bearer(header).unwrap_or("");
         if token.is_empty() {
             return Err(AuthError::Unauthorized);
         }
@@ -440,6 +523,7 @@ impl Auth {
                 role: Role::Member,
                 tier: Tier::Agent,
                 via: Via::Bearer,
+                device: None,
             })
         } else {
             Err(AuthError::Unauthorized)
@@ -458,6 +542,9 @@ impl Tier {
                 "this token may not use profiles".into(),
             )),
             Tier::Agent => Ok(()),
+            Tier::Device => Err(AuthError::Forbidden(
+                "a device may not open sessions".into(),
+            )),
         }
     }
 }

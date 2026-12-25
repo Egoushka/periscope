@@ -1,17 +1,31 @@
 import Foundation
 
-/// What the window shows: the hub sign-in, the open tabs and the chosen one. Views read it and call it; they keep no copy.
+/// What the window shows: the pairing with the hub, the open tabs and the chosen one. Views read it and call it; they keep no copy.
 @MainActor
 final class Store {
     enum Phase: Equatable {
         case signedOut
         case connecting
+        /// The hub has this Mac's request; a person has not accepted it yet.
+        case pairing
+        /// The hub accepted this Mac; the person has not yet said the account it joined is theirs.
+        case confirming
         case online
         /// Since when the hub is out of reach, and the last try.
         case offline(since: Date, last: Date)
     }
 
+    /// What the person compares with the hub's page while a pairing waits.
+    struct Waiting: Equatable {
+        let code: String
+        let page: URL
+    }
+
     private(set) var phase = Phase.signedOut
+    private(set) var waiting: Waiting?
+    /// Whose account the hub says this Mac joined, while the person has not confirmed it.
+    private(set) var account: String?
+    private var accepted: (hub: Hub, signIn: SignIn)?
     private(set) var tabs: [HubSession] = []
     private(set) var selected: String? {
         didSet {
@@ -36,9 +50,16 @@ final class Store {
     var changed: () -> Void = {}
 
     private let keychain: Keychain
+    private let open: (URL) -> Void
     private var poll: Task<Void, Never>?
+    private var pairing: Task<Void, Never>?
+    /// The hub that has said this Mac's sign-in is a device's. Nothing is listed from one that has not.
+    private var verified: Hub?
 
-    init(keychain: Keychain = Keychain()) { self.keychain = keychain }
+    init(keychain: Keychain = Keychain(), open: @escaping (URL) -> Void = { Settings.open($0) }) {
+        self.keychain = keychain
+        self.open = open
+    }
 
     var hubName: String { hub?.name() ?? "" }
     var tab: HubSession? { tabs.first { $0.id == selected } }
@@ -50,33 +71,123 @@ final class Store {
         do {
             guard let saved = try keychain.load() else { return changed() }
             address = saved.address
-            hub = try Hub(address: saved.address, token: saved.token)
-            phase = .connecting
-            follow()
+            let key: MacKey
+            do { key = try MacKey(saved.key) } catch {
+                problem = "This Mac's key can't be read. Pair this Mac again."
+                return changed()
+            }
+            follow(try Hub(address: saved.address, device: saved.device, key: key))
         } catch {
             problem = Self.words(error)
         }
         changed()
     }
 
-    func signIn(address: String, token: String) async {
+    /// Asks the hub to pair this Mac with a new key, then waits for a person to accept the code on the hub's page.
+    @discardableResult
+    func pair(address: String) -> Task<Void, Never> {
+        pairing?.cancel()
+        dropPairing()
         problem = nil
+        self.address = address
         phase = .connecting
         changed()
-        do {
-            let new = try Hub(address: address, token: token.trimmingCharacters(in: .whitespacesAndNewlines))
-            try await new.signIn()
-            try keychain.save(SignIn(address: new.address(), token: token.trimmingCharacters(in: .whitespacesAndNewlines)))
-            hub = new
-            self.address = new.address()
-            follow()
-        } catch {
-            phase = .signedOut
-            problem = Self.words(error)
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.ask(address)
         }
+        pairing = task
+        return task
+    }
+
+    func cancelPairing() {
+        guard hub == nil else { return }
+        pairing?.cancel()
+        pairing = nil
+        dropPairing()
+        phase = .signedOut
         changed()
     }
 
+    private func dropPairing() {
+        waiting = nil
+        account = nil
+        accepted = nil
+    }
+
+    /// Anyone signed in to the hub can accept a code, so nothing is saved or listed until the person says the account
+    /// is theirs.
+    func confirmAccount() {
+        guard let accepted else { return }
+        do { try keychain.save(accepted.signIn) } catch { return stopPairing(Self.words(error)) }
+        dropPairing()
+        follow(accepted.hub)
+        changed()
+    }
+
+    /// Forgets the new key. The hub lists the Mac in that account until it is removed there.
+    func refuseAccount() {
+        guard let account else { return }
+        stopPairing(
+            "Nothing was saved on this Mac. Remove it from the Devices list of \(Self.named(account)), then pair again.")
+    }
+
+    static func named(_ account: String) -> String { account == "owner" ? "the hub's owner" : account }
+
+    func openPage() {
+        if let waiting { open(waiting.page) }
+    }
+
+    private func ask(_ address: String) async {
+        do {
+            let key = try MacKey.make()
+            let asked = try await Pairing.start(address: address, name: Settings.deviceName, key: key)
+            try Task.checkCancellation()
+            guard let page = URL(string: asked.page()) else { return stopPairing("That is not a hub address.") }
+            waiting = Waiting(code: asked.code(), page: page)
+            phase = .pairing
+            changed()
+            open(page)
+            while true {
+                try await Task.sleep(for: .seconds(2))
+                let now: Paired
+                do { now = try await asked.check() } catch let e as HubError where e.passes { continue }
+                try Task.checkCancellation()
+                switch now {
+                case .waiting: continue
+                case .gone: return stopPairing("The code ran out. Pair again for a new one.")
+                case .accepted(let device):
+                    let new = try Hub(address: address, device: device, key: key)
+                    let person = try await Self.person(on: new)
+                    try Task.checkCancellation()
+                    waiting = nil
+                    accepted = (new, SignIn(address: new.address(), device: device, key: key.stored))
+                    account = person
+                    phase = .confirming
+                    return changed()
+                }
+            }
+        } catch {
+            // A cancelled or replaced request says nothing.
+            if !Task.isCancelled { stopPairing(Self.words(error)) }
+        }
+    }
+
+    private static func person(on hub: Hub) async throws -> String {
+        while true {
+            do { return try await hub.signIn() } catch let e as HubError where e.passes {}
+            try await Task.sleep(for: .seconds(2))
+        }
+    }
+
+    private func stopPairing(_ why: String) {
+        dropPairing()
+        phase = .signedOut
+        problem = why
+        changed()
+    }
+
+    /// Forgets this Mac's key. The hub lists the Mac until it is removed there.
     func signOut() {
         do { try keychain.forget() } catch { problem = Self.words(error) }
         leave()
@@ -131,6 +242,10 @@ final class Store {
         guard let asked = hub else { return }
         let turn = turns
         do {
+            if verified !== asked {
+                _ = try await asked.signIn()
+                verified = asked
+            }
             let list = try await asked.sessions()
             guard hub === asked, turn == turns else { return }
             take(list)
@@ -173,12 +288,17 @@ final class Store {
     private func leave() {
         poll?.cancel()
         hub = nil
+        verified = nil
         tabs = []
         selected = nil
         phase = .signedOut
     }
 
-    private func follow() {
+    private func follow(_ new: Hub) {
+        hub = new
+        address = new.address()
+        problem = nil
+        phase = .connecting
         poll?.cancel()
         poll = Task { [weak self] in
             while !Task.isCancelled {

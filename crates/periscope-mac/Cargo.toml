@@ -21,6 +21,7 @@ bindgen = ["uniffi/cli"]
 periscope = { path = "../periscope" }
 periscope-core = { path = "../periscope-core" }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 rand = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots", "json"] }
@@ -41,5 +42,6 @@ axum = { version = "0.8", default-features = false, features = ["json"] }
 jpeg-encoder = "0.7"
 periscope-driver = { path = "../periscope-driver" }
 png = "0.18"
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"

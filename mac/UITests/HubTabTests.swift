@@ -1,10 +1,9 @@
 import XCTest
 
 /// Drives the real app against the fake hub (`cargo run -p periscope-mac --example fake_hub -- 18999 19000`): a real hub's
-/// routes, sign-in and hand-off rules with a drawn page. What reached the page is read back from the hub, not from the app.
+/// routes, pairing and hand-off rules with a drawn page. What reached the page is read back from the hub, not from the app.
 final class HubTabTests: XCTestCase {
     private let hub = "http://localhost:18999"
-    private let token = "fake-owner-token"
     private let app = XCUIApplication()
     private let id = UUID().uuidString.prefix(8)
 
@@ -21,6 +20,7 @@ final class HubTabTests: XCTestCase {
         app.launchEnvironment = [
             "PERISCOPE_KEYCHAIN_SERVICE": "Periscope UI test \(id)",
             "PERISCOPE_CONTROL_DIR": "/tmp/periscope-ui-\(id)",
+            "PERISCOPE_NO_BROWSER": "1",
         ]
         try ask("up", "POST")
     }
@@ -34,9 +34,10 @@ final class HubTabTests: XCTestCase {
     }
 
     @discardableResult
-    private func ask(_ path: String, _ method: String = "GET") throws -> Data {
+    private func ask(_ path: String, _ method: String = "GET", _ body: String? = nil) throws -> Data {
         var r = URLRequest(url: URL(string: "http://localhost:19000/\(path)")!)
         r.httpMethod = method
+        r.httpBody = body.map { Data($0.utf8) }
         var out = Result<Data, any Error>.failure(URLError(.timedOut))
         let done = expectation(description: path)
         URLSession.shared.dataTask(with: r) { data, _, error in
@@ -55,6 +56,30 @@ final class HubTabTests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.2)
         }
         XCTFail("\(what): the hub saw \(String(decoding: last, as: UTF8.self))")
+    }
+
+    /// Pairs the app as a person does: the code on this screen is the one accepted on the hub, then the account it
+    /// joined is confirmed here.
+    private func pair(shot name: String? = nil, confirm: Bool = true) throws {
+        let address = app.textFields["hub-address"]
+        XCTAssertTrue(address.waitForExistence(timeout: 20))
+        if address.value as? String != hub {
+            address.click()
+            address.typeKey("a", modifierFlags: .command)
+            address.typeText(hub)
+        }
+        app.buttons["connect"].click()
+        let code = text("pairing-code")
+        XCTAssertTrue(code.waitForExistence(timeout: 15), app.debugDescription)
+        if let name { shot(name) }
+        let shown = (code.value as? String ?? code.label).replacingOccurrences(of: " ", with: "")
+        XCTAssertEqual(shown.count, 14)
+        XCTAssertEqual(String(decoding: try ask("accept", "POST", shown), as: UTF8.self), "true", "the hub had no such code")
+        let account = text("pairing-account")
+        XCTAssertTrue(account.waitForExistence(timeout: 15), app.debugDescription)
+        wait(account, says: "the hub's owner")
+        if let name { shot("\(name)-account") }
+        if confirm { app.buttons["confirm-account"].click() }
     }
 
     private func shot(_ name: String) {
@@ -88,27 +113,20 @@ final class HubTabTests: XCTestCase {
         XCTAssertTrue(address.waitForExistence(timeout: 20))
         shot("1-first-run")
 
-        // A wrong token is refused in words, and nothing is kept.
+        // An address that would send the tabs in clear is refused in words, and nothing is kept.
         address.click()
-        address.typeText(hub)
-        let secret = app.secureTextFields["hub-token"]
-        secret.click()
-        secret.typeText("wrong-token")
+        address.typeText("http://hub.example.net")
         app.buttons["connect"].click()
-        wait(text("sign-in-problem"), says: "does not accept")
+        wait(text("sign-in-problem"), says: "https")
         shot("2-refused")
 
-        secret.click()
-        secret.typeKey("a", modifierFlags: .command)
-        secret.typeText(token)
-        app.buttons["connect"].click()
+        try pair(shot: "2-code")
 
         wait(text("bar-title"), says: "An agent is driving")
         wait(text("link-quality"), says: "Smooth")
         wait(text("address-host"), says: "kavarnia.example")
         wait(text("address-path"), says: "/checkout")
         XCTAssertFalse(app.debugDescription.contains("s3cret-cart"), "a query is not shown")
-        XCTAssertFalse(app.debugDescription.contains(token), "the token is not shown")
         shot("3-agent-drives")
 
         // The page takes nothing from the person until they take over.
@@ -148,24 +166,25 @@ final class HubTabTests: XCTestCase {
         try ask("up", "POST")
         wait(text("bar-title"), says: "The agent needs you", 30)
 
-        // Signed in again from the keychain, with no typing.
+        // The second start asks nothing: the key in the keychain signs in.
         app.terminate()
         app.launch()
         wait(text("bar-title"), says: "An agent is driving", 30)
         XCTAssertFalse(address.exists)
+
+        // Removed on the hub, the Mac is back at the first page and told why.
+        try ask("remove", "POST")
+        wait(text("sign-in-problem"), says: "removed on the hub", 30)
+        XCTAssertTrue(address.exists)
+        XCTAssertFalse(app.staticTexts["tab-title"].exists, "no tab of the hub stays on screen")
+        shot("6-removed")
     }
 
     /// Runs last: it leaves the hub's first tab as it found it, but the page has more text.
     func testTheNextTabGetsNoKeysAndHandBackSendsNone() throws {
         func seen() throws -> Seen { try JSONDecoder().decode(Seen.self, from: ask("seen")) }
         app.launch()
-        let address = app.textFields["hub-address"]
-        XCTAssertTrue(address.waitForExistence(timeout: 20))
-        address.click()
-        address.typeText(hub)
-        app.secureTextFields["hub-token"].click()
-        app.secureTextFields["hub-token"].typeText(token)
-        app.buttons["connect"].click()
+        try pair()
         wait(text("bar-title"), says: "An agent is driving")
         app.buttons["take-over"].click()
         wait(text("bar-title"), says: "You have control")
@@ -215,17 +234,23 @@ final class HubTabTests: XCTestCase {
         XCTAssertEqual(try seen().keys, before.keys, "Hand Back sent a key to the page")
     }
 
+    func testAnAccountThatIsNotMineSavesNothing() throws {
+        app.launch()
+        try pair(confirm: false)
+        app.buttons["refuse-account"].click()
+        wait(text("sign-in-problem"), says: "Nothing was saved")
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.textFields["hub-address"].waitForExistence(timeout: 20), "the refused pairing was kept")
+    }
+
     func testDark() throws {
         app.launchEnvironment["PERISCOPE_APPEARANCE"] = "dark"
         app.launch()
         let address = app.textFields["hub-address"]
         XCTAssertTrue(address.waitForExistence(timeout: 20))
         shot("7-first-run-dark")
-        address.click()
-        address.typeText(hub)
-        app.secureTextFields["hub-token"].click()
-        app.secureTextFields["hub-token"].typeText(token)
-        app.buttons["connect"].click()
+        try pair(shot: "7-code-dark")
         wait(text("bar-title"), says: "An agent is driving")
         wait(text("link-quality"), says: "Smooth")
         shot("8-agent-drives-dark")

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{MatchedPath, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -16,6 +16,7 @@ use serde_json::json;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::auth::{Auth, AuthError, Role, Tier, Via, agent_name};
+use crate::devices::DeviceSignin;
 use crate::driver_seam::InputEvent;
 use crate::manager::{Manager, ManagerError, OpenRequest, Who};
 use crate::mcp::{Read, ReadError, read_checked};
@@ -23,6 +24,8 @@ use crate::people::TokenError;
 use crate::registry::{Driver, Engine};
 use crate::safety::{Policy, redact_url};
 use crate::util;
+
+mod device_routes;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -74,11 +77,27 @@ struct Caller {
     /// Signed in from a browser (cookie or proxy), not a bearer token.
     ambient: bool,
     actor: String,
+    /// The paired device that signed in, when one did.
+    device: Option<DeviceSignin>,
 }
 
 impl Caller {
+    /// A device stands for its person, so it sees that person's sessions as they do. What it may call at all is
+    /// decided in `require_auth`.
     fn who(&self) -> Who {
-        Who::new(self.person.clone(), self.tier)
+        let tier = match self.tier {
+            Tier::Device => Tier::Owner,
+            t => t,
+        };
+        Who::new(self.person.clone(), tier)
+    }
+
+    /// Watching, taking over and handing back: the owner or a paired device of theirs.
+    fn drives(&self) -> Res<()> {
+        match self.tier {
+            Tier::Device => Ok(()),
+            _ => self.owner(),
+        }
     }
 
     fn owner(&self) -> Res<()> {
@@ -104,6 +123,12 @@ async fn require_auth(
         .and_then(|v| v.to_str().ok())
         .map(String::from);
     let p = st.auth.authenticate_request(req.headers())?;
+    if p.tier == Tier::Device && !device_may(&req) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "a device watches and drives tabs only".into(),
+        ));
+    }
     if p.via == Via::Ambient && needs_origin(&req) && !st.auth.origin_ok(req.headers()) {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
@@ -117,8 +142,26 @@ async fn require_auth(
         role: p.role,
         ambient: p.via == Via::Ambient,
         actor,
+        device: p.device,
     });
     Ok(next.run(req).await)
+}
+
+/// Everything a device may call. A route is closed to it until it is named here.
+fn device_may(req: &Request) -> bool {
+    let Some(path) = req.extensions().get::<MatchedPath>() else {
+        return false;
+    };
+    let path = path.as_str();
+    let path = path.strip_prefix("/api").unwrap_or(path);
+    matches!(
+        (req.method().as_str(), path),
+        ("GET", "/me")
+            | ("GET", "/sessions")
+            | ("GET", "/sessions/{id}/live")
+            | ("POST", "/sessions/{id}/takeover")
+            | ("POST", "/sessions/{id}/handback")
+    )
 }
 
 /// Everything that is not a plain read, and every WebSocket upgrade.
@@ -192,9 +235,12 @@ async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Res<Response>
 }
 
 async fn me(Extension(c): Extension<Caller>) -> Json<serde_json::Value> {
-    Json(
-        json!({"tier": if c.tier == Tier::Owner { "owner" } else { "agent" }, "person": c.person, "role": c.role.as_str()}),
-    )
+    let tier = match c.tier {
+        Tier::Owner => "owner",
+        Tier::Agent => "agent",
+        Tier::Device => "device",
+    };
+    Json(json!({"tier": tier, "person": c.person, "role": c.role.as_str()}))
 }
 
 fn browser_only(c: &Caller) -> Res<()> {
@@ -385,6 +431,7 @@ pub fn router(st: AppState) -> Router {
         .route("/profiles", get(list_profiles))
         .route("/profiles/{name}", delete(delete_profile))
         .route("/profiles/{name}/save-from/{id}", post(save_profile))
+        .merge(device_routes::person())
         .layer(middleware::from_fn_with_state(st.clone(), require_auth));
     let index = st.wwwroot.join("index.html");
     let statics = ServeDir::new(&st.wwwroot).fallback(ServeFile::new(index));
@@ -395,7 +442,8 @@ pub fn router(st: AppState) -> Router {
             api.merge(
                 Router::new()
                     .route("/login", post(login))
-                    .route("/logout", post(logout)),
+                    .route("/logout", post(logout))
+                    .merge(device_routes::device()),
             ),
         )
         .fallback_service(statics)
@@ -544,7 +592,7 @@ async fn takeover(
     Extension(c): Extension<Caller>,
     Path(id): Path<String>,
 ) -> Res<Json<serde_json::Value>> {
-    c.owner()?;
+    c.drives()?;
     Ok(Json(json!(
         st.manager.takeover(&c.who(), &id, &c.actor).await?
     )))
@@ -556,7 +604,7 @@ async fn handback(
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> Res<Json<serde_json::Value>> {
-    c.owner()?;
+    c.drives()?;
     // The body is optional: `{"private": true}` keeps the pages the person acted on from the agent.
     let private = serde_json::from_slice::<serde_json::Value>(&body)
         .ok()
@@ -795,14 +843,34 @@ async fn live(
     h: HeaderMap,
 ) -> Res<Response> {
     // Owner check first: a malformed upgrade must not let an Agent tell "not an upgrade" from "not allowed".
-    c.owner()?;
+    c.drives()?;
     st.manager.get(&c.who(), &id).await?;
     let ws = ws.map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
     // Subscribe before reading the sign-in, so a logout in between is not missed.
     let ended = st.auth.signins_ended();
     let off = st.auth.people_disabled();
-    let signin = st.auth.cookie_signin(&h);
-    Ok(ws.on_upgrade(move |sock| live_socket(st, c, id, sock, signin, ended, off)))
+    let removed = st.auth.devices().removed();
+    let signin = match &c.device {
+        Some(d) => Some((Held::Device(d.device.clone()), d.until)),
+        None => st
+            .auth
+            .cookie_signin(&h)
+            .map(|(id, exp)| (Held::Cookie(id), tokio::time::Instant::from_std(exp))),
+    };
+    Ok(ws.on_upgrade(move |sock| live_socket(st, c, id, sock, signin, Gone { ended, off, removed })))
+}
+
+/// The sign-in a live socket stands on, when it is one that can end.
+enum Held {
+    Cookie(String),
+    Device(String),
+}
+
+/// What tells a live socket that its caller is no longer signed in.
+struct Gone {
+    ended: tokio::sync::broadcast::Receiver<String>,
+    off: tokio::sync::broadcast::Receiver<String>,
+    removed: tokio::sync::broadcast::Receiver<String>,
 }
 
 /// How often the live socket asks a page where it is, and how long the page has to say it.
@@ -812,25 +880,30 @@ const ADDRESS_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 /// Frames and events out; input in, honoured only while the person drives.
 /// The page's address goes out when it changes, and as an empty one when the page does not say it: a window that shows
 /// the picture must not name the page that was there before.
-/// A cookie sign-in that ends (logout or expiry) closes its socket, and no input is delivered after.
+/// A sign-in that ends (logout, expiry, a removed device) closes its socket, and no input is delivered after.
 async fn live_socket(
     st: AppState,
     c: Caller,
     id: String,
     mut sock: WebSocket,
-    signin: Option<(String, std::time::Instant)>,
-    mut ended: tokio::sync::broadcast::Receiver<String>,
-    mut off: tokio::sync::broadcast::Receiver<String>,
+    signin: Option<(Held, tokio::time::Instant)>,
+    Gone {
+        mut ended,
+        mut off,
+        mut removed,
+    }: Gone,
 ) {
-    let (cookie, expiry) = match signin {
-        Some((id, exp)) => (Some(id), Some(tokio::time::Instant::from_std(exp))),
+    let (held, expiry) = match signin {
+        Some((held, until)) => (Some(held), Some(until)),
         None => (None, None),
     };
-    let signed_out = |cookie: &Option<String>| {
-        cookie
-            .as_deref()
-            .is_some_and(|id| !st.auth.signin_holds(id))
-            || st.auth.is_disabled(&c.person)
+    let signed_out = || {
+        let over = match &held {
+            Some(Held::Cookie(id)) => !st.auth.signin_holds(id),
+            Some(Held::Device(id)) => !st.auth.devices().is_paired(id),
+            None => false,
+        };
+        over || st.auth.is_disabled(&c.person)
     };
     let expired = async move {
         match expiry {
@@ -839,8 +912,8 @@ async fn live_socket(
         }
     };
     tokio::pin!(expired);
-    // The switch may have flipped between the sign-in check and the subscription above.
-    if st.auth.is_disabled(&c.person) {
+    // The person may have been switched off, or the device removed, between the sign-in check and the subscriptions.
+    if signed_out() {
         return;
     }
     let Ok((mut events, _guard, page, hello)) = st.manager.subscribe(&c.who(), &id).await else {
@@ -877,9 +950,15 @@ async fn live_socket(
             }
             _ = &mut expired => return,
             gone = ended.recv() => match gone {
-                Ok(g) if cookie.as_deref() == Some(g.as_str()) => return,
+                Ok(g) if matches!(&held, Some(Held::Cookie(id)) if *id == g) => return,
                 Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => if signed_out(&cookie) { return; },
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => if signed_out() { return; },
+                Err(_) => return,
+            },
+            gone = removed.recv() => match gone {
+                Ok(g) if matches!(&held, Some(Held::Device(id)) if *id == g) => return,
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => if signed_out() { return; },
                 Err(_) => return,
             },
             gone = off.recv() => match gone {
@@ -900,7 +979,7 @@ async fn live_socket(
             },
             msg = sock.recv() => match msg {
                 Some(Ok(Message::Text(t))) => {
-                    if signed_out(&cookie) { return; }
+                    if signed_out() { return; }
                     let reply = match serde_json::from_str::<InputEvent>(&t) {
                         Ok(ev) => st.manager.input(&c.who(), &id, &ev).await.err().map(|e| e.to_string()),
                         Err(e) => Some(format!("bad input: {e}")),

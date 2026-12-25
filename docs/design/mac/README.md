@@ -45,7 +45,7 @@ Compared on 2026-12-25 with the screenshots of the `mac` workflow on main (slice
 | Bottom of the sidebar | space switcher and agents count | the agents count, or Offline |
 | Capsule | the agent's name, what it is doing now, Pause, Take over | "An agent is driving", the tab's purpose, Take over or Hand back |
 | On the page | the agent's pointer and the field it fills | nothing on the page |
-| First run | pairing: address, sign in on the hub, compare a code | address and the owner token (a stopgap; the device key replaces it) |
+| First run | pairing: address, sign in on the hub, compare a code | the same three steps; the code is fourteen letters ([the device key spec](../../specs/2026-12-24-device-key.md)) where the mockup draws six digits, and the third step then asks whether the account that accepted is yours |
 | Box unreachable | says local tabs keep working; keeps the last address | one text for all tabs; the address is emptied, because nobody knows where the page is now |
 | Type | Inter, standing in for SF Pro | SF Pro |
 | Not built | command bar, ask card, split, spaces, agents panel, compact hover, settings, states | |

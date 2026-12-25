@@ -2,6 +2,7 @@ pub mod adapter;
 pub mod audit;
 pub mod auth;
 pub mod capacity;
+pub mod devices;
 pub mod driver_seam;
 pub mod escalation;
 pub mod fetch;
