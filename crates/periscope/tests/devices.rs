@@ -1,6 +1,7 @@
 //! The device key of the Mac app (docs/specs/2026-12-24-device-key.md): pairing, the signed challenge, what a device may do.
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use futures_util::{SinkExt, StreamExt};
 use periscope::adapter::Connector;
 use periscope::auth::{Auth, ProxyConfig};
+use periscope::devices::Devices;
 use periscope::driver_seam::{ContextHost, DriverResult, InputEvent, PageDriver};
 use periscope::manager::Manager;
 use periscope::netpolicy::NetPolicy;
@@ -506,6 +508,7 @@ async fn only_a_signed_in_person_manages_devices() {
         ("GET", "/api/devices/pairings".to_string()),
         ("POST", format!("/api/devices/pairings/{waiting}/accept")),
         ("DELETE", format!("/api/devices/{device}")),
+        ("DELETE", format!("/api/devices/pairings/{waiting}")),
     ];
     for (method, uri) in &routes {
         for who in [As::Bearer(OWNER), As::Bearer(AGENT), As::Bearer(&token)] {
@@ -529,6 +532,9 @@ async fn only_a_signed_in_person_manages_devices() {
     assert_eq!((s, list), (StatusCode::OK, json!([])));
     let (s, _) = send(&r.state, As::Person("anna"), "DELETE", &routes[3].1, &[], None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+    // None of the refused calls declined the request that waits.
+    let (_, rows) = send(&r.state, As::Person("yehor"), "GET", "/api/devices/pairings", &[], None).await;
+    assert_eq!(rows[0]["id"], waiting.as_str(), "{rows}");
     let (s, list) = send(&r.state, As::Person("yehor"), "GET", "/api/devices", &[], None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(list.as_array().unwrap().len(), 1);
@@ -888,4 +894,268 @@ async fn others_asking_for_challenges_do_not_push_out_the_macs() {
     while challenge(&r.state, &device).await.0 == StatusCode::OK {}
     let (s, v) = answer(&r.state, &device, &mine, &key.sign(&signin_message(ORIGIN, &device, &mine))).await;
     assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+async fn decline(st: &AppState, person: &str, id: &str) -> (StatusCode, Value) {
+    send(
+        st,
+        As::Person(person),
+        "DELETE",
+        &format!("/api/devices/pairings/{id}"),
+        &[],
+        None,
+    )
+    .await
+}
+
+async fn accept(st: &AppState, person: &str, id: &str) -> (StatusCode, Value) {
+    send(
+        st,
+        As::Person(person),
+        "POST",
+        &format!("/api/devices/pairings/{id}/accept"),
+        &[],
+        None,
+    )
+    .await
+}
+
+async fn waiting_ids(st: &AppState) -> Vec<String> {
+    let (s, v) = send(st, As::Person("yehor"), "GET", "/api/devices/pairings", &[], None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+async fn paired_ids(st: &AppState) -> Vec<String> {
+    let (s, v) = send(st, As::Person("yehor"), "GET", "/api/devices", &[], None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_declined_pairing_cannot_be_accepted_and_the_mac_is_told_it_is_gone() {
+    let r = rig();
+    let (key, other) = (Key::new(), Key::new());
+    let id = ask_to_pair(&r.state, &key).await;
+    let kept = ask_to_pair(&r.state, &other).await;
+
+    assert_eq!(
+        decline(&r.state, "yehor", &id).await,
+        (StatusCode::NO_CONTENT, Value::Null)
+    );
+
+    assert_eq!(waiting_ids(&r.state).await, [kept]);
+    assert_eq!(accept(&r.state, "yehor", &id).await.0, StatusCode::NOT_FOUND);
+    // The poll answers as for a request that ran out or never was.
+    let polled = pairing_status(&r.state, &key, ORIGIN, &id).await;
+    assert_eq!(polled.0, StatusCode::NOT_FOUND);
+    assert_eq!(polled, pairing_status(&r.state, &key, ORIGIN, "nope").await);
+    assert!(paired_ids(&r.state).await.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn declining_what_does_not_wait_answers_as_accept_does_for_an_unknown_id() {
+    let r = rig();
+    let unknown = accept(&r.state, "yehor", "nope").await;
+    assert_eq!(unknown.0, StatusCode::NOT_FOUND);
+    assert_eq!(decline(&r.state, "yehor", "nope").await, unknown);
+
+    let declined = ask_to_pair(&r.state, &Key::new()).await;
+    assert_eq!(
+        decline(&r.state, "yehor", &declined).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(decline(&r.state, "yehor", &declined).await, unknown);
+
+    let expired = ask_to_pair(&r.state, &Key::new()).await;
+    tokio::time::advance(Duration::from_secs(5 * 60 + 1)).await;
+    assert_eq!(decline(&r.state, "yehor", &expired).await, unknown);
+}
+
+#[tokio::test]
+async fn declining_never_removes_a_paired_mac() {
+    let r = rig();
+    let key = Key::new();
+    let id = ask_to_pair(&r.state, &key).await;
+    let (s, v) = accept(&r.state, "yehor", &id).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let device = v["deviceId"].as_str().unwrap().to_string();
+    let token = sign_in(&r.state, &key, &device).await;
+
+    let unknown = accept(&r.state, "yehor", "nope").await;
+    for target in [&id, &device] {
+        assert_eq!(decline(&r.state, "yehor", target).await, unknown, "{target}");
+    }
+
+    assert_eq!(paired_ids(&r.state).await, [device.as_str()]);
+    let (s, v) = pairing_status(&r.state, &key, ORIGIN, &id).await;
+    assert_eq!(
+        (s, v),
+        (StatusCode::OK, json!({"state": "accepted", "deviceId": device}))
+    );
+    let (s, _) = send(&r.state, As::Bearer(&token), "GET", "/api/me", &[], None).await;
+    assert_eq!(s, StatusCode::OK);
+    sign_in(&r.state, &key, &device).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_an_accept_and_a_decline_at_once_exactly_one_wins() {
+    for round in 0..100 {
+        let r = rig();
+        let id = ask_to_pair(&r.state, &Key::new()).await;
+        let start = Arc::new(tokio::sync::Barrier::new(2));
+        let accepting = {
+            let (st, id, start) = (r.state.clone(), id.clone(), start.clone());
+            tokio::spawn(async move {
+                start.wait().await;
+                accept(&st, "yehor", &id).await.0
+            })
+        };
+        let declining = {
+            let (st, id) = (r.state.clone(), id.clone());
+            tokio::spawn(async move {
+                start.wait().await;
+                decline(&st, "yehor", &id).await.0
+            })
+        };
+        let answers = (accepting.await.unwrap(), declining.await.unwrap());
+        let devices = paired_ids(&r.state).await.len();
+        match answers {
+            (StatusCode::OK, StatusCode::NOT_FOUND) => assert_eq!(devices, 1, "round {round}"),
+            (StatusCode::NOT_FOUND, StatusCode::NO_CONTENT) => assert_eq!(devices, 0, "round {round}"),
+            other => panic!("round {round}: {other:?}"),
+        }
+    }
+}
+
+/// Everything this test binary logs. One subscriber for the whole process: a scoped one can miss a line when
+/// other tests reach the same log call first.
+fn logged() -> Arc<Mutex<Vec<u8>>> {
+    static LOG: std::sync::OnceLock<Arc<Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    LOG.get_or_init(|| {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || Sink(sink.clone()))
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+        log
+    })
+    .clone()
+}
+
+#[tokio::test]
+async fn a_decline_is_logged_without_the_code_or_the_key() {
+    let log = logged();
+    let r = rig();
+    let key = Key::new();
+    let id = ask_to_pair(&r.state, &key).await;
+    assert_eq!(decline(&r.state, "anna", &id).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(decline(&r.state, "anna", &id).await.0, StatusCode::NOT_FOUND);
+
+    let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    let lines: Vec<_> = text.lines().filter(|l| l.contains(&id)).collect();
+    assert_eq!(lines.len(), 1, "one line for the one decline: {lines:?}");
+    assert!(
+        lines[0].contains("a pairing request was declined"),
+        "{}",
+        lines[0]
+    );
+    assert!(lines[0].contains("person=anna"), "{}", lines[0]);
+    for secret in [code_of(&key), key.public()] {
+        assert!(!text.contains(&secret), "a code or a key is in the log");
+    }
+}
+
+/// The store without the routes: two threads released together, one of them held back by a head start that is
+/// swept from one side to the other, so each call arrives at every point of the other. A decline that checks,
+/// unlocks and then removes lets an accept in between, and both succeed. New threads for each batch, because
+/// where the scheduler puts a pair decides whether the two ever run side by side.
+#[test]
+fn an_accept_and_a_decline_on_two_threads_never_both_succeed() {
+    // derive: with the split lock put back, no run of 120 on a loaded box needed more than four batches
+    const BATCHES: usize = 8;
+    let mut accept_won = 0;
+    let mut decline_won = 0;
+    for batch in 0..BATCHES {
+        for (round, (accepted, declined, devices)) in race_accept_and_decline().into_iter().enumerate() {
+            assert!(
+                accepted != declined,
+                "batch {batch} round {round}: both {accepted}"
+            );
+            assert_eq!(devices, usize::from(accepted), "batch {batch} round {round}");
+            accept_won += usize::from(accepted);
+            decline_won += usize::from(declined);
+        }
+    }
+    assert!(accept_won > 0 && decline_won > 0, "only one order was tried");
+}
+
+/// One batch of rounds, each on a store with one waiting request: whether accept succeeded, whether decline
+/// did, and how many devices are paired afterwards.
+fn race_accept_and_decline() -> Vec<(bool, bool, usize)> {
+    const ROUNDS: usize = 5_000;
+    const SWEEP: usize = 200;
+    let key = B64.encode([4; 65]);
+    let rounds: Vec<(Devices, String)> = (0..ROUNDS)
+        .map(|_| {
+            let devices = Devices::default();
+            let id = devices.ask("Test Mac", &key).unwrap();
+            (devices, id)
+        })
+        .collect();
+    let arrived = AtomicUsize::new(0);
+    // Spins, so both leave at once; yields too, so a busy box does not stall a round for a whole time slice.
+    let meet = |round: usize, head_start: usize| {
+        arrived.fetch_add(1, Ordering::SeqCst);
+        let mut spins = 0u32;
+        while arrived.load(Ordering::SeqCst) < 2 * (round + 1) {
+            spins += 1;
+            if spins.is_multiple_of(1000) {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        (0..head_start).for_each(|_| std::hint::spin_loop());
+    };
+    let (accepted, declined) = std::thread::scope(|scope| {
+        let accepting = scope.spawn(|| {
+            let call = |(i, (devices, id)): (usize, &(Devices, String))| {
+                meet(i, i % SWEEP);
+                devices.accept(id, "yehor").is_ok()
+            };
+            rounds.iter().enumerate().map(call).collect::<Vec<_>>()
+        });
+        let call = |(i, (devices, id)): (usize, &(Devices, String))| {
+            meet(i, SWEEP - i % SWEEP);
+            devices.decline(id).is_ok()
+        };
+        let declined: Vec<_> = rounds.iter().enumerate().map(call).collect();
+        (accepting.join().unwrap(), declined)
+    });
+    rounds
+        .iter()
+        .zip(accepted.into_iter().zip(declined))
+        .map(|((devices, _), (accepted, declined))| (accepted, declined, devices.list("yehor").len()))
+        .collect()
 }

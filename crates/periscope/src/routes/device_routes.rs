@@ -26,6 +26,7 @@ pub(super) fn person() -> Router<AppState> {
     Router::new()
         .route("/devices", get(list))
         .route("/devices/pairings", get(waiting))
+        .route("/devices/pairings/{id}", delete(decline))
         .route("/devices/pairings/{id}/accept", post(accept))
         .route("/devices/{id}", delete(remove))
 }
@@ -137,6 +138,17 @@ async fn accept(
     let device = st.auth.devices().accept(&id, &c.person)?;
     tracing::info!(person = %c.person, device = %device, "a device was paired");
     Ok(Json(json!({"deviceId": device})))
+}
+
+async fn decline(
+    State(st): State<AppState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+) -> Res<StatusCode> {
+    from_a_browser(&c)?;
+    st.auth.devices().decline(&id)?;
+    tracing::info!(person = %c.person, pairing = %id, "a pairing request was declined");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn remove(

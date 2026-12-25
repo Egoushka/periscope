@@ -349,6 +349,20 @@ impl Devices {
         Ok(id)
     }
 
+    /// Drops a waiting pairing. An accepted one stands for a paired device and is left alone. It takes the lock
+    /// `accept` holds throughout, so of the two exactly one finds the pairing waiting.
+    pub fn decline(&self, pairing: &str) -> Result<(), DeviceError> {
+        let mut s = self.lock();
+        s.sweep(Instant::now());
+        let p = s
+            .pairings
+            .iter()
+            .position(|p| p.id == pairing && p.accepted.is_none())
+            .ok_or(DeviceError::NotFound)?;
+        s.pairings.remove(p);
+        Ok(())
+    }
+
     pub fn list(&self, person: &str) -> Vec<DeviceView> {
         self.lock()
             .devices

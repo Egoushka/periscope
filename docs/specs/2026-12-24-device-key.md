@@ -21,6 +21,7 @@ A device is paired once, in the browser where the person is already signed in to
 | `POST /api/devices/pairings` `{name, publicKey}` | anyone; rate-limited, at most 5 waiting, gone after 5 minutes | returns `{id, origin}`; the hub and the app each work the fourteen letters out of the public key, which is never sent as a code, so a key swapped on the way shows other letters; the same key asking again is the same request |
 | `GET /api/devices/pairings/{id}` | the holder of the key, by signature | `waiting`, `accepted` with the device's id, or 404 |
 | `GET /api/devices/pairings`, `POST /api/devices/pairings/{id}/accept` | a signed-in person, cookie or proxy, with the `Origin` check of every write; never a device or an agent | lists what waits; binds the key to that person |
+| `DELETE /api/devices/pairings/{id}` | a signed-in person, under the same rules as accepting | declines a waiting request: it can no longer be accepted, and the app's `GET` answers 404; a paired device is left alone |
 | `POST /api/devices/{id}/challenge` | anyone; rate-limited | returns 32 random bytes, good once and for 60 seconds |
 | `POST /api/devices/{id}/signin` `{challenge, signature}` | the holder of the key | returns a Bearer for 15 minutes; the signature covers the hub's origin, the device's id and the challenge |
 | `GET /api/devices`, `DELETE /api/devices/{id}` | a signed-in person | lists name, day of pairing and last use; removal ends its sign-ins and live sockets at once |
