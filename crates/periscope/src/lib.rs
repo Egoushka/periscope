@@ -1,4 +1,5 @@
 pub mod adapter;
+pub mod approvals;
 pub mod audit;
 pub mod auth;
 pub mod capacity;
@@ -11,14 +12,18 @@ pub mod handoff;
 pub mod lease;
 pub mod manager;
 pub mod mcp;
+mod meter;
 pub use periscope_net::guard as netpolicy;
 pub mod people;
 pub mod profiles;
 pub mod registry;
+pub mod risk;
 pub use periscope_http::request;
 pub mod routes;
 pub mod safety;
+pub mod script;
 pub mod search;
+pub mod stop;
 pub mod util;
 #[cfg(feature = "prototypes")]
 pub mod webbotauth;

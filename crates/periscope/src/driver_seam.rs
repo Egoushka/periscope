@@ -2,7 +2,7 @@
 //! The adapter to `periscope-driver` implements these later.
 use async_trait::async_trait;
 use futures_util::stream::BoxStream;
-use periscope_driver::{Device, Error, Snapshot, StorageState};
+use periscope_driver::{Device, ElementBox, Error, Node, QuarantinedFile, Seal, Snapshot, StorageState};
 
 use crate::netpolicy::NetPolicy;
 use crate::safety::{self, Policy, Write};
@@ -16,9 +16,25 @@ pub trait PageDriver: Send + Sync {
     async fn url(&self) -> DriverResult<String>;
     /// Always a fresh walk of the page.
     async fn snapshot(&self) -> DriverResult<Snapshot>;
-    async fn click(&self, reference: &str) -> DriverResult<()>;
-    async fn type_text(&self, reference: &str, text: &str) -> DriverResult<()>;
-    async fn select(&self, reference: &str, value: &str) -> DriverResult<()>;
+    /// Addresses of the frames in the page, cross-origin ones included, so a step on a page that embeds a payment
+    /// form is known for one.
+    async fn frame_urls(&self) -> DriverResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+    /// Names of the files chosen in the page's file inputs, hidden inputs included: a submit sends them.
+    async fn chosen_files(&self) -> DriverResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+    /// The acts take the `seal` of the node the step was judged on and do nothing, with `Error::PageChanged`, unless
+    /// the element is still that: the check and the act must be one step for the page, so that it cannot swap what a
+    /// ref names between them. A click sent as engine input can also end in `Error::ClickUnconfirmed`.
+    async fn click(&self, reference: &str, seal: &Seal) -> DriverResult<()>;
+    async fn type_text(&self, reference: &str, seal: &Seal, text: &str) -> DriverResult<()>;
+    async fn select(&self, reference: &str, seal: &Seal, value: &str) -> DriverResult<()>;
+    /// Where the element lies in the picture of the page, for the person who is asked about it.
+    async fn element_box(&self, _reference: &str, _seal: &Seal) -> DriverResult<Option<ElementBox>> {
+        Ok(None)
+    }
     /// Submits the form of this element, as Enter in a field does.
     async fn submit(&self, _reference: &str) -> DriverResult<()> {
         Err(Error::Unsupported("this engine cannot submit a form".into()))
@@ -76,6 +92,14 @@ pub trait PageDriver: Send + Sync {
     async fn input(&self, _event: &InputEvent) -> DriverResult<()> {
         Err(Error::Unsupported("this engine takes no raw input".into()))
     }
+    /// Downloads that finish while this is on wait for a person's yes before anyone is told of them.
+    async fn hold_downloads(&self, _on: bool) {}
+    /// The finished downloads that wait, each with the address it came from.
+    async fn held_downloads(&self) -> Vec<QuarantinedFile> {
+        Vec::new()
+    }
+    /// Ends one wait: kept, the file joins `downloads`; else it is never offered to anyone.
+    async fn settle_download(&self, _id: &str, _keep: bool) {}
     /// Files this session's pages downloaded, held in quarantine; none on an engine that downloads nothing.
     async fn downloads(&self) -> DriverResult<Vec<Download>> {
         Ok(Vec::new())
@@ -137,16 +161,6 @@ pub enum GuardError {
     Driver(#[from] Error),
 }
 
-async fn node_of(
-    page: &dyn PageDriver,
-    reference: &str,
-) -> Result<periscope_driver::Node, GuardError> {
-    let snap = page.snapshot().await?;
-    snap.find(reference)
-        .cloned()
-        .ok_or_else(|| GuardError::Driver(Error::ElementNotFound(reference.into())))
-}
-
 /// A label is not a field: browsers forward focus from it to its control, which the safety rules never judged.
 fn refuse_label(node: &periscope_driver::Node, reference: &str) -> Result<(), GuardError> {
     if node.role == "label" || node.tag.eq_ignore_ascii_case("label") {
@@ -157,56 +171,48 @@ fn refuse_label(node: &periscope_driver::Node, reference: &str) -> Result<(), Gu
     Ok(())
 }
 
-/// Looks the node up on a fresh snapshot, applies the safety rules, then writes.
-pub async fn guarded_type(
-    page: &dyn PageDriver,
-    policy: Policy,
-    reference: &str,
-    text: &str,
-) -> Result<(), GuardError> {
-    let node = node_of(page, reference).await?;
-    refuse_label(&node, reference)?;
-    safety::check_write(policy, Write::Type, &node).map_err(|r| GuardError::Refused(r.0))?;
-    Ok(page.type_text(reference, text).await?)
+fn ref_of(node: &Node) -> Result<&str, GuardError> {
+    node.reference.as_deref().ok_or_else(|| GuardError::Driver(Error::ElementNotFound("?".into())))
 }
 
-pub async fn guarded_select(
-    page: &dyn PageDriver,
-    policy: Policy,
-    reference: &str,
-    value: &str,
-) -> Result<(), GuardError> {
-    let node = node_of(page, reference).await?;
-    safety::check_write(policy, Write::Select, &node).map_err(|r| GuardError::Refused(r.0))?;
-    Ok(page.select(reference, value).await?)
+/// Applies the safety rules to the node as the step was judged on it, then writes on exactly that: nothing is looked
+/// up again in between.
+pub async fn guarded_type(page: &dyn PageDriver, policy: Policy, node: &Node, text: &str) -> Result<(), GuardError> {
+    let reference = ref_of(node)?;
+    refuse_label(node, reference)?;
+    safety::check_write(policy, Write::Type, node).map_err(|r| GuardError::Refused(r.0))?;
+    Ok(page.type_text(reference, &node.seal, text).await?)
 }
 
-pub async fn guarded_click(
-    page: &dyn PageDriver,
-    policy: Policy,
-    reference: &str,
-) -> Result<(), GuardError> {
-    let node = node_of(page, reference).await?;
-    safety::check_write(policy, Write::Click, &node).map_err(|r| GuardError::Refused(r.0))?;
-    Ok(page.click(reference).await?)
+pub async fn guarded_select(page: &dyn PageDriver, policy: Policy, node: &Node, value: &str) -> Result<(), GuardError> {
+    safety::check_write(policy, Write::Select, node).map_err(|r| GuardError::Refused(r.0))?;
+    Ok(page.select(ref_of(node)?, &node.seal, value).await?)
 }
 
-/// Every field is checked before any is written, so a refusal leaves the form untouched.
+pub async fn guarded_click(page: &dyn PageDriver, policy: Policy, node: &Node) -> Result<(), GuardError> {
+    safety::check_write(policy, Write::Click, node).map_err(|r| GuardError::Refused(r.0))?;
+    Ok(page.click(ref_of(node)?, &node.seal).await?)
+}
+
+/// Every field is checked before any is written, so a refusal leaves the form untouched. A field the page changes
+/// while the ones before it are written stops the fill there, and the answer says how far it got.
 pub async fn guarded_fill(
     page: &dyn PageDriver,
     policy: Policy,
-    fields: &[(String, String)],
+    fields: &[(Node, String)],
 ) -> Result<(), GuardError> {
-    let snap = page.snapshot().await?;
-    for (r, _) in fields {
-        let node = snap
-            .find(r)
-            .ok_or_else(|| GuardError::Driver(Error::ElementNotFound(r.clone())))?;
-        refuse_label(node, r)?;
+    for (node, _) in fields {
+        refuse_label(node, ref_of(node)?)?;
         safety::check_write(policy, Write::FillForm, node).map_err(|e| GuardError::Refused(e.0))?;
     }
-    for (r, v) in fields {
-        page.type_text(r, v).await?;
+    for (done, (node, value)) in fields.iter().enumerate() {
+        match page.type_text(ref_of(node)?, &node.seal, value).await {
+            Ok(()) => {}
+            Err(e @ Error::PageChanged(_)) if done > 0 => {
+                return Err(GuardError::Refused(format!("{e}. The {done} fields before it were filled")));
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(())
 }
@@ -294,15 +300,15 @@ pub mod fake {
         async fn snapshot(&self) -> DriverResult<Snapshot> {
             Ok(self.snapshot.lock().unwrap().clone())
         }
-        async fn click(&self, r: &str) -> DriverResult<()> {
+        async fn click(&self, r: &str, _: &periscope_driver::Seal) -> DriverResult<()> {
             self.writes.lock().unwrap().push(format!("click {r}"));
             Ok(())
         }
-        async fn type_text(&self, r: &str, t: &str) -> DriverResult<()> {
+        async fn type_text(&self, r: &str, _: &periscope_driver::Seal, t: &str) -> DriverResult<()> {
             self.writes.lock().unwrap().push(format!("type {r} {t}"));
             Ok(())
         }
-        async fn select(&self, r: &str, v: &str) -> DriverResult<()> {
+        async fn select(&self, r: &str, _: &periscope_driver::Seal, v: &str) -> DriverResult<()> {
             self.writes.lock().unwrap().push(format!("select {r} {v}"));
             Ok(())
         }
@@ -372,16 +378,16 @@ mod tests {
         }
     }
 
+    fn node(p: &FakePage, r: &str) -> Node {
+        p.snapshot.lock().unwrap().find(r).cloned().expect("listed")
+    }
+
     #[tokio::test]
-    async fn type_checks_fresh_snapshot_then_writes() {
+    async fn type_checks_the_judged_node_then_writes() {
         let p = page_with(vec![field("e1", "text"), field("e2", "password")]);
-        guarded_type(&p, Policy::Act, "e1", "hello").await.unwrap();
-        let err = guarded_type(&p, Policy::Act, "e2", "pw").await.unwrap_err();
+        guarded_type(&p, Policy::Act, &node(&p, "e1"), "hello").await.unwrap();
+        let err = guarded_type(&p, Policy::Act, &node(&p, "e2"), "pw").await.unwrap_err();
         assert!(matches!(&err, GuardError::Refused(m) if m.contains("handoff")));
-        assert!(matches!(
-            guarded_type(&p, Policy::Act, "e9", "x").await,
-            Err(GuardError::Driver(Error::ElementNotFound(_)))
-        ));
         assert_eq!(*p.writes.lock().unwrap(), vec!["type e1 hello"]);
     }
 
@@ -394,12 +400,12 @@ mod tests {
             ..Default::default()
         };
         let p = page_with(vec![label, field("e2", "password")]);
-        let err = guarded_type(&p, Policy::Act, "e1", "pw").await.unwrap_err();
+        let err = guarded_type(&p, Policy::Act, &node(&p, "e1"), "pw").await.unwrap_err();
         assert!(
             matches!(&err, GuardError::Refused(m) if m.contains("label") && m.contains("own ref")),
             "{err}"
         );
-        let r = guarded_fill(&p, Policy::Act, &[("e1".into(), "pw".into())]).await;
+        let r = guarded_fill(&p, Policy::Act, &[(node(&p, "e1"), "pw".into())]).await;
         assert!(matches!(r, Err(GuardError::Refused(_))));
         assert!(p.writes.lock().unwrap().is_empty());
     }
@@ -410,12 +416,12 @@ mod tests {
         let r = guarded_fill(
             &p,
             Policy::Act,
-            &[("e1".into(), "a".into()), ("e2".into(), "b".into())],
+            &[(node(&p, "e1"), "a".into()), (node(&p, "e2"), "b".into())],
         )
         .await;
         assert!(matches!(r, Err(GuardError::Refused(_))));
         assert!(p.writes.lock().unwrap().is_empty());
-        guarded_fill(&p, Policy::Act, &[("e1".into(), "a".into())])
+        guarded_fill(&p, Policy::Act, &[(node(&p, "e1"), "a".into())])
             .await
             .unwrap();
         assert_eq!(p.writes.lock().unwrap().len(), 1);
@@ -424,9 +430,9 @@ mod tests {
     #[tokio::test]
     async fn read_policy_blocks_writes_and_submits() {
         let p = page_with(vec![field("e1", "text"), field("e2", "submit")]);
-        assert!(guarded_type(&p, Policy::Read, "e1", "x").await.is_err());
-        assert!(guarded_select(&p, Policy::Read, "e1", "x").await.is_err());
-        assert!(guarded_click(&p, Policy::Read, "e2").await.is_err());
-        guarded_click(&p, Policy::Read, "e1").await.unwrap();
+        assert!(guarded_type(&p, Policy::Read, &node(&p, "e1"), "x").await.is_err());
+        assert!(guarded_select(&p, Policy::Read, &node(&p, "e1"), "x").await.is_err());
+        assert!(guarded_click(&p, Policy::Read, &node(&p, "e2")).await.is_err());
+        guarded_click(&p, Policy::Read, &node(&p, "e1")).await.unwrap();
     }
 }

@@ -1,0 +1,8 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>inside</title>
+<style>body{margin:0}button{position:absolute;left:0;top:0;width:160px;height:30px}</style>
+<button>In the frame</button>
+<script>
+document.querySelector('button').onclick = (e) => { parent.clicks.push('frame' + (e.isTrusted ? ' trusted' : ' made-up')); };
+</script>

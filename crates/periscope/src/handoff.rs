@@ -91,6 +91,16 @@ impl Handoff {
         }
     }
 
+    /// The person stopped all agents: the page is theirs, with nothing left that the agent asked for.
+    pub fn stop(&mut self) {
+        if self.state != State::Closed {
+            self.state = State::Human;
+            self.taken_over = false;
+            self.reason = None;
+            self.person_drove = true;
+        }
+    }
+
     pub fn handback(&mut self) -> Result<(), Invalid> {
         match self.state {
             State::Human | State::NeedsYou => {

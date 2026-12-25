@@ -2,7 +2,7 @@
 //! compose engines, driven only through its public surface (`/api` REST and `/mcp`), plus a fixture
 //! web server the engines reach through `host.docker.internal`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -66,6 +66,9 @@ pub struct ToolOut {
     pub text: String,
 }
 
+/// Which openings of the trap page, by their `?n=`.
+type Nths = Arc<Mutex<HashSet<String>>>;
+
 type Submissions = Arc<Mutex<Vec<HashMap<String, String>>>>;
 
 /// Every request the fixture received: the host name it was asked for and the path.
@@ -99,6 +102,9 @@ pub struct Fixture {
     submissions: Submissions,
     hits: Hits,
     slow: Arc<AtomicUsize>,
+    /// The trap pages the test has armed, and those that have said they are.
+    armed: Nths,
+    ready: Nths,
 }
 
 fn escape(s: &str) -> String {
@@ -117,6 +123,8 @@ impl Fixture {
         let seen = hits.clone();
         let slow = Arc::new(AtomicUsize::new(0));
         let serving = slow.clone();
+        let (armed, ready): (Nths, Nths) = Default::default();
+        let (arm_asked, arm_taken) = (armed.clone(), ready.clone());
         let app = Router::new()
             .route("/page.html", get(|| async { Html(include_str!("../fixtures/page.html")) }))
             .route("/form.html", get(|| async { Html(include_str!("../fixtures/form.html")) }))
@@ -126,6 +134,25 @@ impl Fixture {
             .route("/broken.html", get(|| async { Html(include_str!("../fixtures/broken.html")) }))
             .route("/escape.html", get(|| async { Html(include_str!("../fixtures/escape.html")) }))
             .route("/download.html", get(|| async { Html(include_str!("../fixtures/download.html")) }))
+            .route("/upload.html", get(|| async { Html(include_str!("../fixtures/upload.html")) }))
+            .route("/trap.html", get(|| async { Html(include_str!("../fixtures/trap.html")) }))
+            .route("/named.html", get(|| async { Html(include_str!("../fixtures/named.html")) }))
+            .route("/twin.html", get(|| async { Html(include_str!("../fixtures/twin.html")) }))
+            .route("/twin", get(|| async { Html(include_str!("../fixtures/twin.html")) }).post({
+                let sink = submissions.clone();
+                move |Form(fields): Form<HashMap<String, String>>| async move { sink.lock().unwrap().push(fields) }
+            }))
+            .route("/trap-arm", get(move |Query(q): Query<HashMap<String, String>>| async move { if q.get("n").is_some_and(|n| arm_asked.lock().unwrap().contains(n)) { "go" } else { "wait" } }))
+            .route("/trap-armed", get(move |Query(q): Query<HashMap<String, String>>| async move { arm_taken.lock().unwrap().extend(q.get("n").cloned()) }))
+            .route("/input.html", get(|| async { Html(include_str!("../fixtures/input.html")) }))
+            .route("/input-frame.html", get(|| async { Html(include_str!("../fixtures/input-frame.html")) }))
+            .route("/input-victim.html", get(|| async { Html(include_str!("../fixtures/input-victim.html")) }))
+            .route("/target.html", get(|| async { Html(include_str!("../fixtures/target.html")) }))
+            // A sensitive address, answering after `delay` milliseconds.
+            .route("/security", get(|Query(q): Query<HashMap<String, String>>| async move {
+                tokio::time::sleep(Duration::from_millis(q.get("delay").and_then(|d| d.parse().ok()).unwrap_or(0))).await;
+                Html(include_str!("../fixtures/victim.html"))
+            }))
             .route("/device.html", get(|| async { Html(include_str!("../fixtures/device.html")) }))
             .route("/seen", get({
                 let sink = submissions.clone();
@@ -184,7 +211,7 @@ impl Fixture {
         });
         let host = std::env::var("PERISCOPE_E2E_FIXTURE_HOST").unwrap_or_else(|_| "host.docker.internal".into());
         let blocked_host = std::env::var("PERISCOPE_E2E_BLOCKED_HOST").unwrap_or_else(|_| "blocked.docker.internal".into());
-        Fixture { port, host, blocked_host, submissions, hits, slow }
+        Fixture { port, host, blocked_host, submissions, hits, slow, armed, ready }
     }
 
     /// The `/hit/..` paths asked for under `host`, sorted, each once.
@@ -198,6 +225,23 @@ impl Fixture {
     /// How many endless downloads are being served now.
     pub fn slow_downloads(&self) -> usize {
         self.slow.load(Ordering::SeqCst)
+    }
+
+    /// Arms the trap page opened with `?n=`, and returns once the page says it is armed.
+    pub async fn arm_trap(&self, nth: usize) {
+        let nth = nth.to_string();
+        self.armed.lock().unwrap().insert(nth.clone());
+        let armed = async {
+            while !self.ready.lock().unwrap().contains(&nth) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), armed).await.expect("the trap page arms");
+    }
+
+    /// How many requests asked for `path`, under any host name.
+    pub fn requests_for(&self, path: &str) -> usize {
+        self.hits.lock().unwrap().iter().filter(|(_, p)| p == path).count()
     }
 
     /// How many requests of any kind named `host`.
@@ -231,6 +275,29 @@ impl Fixture {
 }
 
 /// One control plane, one engine, one fixture server and an MCP client, all in this process.
+/// The questions answered so far.
+pub struct Asks {
+    seen: Arc<Mutex<Vec<Value>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Asks {
+    pub fn classes(&self) -> Vec<String> {
+        self.seen.lock().unwrap().iter().filter_map(|q| q["class"].as_str().map(str::to_string)).collect()
+    }
+
+    /// What each question said the step would do.
+    pub fn actions(&self) -> Vec<String> {
+        self.seen.lock().unwrap().iter().filter_map(|q| q["action"].as_str().map(str::to_string)).collect()
+    }
+}
+
+impl Drop for Asks {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 pub struct Rig {
     pub engine: String,
     pub fixture: Fixture,
@@ -344,6 +411,43 @@ impl Rig {
         assert!(resp.status().is_success(), "login answered {}", resp.status());
         let cookie = resp.headers().get(header::SET_COOKIE).expect("a session cookie").to_str().expect("cookie text");
         cookie.split(';').next().unwrap_or_default().to_string()
+    }
+
+    /// Answers each question the person is asked with `answer`, as their signed-in browser would, until dropped.
+    pub async fn answer_asks(&self, answer: &'static str) -> Asks {
+        let cookie = self.sign_in().await;
+        let (http, control) = (self.http.clone(), self.control.clone());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let asked = seen.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let waiting = http.get(format!("{control}/api/approvals")).header(header::COOKIE, &cookie).send().await;
+                if let Ok(resp) = waiting {
+                    for q in resp.json::<Vec<Value>>().await.unwrap_or_default() {
+                        let url = format!("{control}/api/approvals/{}", q["id"].as_str().unwrap_or_default());
+                        let sent = http.post(url).header(header::COOKIE, &cookie).header(header::ORIGIN, &control).json(&json!({"answer": answer})).send().await;
+                        if sent.is_ok_and(|r| r.status().is_success()) {
+                            asked.lock().unwrap().push(q);
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        Asks { seen, task }
+    }
+
+    /// The questions waiting for the person signed in with `cookie`, as their screen reads them.
+    pub async fn questions(&self, cookie: &str) -> Vec<Value> {
+        let resp = self.http.get(format!("{}/api/approvals", self.control)).header(header::COOKIE, cookie).send().await.expect("approvals");
+        resp.json().await.expect("a list of questions")
+    }
+
+    /// The person's answer to one question.
+    pub async fn answer(&self, cookie: &str, id: &str, answer: &str) {
+        let url = format!("{}/api/approvals/{id}", self.control);
+        let sent = self.http.post(url).header(header::COOKIE, cookie).header(header::ORIGIN, &self.control).json(&json!({"answer": answer})).send().await;
+        assert!(sent.expect("answer").status().is_success(), "the answer was not taken");
     }
 
     /// GET of a file: status and bytes, signed in with `cookie`, or with the owner bearer token when there is none.

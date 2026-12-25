@@ -12,12 +12,52 @@ use crate::conn::{Event, CLOSED_EVENT};
 use crate::engine::{Engine, Protocol};
 use crate::error::{Error, Result};
 use crate::input::{self, Mods};
-use crate::snapshot::Snapshot;
+use crate::snapshot::{ElementBox, Seal, Snapshot};
 use crate::types::{Frame, JsError, LayoutMode, MouseButton};
 
 mod drag;
 mod frames;
 pub use frames::{FrameLookup, FrameRef};
+
+// derive: the depth the walker reads frames to.
+// An element named after a member takes its place on a document or a form, so both are read through the interfaces.
+const FRAMES_JS: &str = "(() => { const out = []; \
+const shadow = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot').get; \
+const all = (r) => (Object.prototype.toString.call(r) === '[object ShadowRoot]' ? DocumentFragment : Document).prototype.querySelectorAll.call(r, '*'); \
+const look = (root, depth) => { if (!root || depth > 4) return; for (const el of all(root)) { \
+if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') { if (el.src) out.push(String(el.src)); \
+try { look(el.contentDocument, depth + 1); } catch (e) {} } \
+const s = shadow.call(el); if (s) look(s, depth); } }; look(document, 0); return out; })()";
+
+/// Names of the files chosen in any file input, hidden ones too, through open shadow roots and same-origin frames.
+/// Frames nested too deep to look into are reported as one unnamed file, so the step is asked about.
+/// derive: 50 names of 200 characters are more than the person's card holds; the rest is counted.
+const FILES_JS: &str = "(() => { const out = []; \
+const shadow = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot').get; \
+const all = (r) => (Object.prototype.toString.call(r) === '[object ShadowRoot]' ? DocumentFragment : Document).prototype.querySelectorAll.call(r, '*'); \
+const look = (root, depth) => { if (!root) return; \
+if (depth > 4) { out.push('(a frame too deep to check)'); return; } for (const el of all(root)) { \
+if (el.localName === 'input' && el.type === 'file' && el.files) { for (const f of el.files) out.push(String(f.name)); } \
+const s = shadow.call(el); if (s) look(s, depth); \
+if (el.localName === 'iframe' || el.localName === 'frame') { try { look(el.contentDocument, depth + 1); } catch (e) {} } \
+} }; look(document, 0); const names = out.slice(0, 50).map((n) => n.length > 200 ? n.slice(0, 200) + '...' : n); \
+if (out.length > 50) names.push('(and ' + (out.length - 50) + ' more files)'); return names; })()";
+
+/// What makes an agent's click safe to send as engine input (js/guard.js).
+const GUARD_JS: &str = include_str!("../js/guard.js");
+const GUARD_WORLD: &str = "periscope-guard";
+const CLICKED: &str = "__periscopeClicked";
+// derive: the report is sent before the engine answers the release and only has to cross another pipe; two seconds is
+// far past that on a loaded machine, and only an act that was stopped waits them out.
+const REPORT_WAIT: Duration = Duration::from_secs(2);
+
+/// The calls that put the guard into every document of a session, those already open included.
+fn guard_calls() -> [(&'static str, Value); 2] {
+    [
+        ("Page.addScriptToEvaluateOnNewDocument", json!({"source": GUARD_JS, "worldName": GUARD_WORLD, "runImmediately": true})),
+        ("Runtime.addBinding", json!({"name": CLICKED, "executionContextName": GUARD_WORLD})),
+    ]
+}
 
 /// The page script as one expression that evaluates to its object (`roleOf` and `nameOf` among its members).
 pub const WALKER_JS: &str = include_str!("../js/walker.js");
@@ -255,6 +295,11 @@ impl Page {
             let _ = page.cdp(m, json!({})).await;
         }
         let _ = page.cdp("Page.setLifecycleEventsEnabled", json!({"enabled": true})).await;
+        if browser.engine == Engine::Chromium {
+            for (method, params) in guard_calls() {
+                let _ = page.cdp(method, params).await;
+            }
+        }
         if browser.engine.protocol() == Protocol::Cdp {
             // Worker script requests start on the page session but finish on the worker's session.
             // Attach to child targets before they run so their Network events are seen here.
@@ -272,6 +317,11 @@ impl Page {
             page.post(m, json!({}));
         }
         page.post("Page.setLifecycleEventsEnabled", json!({"enabled": true}));
+        if browser.engine == Engine::Chromium {
+            for (method, params) in guard_calls() {
+                page.post(method, params);
+            }
+        }
         page.post("Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}));
         browser.pages.lock().unwrap().insert(target, page.clone());
         page
@@ -289,6 +339,7 @@ impl Page {
             let (state, session, target) = (state.clone(), session.clone(), target.clone());
             let net = net.clone();
             let conn = browser.conn.clone();
+            let guarded = browser.engine == Engine::Chromium;
             tokio::spawn(async move {
                 loop {
                     match rx.recv().await {
@@ -311,6 +362,12 @@ impl Page {
                                             let _ = c.call("Network.enable", json!({}), Some(&ch)).await;
                                             let _ = c.call("Page.enable", json!({}), Some(&ch)).await;
                                             let _ = c.call("Runtime.enable", json!({}), Some(&ch)).await;
+                                            if guarded {
+                                                // Before the frame runs: a press on it must find it unarmed.
+                                                for (method, params) in guard_calls() {
+                                                    let _ = c.call(method, params, Some(&ch)).await;
+                                                }
+                                            }
                                             if let Ok(tree) = c.call("Page.getFrameTree", json!({}), Some(&ch)).await {
                                                 if let Some(fid) = tree["frameTree"]["frame"]["id"].as_str() {
                                                     shared.lock().unwrap().frame_sessions.insert(fid.to_string(), ch.clone());
@@ -615,6 +672,19 @@ impl Page {
         Ok(self.walker("activeRef", &[]).await?.as_str().map(str::to_string))
     }
 
+    /// The addresses of the frames in the page, through open shadow roots and same-origin frames. A cross-origin
+    /// frame gives the address its element names, not where it went since.
+    pub async fn frame_urls(&self) -> Result<Vec<String>> {
+        let found = self.evaluate(FRAMES_JS).await?;
+        serde_json::from_value(found).map_err(|e| Error::protocol(format!("bad frame list: {e}")))
+    }
+
+    /// The names of the files the page holds in its file inputs: a submit sends them.
+    pub async fn chosen_files(&self) -> Result<Vec<String>> {
+        let found = self.evaluate(FILES_JS).await?;
+        serde_json::from_value(found).map_err(|e| Error::protocol(format!("bad file list: {e}")))
+    }
+
     /// Whether coordinate input is used for this document.
     async fn use_layout(&self) -> Result<bool> {
         match self.inner.browser.opts.layout {
@@ -669,6 +739,133 @@ impl Page {
     /// Selects the option whose value or visible label equals `value`.
     pub async fn select(&self, reference: &str, value: &str) -> Result<()> {
         self.walker("domSelect", &[json!(reference), json!(value)]).await.map(|_| ())
+    }
+
+    /// The acts of an agent. Each goes ahead only if `reference` is still what `seal` (from the snapshot the act was
+    /// judged on) says, checked and done in one evaluation: the page cannot move or change in between. Their events
+    /// are made in the page, not sent by the engine, which would deliver them to whatever is there by then.
+    /// Where the element lies in the picture of the page, for a person to see; `None` when none of it shows. It fails
+    /// like an act when the element is no longer what the seal says.
+    pub async fn element_box(&self, reference: &str, seal: &Seal) -> Result<Option<ElementBox>> {
+        // Lightpanda draws nothing: it gives boxes, and no picture they are true of.
+        if self.engine() == Engine::Lightpanda {
+            return Ok(None);
+        }
+        let found = self.walker("box", &[json!(reference), json!(seal)]).await?;
+        serde_json::from_value(found).map_err(|e| Error::protocol(format!("the box of an element: {e}")))
+    }
+
+    pub async fn click_sealed(&self, reference: &str, seal: &Seal) -> Result<()> {
+        if self.engine() == Engine::Chromium && self.use_layout().await? {
+            return self.click_guarded(reference, seal).await;
+        }
+        self.act(reference, seal, "click", "").await
+    }
+
+    /// Runs `expression` in the world the top document's guard lives in (js/guard.js). For the tests of the guard.
+    #[doc(hidden)]
+    pub async fn in_guard_world(&self, expression: &str) -> Result<Value> {
+        let world = self.cdp("Page.createIsolatedWorld", json!({"frameId": self.inner.target, "worldName": GUARD_WORLD})).await?;
+        let r = self.cdp("Runtime.evaluate", json!({"expression": expression, "contextId": world["executionContextId"], "returnByValue": true})).await?;
+        if r.get("exceptionDetails").is_some() {
+            return Err(Error::Script(SCRIPT_FAILED.to_string()));
+        }
+        Ok(r["result"]["value"].clone())
+    }
+
+    /// A click as engine input. The check runs in the page; the element it checked is handed to the guard's world,
+    /// which arms that one document for one press on it (js/guard.js). Wherever else the press lands it does nothing.
+    /// The step is reported as changed only where the guard says it held the press. Where nothing says either way, a
+    /// held press in a document that was never armed included, the click may have happened.
+    async fn click_guarded(&self, reference: &str, seal: &Seal) -> Result<()> {
+        static TOKEN: AtomicU64 = AtomicU64::new(0);
+        let token = TOKEN.fetch_add(1, Ordering::Relaxed).to_string();
+        let changed = || Error::PageChanged(reference.to_string());
+        let aim = format!("{WALKER_JS}.aim({},{})", json!(reference), json!(seal));
+        let r = self.cdp("Runtime.evaluate", json!({"expression": aim})).await?;
+        known(r.clone(), reference)?;
+        let element = r["result"]["objectId"].as_str().ok_or_else(changed)?;
+        let node = self.cdp("DOM.describeNode", json!({"objectId": element})).await?["node"]["backendNodeId"].clone();
+        // A page target's main frame carries the target's id.
+        let world = self.cdp("Page.createIsolatedWorld", json!({"frameId": self.inner.target, "worldName": GUARD_WORLD})).await?;
+        // The engine refuses a node whose document has gone.
+        let there = self.cdp("DOM.resolveNode", json!({"backendNodeId": node, "executionContextId": world["executionContextId"]})).await.map_err(|_| changed())?;
+        let arm = format!("function(ref, seal, token) {{ return {WALKER_JS}.arm(this, ref, seal, token) }}");
+        let args = json!([{"value": reference}, {"value": seal}, {"value": token}]);
+        let call = json!({"objectId": there["object"]["objectId"], "functionDeclaration": arm, "arguments": args, "returnByValue": true, "userGesture": true});
+        let at = known(self.cdp("Runtime.callFunctionOn", call).await?, reference)?;
+        let (Some(x), Some(y)) = (at["x"].as_f64(), at["y"].as_f64()) else {
+            return Ok(()); // done in the page: no pointer can reach it
+        };
+        let pressed = self.press_as_agent(reference, x, y, &token).await;
+        if pressed.is_err() {
+            // A press that went elsewhere leaves the document armed, and no later press may use that.
+            let disarm = "function() { this[Symbol.for('periscope.armed')]?.arm(null) }";
+            let _ = self.cdp("Runtime.callFunctionOn", json!({"objectId": there["object"]["objectId"], "functionDeclaration": disarm})).await;
+        }
+        pressed
+    }
+
+    /// One press and release of the engine's own mouse, marked as an agent's (js/guard.js).
+    async fn press_as_agent(&self, reference: &str, x: f64, y: f64, token: &str) -> Result<()> {
+        let mut said = self.events_of_browser();
+        let press = async {
+            for (kind, buttons) in [("mousePressed", 1), ("mouseReleased", 0)] {
+                // The person's held modifiers stay out of it. Tilt and twist mark the press.
+                let params = json!({"type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": 1, "pointerType": "mouse", "tiltX": -47, "tiltY": 43, "twist": 271});
+                self.cdp("Input.dispatchMouseEvent", params).await?;
+            }
+            Ok::<(), Error>(())
+        };
+        // The guard says what it did with the press: let it through, or held it. That is read while the press is sent:
+        // the page's handlers run in between, and what they raise can push the report out of the channel pages share.
+        let held = format!("held {token}");
+        let through = async {
+            loop {
+                match said.recv().await {
+                    Ok(e) if e.method == "Runtime.bindingCalled" && self.is_session(e.session_id.as_deref()) && e.params["name"] == CLICKED => {
+                        if e.params["payload"] == token {
+                            return Some(true);
+                        }
+                        if e.params["payload"] == held.as_str() {
+                            return Some(false);
+                        }
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        };
+        tokio::pin!(press, through);
+        // The report and the engine's answers travel apart, so either may come first. The press is always seen to its
+        // end; how that ends does not say what the page got, so only the report does.
+        let through = tokio::select! {
+            biased;
+            said = &mut through => {
+                let _ = press.await;
+                said
+            }
+            _ = &mut press => tokio::time::timeout(REPORT_WAIT, through).await.ok().flatten(),
+        };
+        match through {
+            Some(true) => Ok(()),
+            Some(false) => Err(Error::PageChanged(reference.to_string())),
+            None => Err(Error::ClickUnconfirmed(reference.to_string())),
+        }
+    }
+
+    /// Replaces the field's content with `text`.
+    pub async fn type_sealed(&self, reference: &str, seal: &Seal, text: &str) -> Result<()> {
+        self.act(reference, seal, "type", text).await
+    }
+
+    pub async fn select_sealed(&self, reference: &str, seal: &Seal, value: &str) -> Result<()> {
+        self.act(reference, seal, "select", value).await
+    }
+
+    async fn act(&self, reference: &str, seal: &Seal, kind: &str, value: &str) -> Result<()> {
+        let layout = self.use_layout().await?;
+        self.walker("act", &[json!(reference), json!(seal), json!(kind), json!(value), json!(layout)]).await.map(|_| ())
     }
 
     /// `form.requestSubmit()` on the form of (or the element itself, if it is) a form.
@@ -1063,12 +1260,23 @@ fn script_result(r: Value) -> Result<Value> {
     Ok(r["result"].get("value").cloned().unwrap_or(Value::Null))
 }
 
+/// `script_result`, with the script's own error codes read.
+fn known(r: Value, reference: &str) -> Result<Value> {
+    match script_result(r) {
+        Err(Error::Script(m)) => Err(known_script_error(&m, reference)),
+        other => other,
+    }
+}
+
 const SCRIPT_FAILED: &str = "the page script failed";
 
 /// Reduces script exception text to the codes our own script throws. Anything else may be page-authored.
 fn known_script_error(msg: &str, requested_ref: &str) -> Error {
     if msg.contains("ELEMENT_NOT_FOUND") {
         return Error::ElementNotFound(requested_ref.to_string());
+    }
+    if msg.contains("PAGE_CHANGED") {
+        return Error::PageChanged(requested_ref.to_string());
     }
     if msg.contains("NO_FOCUSED_FIELD") {
         return Error::Script("NO_FOCUSED_FIELD".to_string());

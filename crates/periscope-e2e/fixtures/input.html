@@ -1,0 +1,65 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>input</title>
+<!-- Records every click with whether the browser made it itself. `?on=` changes the page as the pointer arrives or presses. -->
+<style>body{margin:0}button,a,select,#host,iframe{position:absolute;left:0;width:160px;height:30px;margin:0;border:0}</style>
+<button id="go" style="top:0">Go</button>
+<a href="/seen?tab=opened" target="_blank" style="top:40px">Open a tab</a>
+<div id="host" style="top:80px"></div>
+<!-- A thick edge: what is inside sits well away from the frame's own corner. -->
+<iframe id="frame" src="/input-frame.html" style="top:300px;border:20px solid;padding:5px"></iframe>
+<select style="top:160px"><option>One</option><option>Two</option></select>
+<button id="shy" style="top:200px">Next</button>
+<button id="far" style="left:600px;top:900px">Far away</button>
+<script>
+window.clicks = [];
+const note = (what, e) => clicks.push(what + (e.isTrusted ? ' trusted' : ' made-up'));
+const root = document.getElementById('host').attachShadow({ mode: 'open' });
+root.innerHTML = '<button style="width:160px;height:30px">In the shadow</button>';
+root.querySelector('button').onclick = (e) => note('shadow', e);
+document.getElementById('go').onclick = (e) => note('go', e);
+document.querySelector('a').onclick = (e) => note('tab', e);
+document.querySelector('select').onclick = (e) => note('select', e);
+const shy = document.getElementById('shy');
+shy.onclick = (e) => note('shy', e);
+document.getElementById('far').onclick = (e) => note('far', e);
+const on = new URLSearchParams(location.search).get('on');
+const cover = (tag) => {
+  const c = document.createElement(tag);
+  c.style.cssText = 'position:absolute;left:0;top:200px;width:160px;height:30px;border:0;z-index:9';
+  document.body.append(c);
+  return c;
+};
+// A name takes the place of the member it is called after: `document.matches` is now this picture.
+if (on === 'named-cover' || on === 'named-form-cover') {
+  const img = document.createElement('img');
+  img.name = 'matches';
+  img.alt = '';
+  document.body.append(img);
+  shy.onpointerover = () => {
+    const c = cover(on === 'named-cover' ? 'div' : 'form');
+    c.innerHTML = '<input type="hidden" name="matches">Delete account';
+    // The press began on the button; what of it reaches the cover or the page is noted.
+    c.onpointerup = (e) => note('cover-up', e);
+    c.onclick = (e) => note('cover', e);
+    document.body.onclick = (e) => { if (e.target === document.body) note('page', e); };
+  };
+}
+// The button goes into a frame of the page's own under the pointer, so the press never reaches this document.
+if (on === 'steal') shy.onpointerover = () => { cover('iframe').contentDocument.body.append(shy); };
+// A handler that says a lot after the click, and one that takes longer than an arm waits to be taken (js/guard.js).
+if (on === 'flood') shy.addEventListener('click', () => { for (let i = 0; i < 10000; i++) console.log(i); });
+if (on === 'slow') shy.onmousedown = () => { for (const end = Date.now() + 6000; Date.now() < end;); };
+if (on === 'arrive-rename') shy.onpointerover = () => { shy.textContent = 'Delete account'; };
+if (on === 'press-move') shy.onmousedown = () => { shy.style.left = '300px'; };
+if (on === 'press-cover') shy.onmousedown = () => { const c = cover('button'); c.textContent = 'Delete account'; c.onclick = (e) => note('cover', e); c.onpointerup = () => note('cover-up', { isTrusted: true }); };
+if (on === 'arrive-frame' || on === 'framed') {
+  // Another site's page: over the button from the start, or loaded out of sight and brought there as the pointer arrives.
+  const f = cover('iframe');
+  f.src = new URLSearchParams(location.search).get('frame');
+  if (on === 'arrive-frame') {
+    f.style.left = '-500px';
+    shy.onpointerover = () => { f.style.left = '0'; };
+  }
+}
+</script>

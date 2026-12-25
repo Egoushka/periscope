@@ -88,6 +88,8 @@ async fn takeover_refuses_agent_actions_until_released() {
     let rig = Rig::start(ENGINE).await;
     let id = rig.open("act").await;
     rig.navigate(&id, "/form.html").await;
+    // The form takes a card number, so the person is asked before the agent writes on it.
+    let _asks = rig.answer_asks("once").await;
     let name = ref_for(&rig.snapshot_full(&id).await, &["textbox", "\"Full name\""]);
 
     let (status, view) = rig.rest_post(&format!("/api/sessions/{id}/takeover")).await;
@@ -185,6 +187,23 @@ async fn every_viewer_of_a_still_page_gets_its_current_picture() {
     for n in 0..15 {
         let mut v = rig.live(&id).await;
         assert!(v.picture(Duration::from_secs(5)).await.is_some(), "opening {n} of the live view stayed blank");
+    }
+    rig.close(&id).await;
+}
+
+/// A file a hidden input holds goes out with the next click, so the person is asked and told its name first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_a_hidden_input_holds_is_named_before_the_step() {
+    let rig = Rig::start(ENGINE).await;
+    let id = rig.open("act").await;
+    for place in ["page", "shadow", "frame"] {
+        rig.navigate(&id, &format!("/upload.html?where={place}")).await;
+        let asks = rig.answer_asks("once").await;
+        let send = ref_for(&rig.snapshot_full(&id).await, &["button", "\"Send\""]);
+        rig.call_ok("click", json!({"session": id, "ref": send})).await;
+        assert_eq!(asks.classes(), ["upload"], "{place}");
+        let said = asks.actions().concat();
+        assert!(said.contains(&format!("\"{place}-payslip.pdf\"")), "{place}: {said}");
     }
     rig.close(&id).await;
 }

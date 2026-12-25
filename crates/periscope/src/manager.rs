@@ -89,6 +89,8 @@ pub enum ManagerError {
     #[error("{0}")]
     Profile(String),
     #[error("{0}")]
+    Storage(String),
+    #[error("{0}")]
     Request(#[from] RequestError),
     #[error("input is accepted only while the person drives this session")]
     NotDriving,
@@ -135,6 +137,9 @@ pub struct OpenRequest {
 }
 
 /// The caller of a manager method: whose data it may reach, and with which tier.
+/// derive: a page that answers does so in milliseconds; one stuck in script never does, and the person is waiting.
+const STOP_URL_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Who {
     pub person: String,
@@ -243,7 +248,15 @@ struct Session {
 
 impl Session {
     fn seen_by(&self, who: &Who) -> bool {
-        self.person == who.person && (who.tier == Caller::Owner || self.owner_tier == Caller::Agent)
+        // An agent's token sees no session of the person's, and a reader none that acts.
+        let may = match who.tier {
+            Caller::Owner => true,
+            Caller::Act => self.owner_tier != Caller::Owner,
+            Caller::Agent => self.owner_tier == Caller::Agent,
+            // The routes turn a device into its person before asking; anything else that comes with one sees nothing.
+            Caller::Device => false,
+        };
+        self.person == who.person && may
     }
 
     /// The caller identity this session was opened with, for work the control plane does on its behalf.
@@ -263,6 +276,15 @@ impl Drop for ViewerGuard {
     }
 }
 
+/// What a stop did.
+#[derive(Debug, serde::Serialize)]
+pub struct Stopped {
+    pub stopped: bool,
+    pub since: u64,
+    pub taken: usize,
+    pub closed: usize,
+}
+
 pub struct Manager {
     registry: Arc<Registry>,
     connector: Arc<dyn Connector>,
@@ -273,6 +295,8 @@ pub struct Manager {
     /// The last answer of the engine probe and when it began, so callers that waited for one probe share it.
     probed: Mutex<Option<(std::time::Instant, HashMap<Engine, String>)>>,
     notify_url: Option<String>,
+    approvals: crate::approvals::Approvals,
+    script_slots: crate::script::Slots,
     public_url: Option<String>,
     sessions: Mutex<HashMap<String, Session>>,
     /// Per session: the page URL the running token total belongs to, and the total.
@@ -296,6 +320,7 @@ pub struct Manager {
     continuations: std::sync::Mutex<HashMap<String, Continuation>>,
     /// People an admin has switched off: no new session for them, checked under the same lock that closes theirs.
     barred: std::sync::Mutex<std::collections::HashSet<String>>,
+    stops: crate::stop::Stops,
 }
 
 /// A request paused for a person: only this descriptor resumes under its token.
@@ -559,6 +584,7 @@ impl Manager {
             connector,
             profiles,
             costs: Mutex::new(costs),
+            stops: crate::stop::Stops::new(data_dir.clone()),
             data_dir,
             guard,
             kernel,
@@ -570,6 +596,8 @@ impl Manager {
             continuations: Default::default(),
             probed: Default::default(),
             notify_url: None,
+            approvals: Default::default(),
+            script_slots: Default::default(),
             public_url: None,
             sessions: Mutex::new(HashMap::new()),
             tokens: Default::default(),
@@ -682,7 +710,7 @@ impl Manager {
     /// Builds the per-request scope of a session: exported cookie jar, policy, domain lists and
     /// per-person credential references. Requires the session to belong to the caller and the
     /// agent to be driving; `block_url` additionally checks withholding for that target.
-    async fn session_scope(
+    pub(crate) async fn session_scope(
         &self,
         who: &Who,
         id: &str,
@@ -731,6 +759,9 @@ impl Manager {
             .with_policy(policy)
             .with_cookies(cookies);
         scope.credentials = credentials;
+        // An approval for a write is for the address the agent named.
+        scope.writes_stay_on_origin = true;
+        scope.refuse_write_redirect = Some(|url| crate::risk::sensitive_address(url).is_some());
         Ok((page, scope, engine, render_lock))
     }
 
@@ -1482,6 +1513,7 @@ impl Manager {
     }
 
     async fn close_inner(&self, sessions: &mut HashMap<String, Session>, id: &str, why: &str) {
+        self.approvals.forget_session(id);
         if let Some(mut s) = sessions.remove(id) {
             s.handoff.close();
             s.audit.record("control-plane", "close", why, "ok");
@@ -1503,6 +1535,72 @@ impl Manager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|_, c| c.session != id);
+    }
+
+    pub fn stops(&self) -> &crate::stop::Stops {
+        &self.stops
+    }
+
+    /// Ends every agent's hold on this person's sessions. The ones an agent was driving become the person's, or close
+    /// when the engine gives them nothing to drive; the ones the person drives stay as they are. No agent gets back
+    /// in until `release_agents`.
+    pub async fn stop_agents(&self, person: &str, actor: &str) -> Result<Stopped, ManagerError> {
+        // The latch first: nothing new gets in while the sessions are gone through.
+        let remembered = self.stops.stop(person);
+        self.approvals.stop(person);
+        let (mut pages, mut closing) = (Vec::new(), Vec::new());
+        {
+            let mut sessions = self.sessions.lock().await;
+            for s in sessions.values_mut().filter(|s| s.person == person) {
+                let state = s.handoff.state();
+                if !(state == State::Agent || (state == State::NeedsYou && !s.handoff.taken_over())) {
+                    continue;
+                }
+                s.handoff.stop();
+                if !s.engine.can_host_input() {
+                    closing.push(s.id.clone());
+                    continue;
+                }
+                // Read below, without the lock: a page stuck in its own script must not hold back the stop.
+                s.url_at_handoff = String::new();
+                s.unasked = true;
+                s.done_when = None;
+                s.last_activity = util::unix_now();
+                // The page is the person's now, as after a take-over. The agent learns nothing of a file from here on.
+                s.page.hold_downloads(false).await;
+                s.audit.record(actor, "agents_stopped", "the person stopped all agents", "ok");
+                let _ = s.events.send(json!({"type": "state", "state": s.handoff.state()}));
+                pages.push((s.id.clone(), s.page.clone()));
+            }
+        }
+        let (taken, closed) = (pages.len(), closing.len());
+        let addresses = futures_util::future::join_all(pages.iter().map(|(id, page)| async move {
+            (id, tokio::time::timeout(STOP_URL_WITHIN, page.url()).await.ok().and_then(Result::ok))
+        }))
+        .await;
+        let mut sessions = self.sessions.lock().await;
+        for (id, url) in addresses {
+            if let (Some(s), Some(url)) = (sessions.get_mut(id), url)
+                && s.handoff.state() == State::Human
+            {
+                s.url_at_handoff = url;
+            }
+        }
+        for id in &closing {
+            self.close_inner(&mut sessions, id, "all agents were stopped").await;
+        }
+        drop(sessions);
+        self.record_admin(person, "agents_stopped", person);
+        let since = remembered.map_err(|e| {
+            ManagerError::Storage(format!("the agents are stopped now, but that could not be saved ({e}); a restart would let them back"))
+        })?;
+        Ok(Stopped { stopped: true, since, taken, closed })
+    }
+
+    pub fn release_agents(&self, person: &str) -> Result<(), ManagerError> {
+        self.stops.release(person).map_err(|e| ManagerError::Storage(format!("the agents stay stopped: {e}")))?;
+        self.record_admin(person, "agents_released", person);
+        Ok(())
     }
 
     /// The one place an admin action ends another person's sessions. Returns nothing about them.
@@ -1632,6 +1730,10 @@ impl Manager {
         {
             return Err(ManagerError::Conflict("this person is disabled".into()));
         }
+        // Looked at under the sessions lock: a stop closes the latch before it takes that lock.
+        if req.driver == Driver::Agent && self.stops.since(&req.person).is_some() {
+            return Err(ManagerError::Conflict(crate::stop::REFUSAL.into()));
+        }
         let order = match pinned_engine {
             Some(e) => {
                 if !self.registry.configured(e) {
@@ -1738,6 +1840,7 @@ impl Manager {
         let _ = handoff.ready();
         if req.driver == Driver::Human {
             let _ = handoff.takeover();
+            page.hold_downloads(false).await;
         }
         let mut audit = AuditLog::persisted(&people::data_root(&self.data_dir, &req.person), &id);
         audit.record(
@@ -1802,8 +1905,34 @@ impl Manager {
         save_profile: Option<&str>,
         actor: &str,
     ) -> Result<(), ManagerError> {
+        self.close_as(false, who, id, save_profile, actor).await
+    }
+
+    /// The close an agent asks for. Refused under the sessions lock once the person has stopped the agents, so a call
+    /// already under way does not close what has just become theirs.
+    pub async fn close_by_agent(
+        &self,
+        who: &Who,
+        id: &str,
+        save_profile: Option<&str>,
+        actor: &str,
+    ) -> Result<(), ManagerError> {
+        self.close_as(true, who, id, save_profile, actor).await
+    }
+
+    async fn close_as(
+        &self,
+        by_agent: bool,
+        who: &Who,
+        id: &str,
+        save_profile: Option<&str>,
+        actor: &str,
+    ) -> Result<(), ManagerError> {
         let mut sessions = self.sessions.lock().await;
         let s = visible_mut(&mut sessions, id, who)?;
+        if by_agent && self.stops.since(&s.person).is_some() {
+            return Err(ManagerError::Conflict(crate::stop::REFUSAL.into()));
+        }
         if let Some(name) = save_profile {
             let st = s.page.export_state().await.map_err(drv)?;
             self.profiles.scoped(&s.person).save(name, &st)?;
@@ -1841,7 +1970,7 @@ impl Manager {
 
     // ---- views ----
 
-    /// An Agent-tier reader gets the origin and redacted path, and the origin alone for a page the person
+    /// An agent gets the origin and redacted path, and the origin alone for a page the person
     /// is on or that is withheld.
     async fn view(&self, s: &Session, tier: Caller) -> SessionView {
         let url = s.page.url().await.unwrap_or_default();
@@ -1849,13 +1978,9 @@ impl Manager {
             || (s.handoff.state() == State::NeedsYou && s.handoff.taken_over());
         // A withheld page, or one the person is on, may sit at a one-use address no shape test recognises.
         let url = match tier {
-            Caller::Agent
-                if human || s.handoff.state() == State::NeedsYou || s.blocks.is_blocked(&url) =>
-            {
-                handoff::origin_only(&url)
-            }
-            Caller::Agent => handoff::origin_path(&url),
-            _ => url,
+            Caller::Owner => url,
+            _ if human || s.handoff.state() == State::NeedsYou || s.blocks.is_blocked(&url) => handoff::origin_only(&url),
+            _ => handoff::origin_path(&url),
         };
         SessionView {
             id: s.id.clone(),
@@ -1908,13 +2033,38 @@ impl Manager {
     pub async fn actions(&self, who: &Who, id: &str) -> Result<Vec<Entry>, ManagerError> {
         let sessions = self.sessions.lock().await;
         let s = visible(&sessions, id, who)?;
-        if who.tier == Caller::Agent && !s.handoff.agent_may_act() {
+        if who.tier != Caller::Owner && !s.handoff.agent_may_act() {
             return Err(ManagerError::Conflict(format!(
                 "the session is {:?}; the agent may read its log only while it drives",
                 s.handoff.state()
             )));
         }
         Ok(s.audit.entries().to_vec())
+    }
+
+    /// The questions waiting for a person, and their standing answers.
+    pub fn script_slots(&self) -> &crate::script::Slots {
+        &self.script_slots
+    }
+
+    pub fn approvals(&self) -> &crate::approvals::Approvals {
+        &self.approvals
+    }
+
+    /// Tells the operator a question is waiting: it is a no in a minute, so nobody can rely on looking by chance.
+    pub async fn notify_question(&self, id: &str, why: &str) {
+        let sessions = self.sessions.lock().await;
+        let Some(s) = sessions.get(id) else { return };
+        // One process-wide target belongs to the operator, like hand-offs.
+        if let Some(url) = self.notify_url.clone().filter(|_| s.person == people::BUILT_IN) {
+            let body = json!({
+                "session": id, "reason": format!("approval needed: {why}"),
+                "url": self.public_url.as_ref().map(|p| format!("{}/sessions/{id}", p.trim_end_matches('/'))),
+            });
+            tokio::spawn(async move {
+                let _ = reqwest::Client::new().post(url).json(&body).send().await;
+            });
+        }
     }
 
     pub async fn record(
@@ -1942,7 +2092,7 @@ impl Manager {
     pub async fn page(&self, who: &Who, id: &str) -> Result<Arc<dyn PageDriver>, ManagerError> {
         let sessions = self.sessions.lock().await;
         let s = visible(&sessions, id, who)?;
-        if who.tier == Caller::Agent && !s.handoff.agent_may_act() {
+        if who.tier != Caller::Owner && !s.handoff.agent_may_act() {
             return Err(ManagerError::Conflict(format!(
                 "the session is {:?}; the agent may read it only while it drives",
                 s.handoff.state()
@@ -2016,6 +2166,9 @@ impl Manager {
         s.unasked |= s.handoff.reason().is_none();
         s.last_activity = util::unix_now();
         s.audit.record(actor, "takeover", "person took over", "ok");
+        // The page is the person's now: their downloads do not wait, and a question about the agent's step is moot.
+        s.page.hold_downloads(false).await;
+        self.approvals.withdraw(id);
         let _ = s
             .events
             .send(json!({"type": "state", "state": s.handoff.state()}));
@@ -2096,6 +2249,10 @@ impl Manager {
         tier: Caller,
         private: bool,
     ) -> Result<(SessionView, Readback), ManagerError> {
+        // Under the sessions lock, like the open: nothing goes to an agent while they are stopped.
+        if self.stops.since(&s.person).is_some() {
+            return Err(ManagerError::Conflict("the agents are stopped; let them back before handing this to one".into()));
+        }
         // A take-over the agent did not ask for has no reason: nothing says the agent should see its result.
         let asked = s.handoff.reason().is_some();
         let reason = s.handoff.reason().unwrap_or("").to_string();
@@ -2103,6 +2260,7 @@ impl Manager {
         s.handoff
             .handback()
             .map_err(|e| ManagerError::Conflict(e.to_string()))?;
+        s.page.hold_downloads(true).await;
         let after = s.page.url().await.unwrap_or_default();
         let before = s.url_at_handoff.clone();
         let acted = std::mem::take(&mut s.acted_on);

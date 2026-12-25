@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Where the button is</title>
+<style>
+  body { margin: 0; height: 3000px }
+  button, iframe { position: absolute }
+  #pay { left: 40px; top: 60px; width: 120px; height: 30px }
+  #far { left: 40px; top: 2000px; width: 120px; height: 30px }
+  #frame { left: 200px; top: 200px; width: 300px; height: 120px; border: 10px solid; padding: 5px }
+</style>
+<!-- A field for a new password makes every step here one the person is asked about. -->
+<input type="password" autocomplete="new-password" style="position:absolute;left:400px;top:20px" aria-label="New password">
+<button id="pay">Pay now</button>
+<button id="far">Far down</button>
+<iframe id="frame" title="inner" srcdoc="<style>body{margin:0}button{position:absolute;left:20px;top:10px;width:100px;height:20px}</style><button>Inside</button>"></iframe>
+<script>
+  if (new URLSearchParams(location.search).get('on') === 'move') {
+    const pay = document.getElementById('pay');
+    setInterval(() => { pay.style.top = pay.style.top === '120px' ? '60px' : '120px'; }, 1500);
+  }
+</script>

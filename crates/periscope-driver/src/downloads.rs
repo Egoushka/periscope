@@ -38,12 +38,16 @@ pub const MAX_ALL_BYTES: u64 = 200 * 1024 * 1024;
 /// Downloads running at once over all sessions of the browser.
 pub const MAX_RUNNING: usize = 5;
 const MAX_NAME_CHARS: usize = 200;
+/// derive: longer than any address a person can judge; only its start says where the file came from.
+const MAX_URL_CHARS: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuarantinedFile {
     pub guid: String,
     /// The name the page suggested: page text, never a path.
     pub name: String,
+    /// Where the browser said it came from when it began; empty when it was never announced.
+    pub url: String,
 }
 
 /// What the downloads of all sessions of one browser take together. The browser announces a download to every client
@@ -58,6 +62,7 @@ struct Ledger {
 
 struct Running {
     name: String,
+    url: String,
     bytes: u64,
     /// Being cancelled: it takes no slot from the others.
     refused: bool,
@@ -67,6 +72,9 @@ struct Owner {
     ctx: String,
     files: Vec<QuarantinedFile>,
     kept: u64,
+    /// While set, a download that finishes waits in `held` until it is released or discarded.
+    hold: bool,
+    held: Vec<QuarantinedFile>,
 }
 
 impl Ledger {
@@ -79,16 +87,16 @@ impl Ledger {
     }
 
     /// True when the download must be cancelled.
-    fn began(&mut self, guid: &str, name: String) -> bool {
+    fn began(&mut self, guid: &str, name: String, url: String) -> bool {
         let refused = self.counted().count() >= MAX_RUNNING || self.bytes() >= self.limit;
-        self.running.insert(guid.into(), Running { name, bytes: 0, refused });
+        self.running.insert(guid.into(), Running { name, url, bytes: 0, refused });
         refused
     }
 
     /// `bytes` is what has arrived or what the server announced, whichever is more. True when it must be cancelled.
     fn grew(&mut self, guid: &str, bytes: u64) -> bool {
         if !self.running.contains_key(guid) {
-            self.began(guid, String::new());
+            self.began(guid, String::new(), String::new());
         }
         if let Some(r) = self.running.get_mut(guid) {
             r.bytes = r.bytes.max(bytes);
@@ -101,12 +109,17 @@ impl Ledger {
 
     /// Hands a finished file to the session whose folder it is in. Returns the context that has had enough.
     fn completed(&mut self, guid: &str, path: Option<&str>, bytes: u64) -> Option<String> {
-        let name = self.running.remove(guid).map(|r| r.name).unwrap_or_default();
+        let (name, url) = self.running.remove(guid).map(|r| (r.name, r.url)).unwrap_or_default();
         let path = Path::new(path?);
         let (_, o) = self.owners.iter_mut().find(|(dir, _)| path == dir.join(guid))?;
         o.kept += bytes;
-        o.files.push(QuarantinedFile { guid: guid.into(), name });
-        (o.files.len() >= MAX_FILES || o.kept >= MAX_ALL_BYTES).then(|| o.ctx.clone())
+        let file = QuarantinedFile { guid: guid.into(), name, url };
+        if o.hold {
+            o.held.push(file);
+        } else {
+            o.files.push(file);
+        }
+        (o.files.len() + o.held.len() >= MAX_FILES || o.kept >= MAX_ALL_BYTES).then(|| o.ctx.clone())
     }
 
     /// Takes one event of the browser. Returns the download to cancel and the contexts that may download no more, or
@@ -123,7 +136,8 @@ impl Ledger {
         let mut full = Vec::new();
         let refused = match (ev.method.as_str(), ev.params["state"].as_str()) {
             ("Browser.downloadWillBegin", _) => {
-                self.began(guid, ev.params["suggestedFilename"].as_str().unwrap_or("").chars().take(MAX_NAME_CHARS).collect())
+                let text = |k: &str, max: usize| ev.params[k].as_str().unwrap_or("").chars().take(max).collect::<String>();
+                self.began(guid, text("suggestedFilename", MAX_NAME_CHARS), text("url", MAX_URL_CHARS))
             }
             ("Browser.downloadProgress", Some("completed")) => {
                 full.extend(self.completed(guid, ev.params["filePath"].as_str(), bytes("receivedBytes")));
@@ -166,6 +180,34 @@ impl Quarantine {
     }
 }
 
+impl Quarantine {
+    fn owner<T>(&self, f: impl FnOnce(&mut Owner) -> T) -> Option<T> {
+        self.ledger.lock().unwrap().owners.get_mut(&self.dir).map(f)
+    }
+
+    /// Whether downloads that finish from now on wait to be released.
+    pub fn set_hold(&self, on: bool) {
+        self.owner(|o| o.hold = on);
+    }
+
+    /// The finished downloads that wait. They are in neither `files` nor anyone's hands.
+    pub fn held(&self) -> Vec<QuarantinedFile> {
+        self.owner(|o| o.held.clone()).unwrap_or_default()
+    }
+
+    /// Ends the wait of one held download: kept, it joins `files`; else it is never offered to anyone.
+    pub fn settle(&self, guid: &str, keep: bool) {
+        self.owner(|o| {
+            if let Some(i) = o.held.iter().position(|f| f.guid == guid) {
+                let file = o.held.remove(i);
+                if keep {
+                    o.files.push(file);
+                }
+            }
+        });
+    }
+}
+
 impl Drop for Quarantine {
     fn drop(&mut self) {
         self.ledger.lock().unwrap().owners.remove(&self.dir);
@@ -185,7 +227,7 @@ impl Context {
         {
             let mut l = shared.ledger.lock().unwrap();
             l.limit = limit;
-            l.owners.insert(dir.into(), Owner { ctx: ctx.clone(), files: Vec::new(), kept: 0 });
+            l.owners.insert(dir.into(), Owner { ctx: ctx.clone(), files: Vec::new(), kept: 0, hold: false, held: Vec::new() });
         }
         let made = Quarantine { ledger: shared.ledger.clone(), dir: dir.into() };
         let p = json!({"behavior": "allowAndName", "browserContextId": ctx, "downloadPath": dir, "eventsEnabled": true});
@@ -322,7 +364,7 @@ mod tests {
     use super::*;
 
     fn ledger(limit: u64) -> Ledger {
-        let owner = |ctx: &str| Owner { ctx: ctx.into(), files: Vec::new(), kept: 0 };
+        let owner = |ctx: &str| Owner { ctx: ctx.into(), files: Vec::new(), kept: 0, hold: false, held: Vec::new() };
         let owners = HashMap::from([("/q/a".into(), owner("A")), ("/q/b".into(), owner("B"))]);
         Ledger { limit, owners, ..Default::default() }
     }
@@ -330,15 +372,15 @@ mod tests {
     #[test]
     fn bytes_are_counted_over_all_sessions() {
         let mut l = ledger(100);
-        assert!(!l.began("1", "one".into()) && !l.grew("1", 60));
+        assert!(!l.began("1", "one".into(), String::new()) && !l.grew("1", 60));
         assert_eq!(l.completed("1", Some("/q/a/1"), 60), None);
         // Another session's download gets what is left, and one that is refused holds nothing back from the next.
-        assert!(!l.began("2", "two".into()) && l.grew("2", 41));
-        assert!(!l.began("3", "three".into()) && !l.grew("3", 40));
+        assert!(!l.began("2", "two".into(), String::new()) && l.grew("2", 41));
+        assert!(!l.began("3", "three".into(), String::new()) && !l.grew("3", 40));
         assert_eq!(l.completed("3", Some("/q/b/3"), 40), None);
-        assert!(l.began("4", "four".into()), "the disk share is used up");
+        assert!(l.began("4", "four".into(), String::new()), "the disk share is used up");
         l.owners.remove(Path::new("/q/a"));
-        assert!(!l.began("5", "five".into()), "an ended session gives its bytes back");
+        assert!(!l.began("5", "five".into(), String::new()), "an ended session gives its bytes back");
     }
 
     #[test]
@@ -348,6 +390,32 @@ mod tests {
         assert!(l.grew("more", 1));
         let told = l.heard(Err(broadcast::error::RecvError::Lagged(1)));
         assert_eq!(told, Some((None, vec!["A".to_string(), "B".to_string()])));
-        assert!(!l.began("next", String::new()));
+        assert!(!l.began("next", String::new(), String::new()));
+    }
+
+    #[test]
+    fn a_download_keeps_the_address_the_browser_announced_it_with() {
+        let mut l = ledger(u64::MAX);
+        let event = |method: &str, params: serde_json::Value| Ok(Event { method: method.into(), params, session_id: None });
+        l.heard(event("Browser.downloadWillBegin", json!({"guid": "1", "suggestedFilename": "a.txt", "url": "https://files.test/a"})));
+        l.heard(event("Browser.downloadProgress", json!({"guid": "1", "state": "completed", "filePath": "/q/a/1"})));
+        assert_eq!(l.owners[Path::new("/q/a")].files[0].url, "https://files.test/a");
+    }
+
+    #[test]
+    fn a_held_download_is_offered_only_once_it_is_kept() {
+        let mut l = ledger(u64::MAX);
+        l.owners.get_mut(Path::new("/q/a")).unwrap().hold = true;
+        for (guid, name) in [("1", "one"), ("2", "two")] {
+            assert!(!l.began(guid, name.into(), String::new()));
+            l.completed(guid, Some(&format!("/q/a/{guid}")), 1);
+        }
+        let a = &l.owners[Path::new("/q/a")];
+        assert!(a.files.is_empty() && a.held.len() == 2, "a held file is in no list a caller reads");
+        // Held files take their place in the limit, or an agent could fill the disk with ones nobody answered for.
+        let a = l.owners.get_mut(Path::new("/q/a")).unwrap();
+        a.files.extend((0..MAX_FILES - 3).map(|i| QuarantinedFile { guid: format!("f{i}"), name: String::new(), url: String::new() }));
+        assert!(!l.began("3", "three".into(), String::new()));
+        assert_eq!(l.completed("3", Some("/q/a/3"), 1), Some("A".into()));
     }
 }

@@ -43,6 +43,34 @@ pub struct Node {
     pub redacted: bool,
     /// True when a redacted field holds a value; never the value or its length.
     pub filled: bool,
+    /// What this element was when the snapshot was taken, for [`crate::Page::click_sealed`] and its like. Not shown.
+    #[serde(skip_serializing)]
+    pub seal: Seal,
+}
+
+/// Where an element lies in the picture of the page: CSS pixels of the visible area, which `view_width` by
+/// `view_height` of them fill. For a person's screen only: the page can make it say anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ElementBox {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub view_width: i32,
+    pub view_height: i32,
+}
+
+/// The document, identity and target of one element as the walker read them. Opaque: an act gives it back and is
+/// refused if any of them differs. It holds addresses of the page, so `Debug` does not print it.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Seal(pub String);
+
+impl std::fmt::Debug for Seal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Seal(..)")
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -48,6 +48,12 @@ Cause: the route is owner-only (the live view, take over, hand back, profiles) a
 
 Fix: use the owner token or sign in to the UI.
 
+## 403 "this token is for /mcp only"
+
+Cause: the act token was sent to `/api`.
+
+Fix: it works on `/mcp` only. The person uses the web UI; scripts that need REST use the owner token, which no agent may hold.
+
 ## 403 "tokens are managed from a browser sign-in, not with a token"
 
 Cause: `/api/tokens` calls need a cookie or proxy sign-in. A bearer token, owner or agent, is refused.
@@ -58,13 +64,13 @@ Fix: sign in to the UI and manage agent tokens on the Tokens page.
 
 Cause: you opened an `act` session with the agent token.
 
-Fix: open it with `policy` `read`, or use the owner token. The agent token also gets "this token may not use profiles" when `profile` is set.
+Fix: open it with `policy` `read`, or give the agent the act token (`PERISCOPE_ACT_TOKEN`). The agent token also gets "this token may not use profiles" when `profile` is set.
 
 ## "this session has policy read: it cannot type, select or submit"
 
 Cause: the session was opened with `policy` `read`.
 
-Fix: open an `act` session, with the owner token, if the write is intended.
+Fix: open an `act` session, with the act token, if the write is intended.
 
 ## "Refused: ..." followed by "Call handoff(reason)"
 

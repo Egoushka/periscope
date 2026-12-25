@@ -164,7 +164,7 @@ fn segment_is_opaque(seg: &str) -> bool {
 }
 
 /// Percent-decoding repeated until nothing changes, so a doubly encoded token is judged as what it is.
-fn percent_decode(seg: &str) -> String {
+pub fn percent_decode(seg: &str) -> String {
     let mut cur = seg.to_string();
     loop {
         let b = cur.as_bytes();

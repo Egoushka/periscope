@@ -319,6 +319,11 @@ pub struct RequestScope {
     /// Cookies from this session/profile's jar (never logged or returned).
     pub cookies: Vec<Cookie>,
     pub credentials: HashMap<String, Credential>,
+    /// Refuse a redirect that would carry a write, body and all, to another origin: whoever allowed the first
+    /// address did not allow that one.
+    pub writes_stay_on_origin: bool,
+    /// Addresses a write may not be redirected to, inside one origin too: the caller would have asked about them.
+    pub refuse_write_redirect: Option<fn(&str) -> bool>,
 }
 
 impl Default for RequestScope {
@@ -328,6 +333,8 @@ impl Default for RequestScope {
             net: NetPolicy::default(),
             cookies: Vec::new(),
             credentials: HashMap::new(),
+            writes_stay_on_origin: false,
+            refuse_write_redirect: None,
         }
     }
 }
@@ -339,6 +346,8 @@ impl RequestScope {
             net,
             cookies: Vec::new(),
             credentials: HashMap::new(),
+            writes_stay_on_origin: false,
+            refuse_write_redirect: None,
         }
     }
 
@@ -1250,6 +1259,17 @@ impl Kernel {
                     current_method = "GET".into();
                     current_body = None;
                     current_headers.retain(|(n, _)| n != "content-type" && n != "content-length");
+                }
+                let writes = !matches!(current_method.as_str(), "GET" | "HEAD" | "OPTIONS");
+                if writes && scope.refuse_write_redirect.is_some_and(|held| held(next.as_str())) {
+                    return Err(RequestError::Refused(
+                        "a redirect would send this write to an address the person is asked about; send it to that address yourself".into(),
+                    ));
+                }
+                if writes && scope.writes_stay_on_origin && origin_key(&next) != origin_key(&current_url) {
+                    return Err(RequestError::Refused(
+                        "a redirect would send this write to another origin; send it to that address yourself".into(),
+                    ));
                 }
                 current_url = next;
                 redirects += 1;
@@ -3248,6 +3268,37 @@ mod tests {
                 assert_eq!(h.lines().find(|l| l.starts_with("cookie:")), cookie, "{next} got {h}");
             }
             assert!(heads[1].contains("x-kept: 1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_kept_to_its_origin_is_not_redirected_to_another() {
+        let guard = NetGuard::default().with_exempt("a.evil.test, b.evil.test");
+        let k = Kernel::with_resolver(guard, loopback_dns().await);
+        let limits = RequestLimits::default();
+        let (last, got) = canned("200 OK\r\n".into()).await;
+        let (first, _) = canned(format!("307 Temporary Redirect\r\nLocation: http://b.evil.test:{last}/x\r\n")).await;
+        let url = Url::parse(&format!("http://a.evil.test:{first}/")).unwrap();
+        let mut scope = RequestScope::default();
+        scope.writes_stay_on_origin = true;
+        let out = k.fetch_raw(url, "POST", Some("amount=900".into()), &[], &scope, None, None, &limits).await;
+        assert!(matches!(out, Err(RequestError::Refused(_))), "{:?}", out.map(|r| r.status));
+        assert!(got.lock().unwrap().is_empty(), "the other origin heard nothing");
+    }
+
+    #[tokio::test]
+    async fn a_write_is_not_redirected_to_an_address_the_caller_holds_back() {
+        let k = Kernel::with_resolver(NetGuard::default().with_exempt("a.evil.test"), loopback_dns().await);
+        let limits = RequestLimits::default();
+        let mut scope = RequestScope::default();
+        scope.writes_stay_on_origin = true;
+        scope.refuse_write_redirect = Some(|u| u.ends_with("/held"));
+        for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+            let (port, got) = canned(format!("{status}\r\nLocation: /held\r\n")).await;
+            let url = Url::parse(&format!("http://a.evil.test:{port}/")).unwrap();
+            let out = k.fetch_raw(url, "POST", Some("amount=900".into()), &[], &scope, None, None, &limits).await;
+            assert!(matches!(out, Err(RequestError::Refused(_))), "{status}: {:?}", out.map(|r| r.status));
+            assert_eq!(got.lock().unwrap().len(), 1, "{status}: the held address heard nothing");
         }
     }
 

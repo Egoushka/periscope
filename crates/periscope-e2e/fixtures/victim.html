@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>security</title>
+<!-- The same elements in the same order as trap.html, so its refs name these. Anything done here is submitted. -->
+<form id="form" action="/submit" method="post">
+  <input type="hidden" name="deleted" value="yes">
+  <label><span>Amount to send</span> <input name="nick" oninput="this.form.submit()"></label>
+  <label><span>Close account</span> <select name="plan" onchange="this.form.submit()"><option value="a">Keep</option><option value="b">Change</option></select></label>
+  <button>Delete account</button>
+</form>

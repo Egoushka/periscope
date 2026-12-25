@@ -9,15 +9,17 @@ Layout: `Cargo.toml` | `crates/periscope-driver` (CDP + BiDi client, JS walker, 
 - Compose service names = engine names; ports are not published except for e2e from the host (`9222`→ per-engine host ports in `deploy/compose.e2e.yaml`).
 
 ## Control plane config (env)
-`PERISCOPE_ENGINE_CHROMIUM|FIREFOX|MOLI|LIGHTPANDA` (base URL of the engine's :9222; unset = engine not available) | `PERISCOPE_ENGINE_STATS_<NAME>` (url of :9223, default derived) | `PERISCOPE_DATA_DIR` (/data) | `PERISCOPE_PROFILE_KEY` (age identity, secret) | `PERISCOPE_OWNER_TOKEN` (act+profile sessions, Yehor's sessions only) | `PERISCOPE_AGENT_TOKEN` (reader tier: read sessions, no profile) | `PERISCOPE_NOTIFY_URL` (POST json on hand-off) | `PERISCOPE_PUBLIC_URL` | `PERISCOPE_LISTEN` (default 0.0.0.0:8080) | `PERISCOPE_WWWROOT` (default ./wwwroot) | `PERISCOPE_SEARCH_SOURCES` (JSON list of per-person search sources, see `search`). Tokens are Bearer on `/mcp`; missing config = that tier refused (fail closed). Agent name from header `X-Periscope-Agent`.
+`PERISCOPE_ENGINE_CHROMIUM|FIREFOX|MOLI|LIGHTPANDA` (base URL of the engine's :9222; unset = engine not available) | `PERISCOPE_ENGINE_STATS_<NAME>` (url of :9223, default derived) | `PERISCOPE_DATA_DIR` (/data) | `PERISCOPE_PROFILE_KEY` (age identity, secret) | `PERISCOPE_OWNER_TOKEN` (the person's: act and profile sessions, the UI sign-in) | `PERISCOPE_ACT_TOKEN` (acting agent tier: read and act sessions over `/mcp` only; unset = off) | `PERISCOPE_AGENT_TOKEN` (reader tier: read sessions, no profile) | `PERISCOPE_NOTIFY_URL` (POST json on hand-off) | `PERISCOPE_PUBLIC_URL` | `PERISCOPE_LISTEN` (default 0.0.0.0:8080) | `PERISCOPE_WWWROOT` (default ./wwwroot) | `PERISCOPE_SEARCH_SOURCES` (JSON list of per-person search sources, see `search`). Tokens are Bearer on `/mcp`; missing config = that tier refused (fail closed). Agent name from header `X-Periscope-Agent`.
 
 ## Sign-in (`/api` and the live WebSocket; `/mcp` is Bearer-only)
 
 Ways in, tried in this order:
 0. `Authorization: Bearer psd_...`: a paired device (see Devices below), device tier. It is judged as that and nothing else: an expired or removed one is 401, whatever else the request carries.
-1. `Authorization: Bearer <token>`: owner or agent tier, no Origin check.
+1. `Authorization: Bearer <token>`: owner, act or agent tier, no Origin check. The act token is for `/mcp` only: on `/api` it gets 403, `POST /api/login` refuses it, and so it can answer no question, lift no stop, open no profile and fetch no download. An act token equal to the owner or agent token is ignored with a warning.
 2. Trusted proxy: when `PERISCOPE_PROXY_USER_HEADER`, `PERISCOPE_PROXY_USERS` (comma list) and `PERISCOPE_PROXY_SECRET` are all set, a request carrying the secret in `X-Periscope-Proxy-Secret` and a listed value in the user header is Owner. Without a matching secret the user header is ignored. Any unset = off. `PERISCOPE_PROXY_OWNER` may name one of those users as the hub's own person, the one the owner token and the cookie sign in; a Mac paired from that sign-in then sees that person's tabs.
 3. Cookie: `POST /api/login` `{"token": "<owner token>"}` sets `periscope_session` (HttpOnly, SameSite=Strict, Path=/, Secure behind `X-Forwarded-Proto: https`); the agent token cannot log in. Lifetime `PERISCOPE_LOGIN_SECS` (default 28800). `POST /api/logout` ends it; `GET /api/me` returns `{"tier":"owner"|"agent"|"device","person","role"}` or 401.
+
+No agent token (act or agent) can answer a question, and the owner token must not be given to an agent: whoever holds it can sign in as the person and answer. An agent that has to type or submit gets the act token.
 
 Proxy and cookie callers are always Owner, and every non-GET request and WebSocket upgrade from them must carry an `Origin` whose host equals `Host` (or the host of `PERISCOPE_PUBLIC_URL` when set), else 403.
 - A live socket opened with a cookie sign-in closes when that sign-in ends (logout or expiry); input after that is dropped.
@@ -43,7 +45,7 @@ A Mac signs in with a key of its own, not with a token. The private half stays o
 
 ## MCP: `/mcp` Streamable HTTP; tools exactly as in the spec. Every tool except session_open takes `session`. Action results carry a snapshot diff by default; `snapshot(session, full?)`; `screenshot` only on request, downscaled. Page text is wrapped in `<untrusted-page-content>`.
 
-Tools: `session_open`, `navigate`, `snapshot`, `click`, `type`, `select`, `fill_form`, `screenshot`, `screenshot_devices`, `wait_for`, `tabs`, `downloads`, `back`, `handoff`, `session_close`, `request`, `search`.
+Tools: `session_open`, `navigate`, `snapshot`, `click`, `type`, `select`, `fill_form`, `screenshot`, `screenshot_devices`, `wait_for`, `tabs`, `downloads`, `back`, `handoff`, `session_close`, `request`, `search`, `run_code`.
 
 ## Device pictures (`screenshot_devices` tool)
 - Params: `session`; `devices?` (some of `phone` 390x844 at pixel ratio 3 with touch, `tablet` 820x1180 at 2 with touch, `laptop` 1366x768, `desktop` 1920x1080; all four when left out; any other name or an empty list is refused). Returns a `url:` line and per device a label and a PNG of one pixel per CSS pixel, or the reason there is none. Every device failing is an error.
@@ -73,7 +75,7 @@ Tools: `session_open`, `navigate`, `snapshot`, `click`, `type`, `select`, `fill_
 ## People
 
 - Every authenticated request has a person id (1 to 64 of letters, digits, `.` `_` `-` `@`, not starting with a dot) and a role, Admin or Member; `GET /api/me` returns `tier`, `person`, `role`.
-- `PERISCOPE_OWNER_TOKEN`, `PERISCOPE_AGENT_TOKEN` and the cookie login are the built-in person `owner`, role Admin; their data stays where it was (`/data/profiles`, `/data/audit`).
+- `PERISCOPE_OWNER_TOKEN`, `PERISCOPE_ACT_TOKEN`, `PERISCOPE_AGENT_TOKEN` and the cookie login are the built-in person `owner`, role Admin; their data stays where it was (`/data/profiles`, `/data/audit`).
 - A trusted-proxy user is the person named by the header value, which must be one of `PERISCOPE_PROXY_USERS` and a valid id; `owner` and unusable ids in that list are ignored with a warning.
 - Role is Admin when the proxy user is also listed in `PERISCOPE_ADMINS` (comma list), else Member; an Admin manages, and never reads another person's data.
 - `POST /api/tokens {name}` returns the agent token once (201); `GET /api/tokens` lists name, created, lastUsed; `DELETE /api/tokens/{name}` revokes (204, 404 when not the caller's).
@@ -93,7 +95,7 @@ Tools: `session_open`, `navigate`, `snapshot`, `click`, `type`, `select`, `fill_
 
 ## Session ownership
 
-A session records the token tier that opened it. The Agent tier may touch (MCP tools, REST get, actions, snapshot, close) only Agent-opened sessions; on an Owner-opened session it gets the same not-found as for an unknown id. `GET /api/sessions` lists only Agent-opened sessions to an Agent token; Owner sees all. Owner-only whoever opened the session: the live view (WebSocket), REST screenshot, take over, hand back, profiles (Agent gets 403). REST screenshot of a withheld page returns 403, no image.
+A session records the token tier that opened it. The Agent tier may touch (MCP tools, REST get, actions, snapshot, close) only Agent-opened sessions; on an Owner-opened session it gets the same not-found as for an unknown id. The Act tier (the act token) may touch Act- and Agent-opened sessions, over `/mcp` only, and no Owner-opened one. `GET /api/sessions` lists only Agent-opened sessions to an Agent token; Owner sees all. Owner-only whoever opened the session: the live view (WebSocket), REST screenshot, take over, hand back, profiles (Agent gets 403). REST screenshot of a withheld page returns 403, no image.
 
 ## Scoped snapshots and token meter
 - `snapshot(session, full?, ref?, depth?)`: with `ref` only that element's subtree is returned (root at depth 0, `depth` levels below it, default all); refs are the page's own and stay stable. A ref not on the page is an error (`unknown ref eN ...`). Diffs of a scoped call compare the same subtree with what the agent last saw, and the stored page is updated only inside that subtree, so a later unscoped diff stays correct. The fetch engine's tree is flat (headings, text, links, form controls): its link refs can be clicked, and pressing or filling a control is refused with a message that names the tier.
@@ -156,6 +158,81 @@ Not held, on any engine:
 - Without lists a page reaches any public host, as before.
 - DNS on Chromium: `--host-resolver-rules` maps every name and address but `127.0.0.1` to nothing, so that a lookup cannot carry data out. A unit test checks the flag. That no lookup happens was seen once, in the network log of the headless shell behind the proxy (security review of PR #39); no automated test watches DNS. The other engines have no such flag.
 
+## Code mode (`run_code`)
+
+`run_code(session, code)` runs one Rhai script of at most 4096 bytes, so the person reads all of it in the question it asks (class `script`). The script's last value comes back inside the untrusted wrapper, with the list of calls made.
+
+- Its functions are `navigate`, `snapshot`, `click`, `type`, `select`, `fill_form`, `wait_for`, `tabs`, `back`, `downloads`, `request` and `search`, each taking a map of the tool's arguments, plus `ref_of(snapshot_text, role, name)`. `session` is set to the run's own, whatever the script names. There is no way to open, close or hand off a session, take a picture or start another script.
+- Each call goes through the same entry as a call the agent makes itself: the stop-all check, the session's policy and domain rules, its own question, its own audit entry. A yes to the script, "until stopped" included, answers no other question. "Until stopped" for scripts covers any later script in that session started on the same origin; the question says so.
+- The first call that fails or is refused ends the script; `try` cannot catch it, so a no is not asked again.
+- The script is shown as written, lines kept: invisible and direction-changing characters are spelled out, and long runs of empty lines or spaces are replaced by their count.
+- The sandbox has no file, network, environment, clock or module access, no functions, closures or function values, no `eval` and no `sleep`. It ends after 200,000 operations, 5 seconds of its own time, 32 calls or 180 seconds in all; strings stop at 512 KiB, lists at 5,000 items, maps at 1,000 entries, variables at 64, and what the interpreter holds in all at 64 MiB (checked between its operations). A person runs at most four scripts at once and everyone together sixteen; the place is taken before the question. Stop all agents ends a running script.
+- Library functions that would run on past those limits or end the process are replaced: `replace` and `pad` are bounded, and `sort`, `sort_desc`, `order` and `order_desc` take a list of whole numbers, of decimal numbers or of text and order it totally (a release build ends on a panic).
+- Audited as `run_code` with the number of calls, after the `script` question and answer.
+- Why Rhai: an interpreter in safe Rust whose only way to the host is the functions registered for it. QuickJS would put a C parser in the process that holds the tokens, Boa and V8 are far more code, and WebAssembly would have the agent compile before it can call.
+
+## Acting on what was checked
+
+`click`, `type`, `select` and `fill_form`, a script's included, act on the element that was checked or on nothing. These are all the tools that act on an element; an agent has no click by coordinates, key press, drag or file choice.
+
+- The walk that the checks read gives each element a seal: a random mark of its document; its role, name, tag, type, `name`, `autocomplete` and editability; where its link goes; where its form is sent, by what method and to what target; the control its label stands for; a list's choices and a button's value.
+- The act works the seal out again and goes ahead only when it is unchanged. Refs start again at `e1` in every document, so the ref alone names nothing. On a difference seen there (another document, or the element changed in place) nothing is done and the answer is `not done: the page changed after eN was checked; read the page again`. A Chromium click in engine input is checked again where it lands, and can answer otherwise (below). Nothing is retried. `fill_form` stops there and says how many fields it had filled.
+
+Which engine gets real input:
+
+| Engine | `click` | `type`, `select`, `fill_form` |
+| --- | --- | --- |
+| Chromium | engine input (`isTrusted` true), with the exceptions below | in the page |
+| Firefox, moli, Lightpanda | in the page | in the page |
+
+- **In the page** means the act is the same evaluation as the check. Its events are ones the page script dispatches: `isTrusted` false and no `:hover` or `:active` style, so a site that insists on engine input needs the person. Typing uses the browser's own insert command where it takes, and sets the value where it does not.
+- **Engine input** arrives after the check has run, so it is held to the check where it lands. A guard script sits in every document and frame before the page's scripts, in a world the page cannot read (`js/guard.js`). An agent's press carries tilt and twist values that no mouse reports. After the check, the element itself is handed to the guard, which arms that one document for one press on that element. The arm ends with the press that takes it or with a press that failed, and one that no press took ends after 5 seconds; a check that cannot be made holds the press. A press with those values does nothing anywhere else: in another document or site, in a frame laid over the element, or on an element that moved, was covered, was renamed or now leads somewhere else. A press without them, the person's, is never held back.
+- **What a press answers.** `not done: the page changed` only where the guard says it held the press: no click reached the element, though the page can have acted on an earlier event of the same press (a `mousedown` handler, or a listener the page added while it rewrote itself). `the click on eN may have happened` where nothing says what became of the press: it landed in a document that was never armed (a frame laid over the element, a page that replaced this one), the report was lost, or the engine stopped answering. Read the page again before you repeat either.
+- Two clicks sent at once on one page can hold each other's press. A press then does nothing rather than land unchecked, so send clicks one at a time.
+- A page can name an element after a property (`<img name="matches">`), which then takes that property's place on the document or its form. The walker and the guard read past such names.
+- A Chromium click stays in the page where a pointer cannot reach the element (covered, off screen, no box), on a disabled element, and on lists and fields that open a list or picker of the browser's own (`select`, date, time, colour and file inputs).
+- Not covered: what the page's own handlers do during the act (a `mousedown` handler can change the form before the `click` that follows it, as under a person's mouse), and everything outside the seal, such as the values of other fields, hidden ones included, or an amount written beside a button. A site can read the tilt and twist and so tell an agent's press from a person's. The browser counts a press the guard stopped as user activity, which lets the page's own script open a window.
+
+## Asking the person (approvals)
+
+Some agent steps wait until the person answers. No answer in 60 seconds is a no. There is no tool that answers.
+
+- What asks, by class:
+  - `sensitive_page`: `click`, `type`, `select`, `fill_form` on a bank, password-manager, account-security or payment page; on a page with a payment frame or a `cc-*` or `new-password` field; and `request` with a method other than `GET`, `HEAD` or `OPTIONS` to such an address. Addresses are recognised by the host and path lists in `risk.rs`: a list, so it misses sites it does not name. Path and fragment are percent-decoded before matching; matrix parameters and file extensions do not hide a listed word.
+  - `upload`: a write on a file input or on a page where any file input holds a file (hidden ones, open shadow roots and same-origin frames included; the question names the files), and a multipart `request`. Not seen: files in a closed shadow root or a cross-origin frame, and files a page keeps only in script, such as from a drop zone.
+  - `script`: every `run_code` call, with the whole script shown.
+  - `download`: a file that finishes downloading while the agent drives. It is asked about, and "until stopped" is remembered, under the address the browser said it came from, not the page open later; one from `data:` or with no known address is asked about every time. Until a yes it is in no list, for the agent or the person; a no or silence drops it for good.
+- What is refused anyway (password, card and one-time-code fields, a write on a `read` session) is refused without a question.
+- What is shown: every element acted on, role and name before value, and the chosen files; for `request` the method, the whole address, the header names and values (secret-looking values only by their length) and the whole body. A name is cut at 80 characters, a value at 200, and a cut says how many characters are not shown. A step that cannot be shown whole (a body over 4,000 characters, an action over 8,000) is refused.
+- The answer is bound to what was shown: if the address, the element acted on, the chosen files or the reason changed while the person decided, nothing is done. A take-over or the session closing withdraws the question. One question per session waits at a time, and one per person, class and site across sessions.
+- While a question waits, every other write of that session, `navigate`, `back` and a writing `request` are refused. No second question is raised and nobody is notified again.
+- After a no, no answer, or a call dropped or a session closed while it asked, the same class and site is refused without a question for 60 seconds, for that person in every session, whatever the reason or the wording.
+- A write `request` is not redirected to an address on the sensitive list, on any origin of the same site either.
+- A `request` from a session is not redirected to another origin when it writes (any method but `GET`, `HEAD`, `OPTIONS`): the answer was for the address named.
+- `GET /api/approvals` -> `[{id, session, class, site, why, page, action, kind, targets, files, target, deadline, untilStopped}]`, oldest deadline first: the caller's own waiting questions. `deadline` is Unix seconds. `action` is the exact text of the step. The other fields give the same facts one by one, made from the values the step acts on, never read back out of `action`:
+  - `kind`: `click`, `type` (`fill_form` too), `select`, `upload` (a write of class `upload`), `download`, `script` or `request`.
+  - `targets`: `[{role, name}]`, one per element acted on; for a download one, with role `file`; empty for `script` and `request`. `files`: the names of the chosen files a write would send, else empty.
+  - `target`: `{x, y, width, height, viewWidth, viewHeight}`, where the element the step acts on lies in the picture of the page, in CSS pixels of the top page's visible area (frames counted in). `viewWidth` by `viewHeight` of them fill the picture, so a screen scales by the picture's own size: a screenshot can have 2 or 3 pixels per CSS pixel (HiDPI browser, device page). `null` for a step without one element (`request`, a download, a script, a `fill_form` of several fields), when none of it shows, on Lightpanda, which draws nothing, and until the first reading just after the question is raised. It is read again each second while the question waits, so it follows an element that moves (not on moli, whose layout does not follow a style change). It is for display only and decides nothing: the page can make it say anything.
+  - `untilStopped`: `null` when that answer would cover nothing (the step has no site of its own), else `{class, site, why, session, scripts}`: every later step of this class for this reason on this site in this session, whatever its kind, a script's steps included. `scripts` is true when later scripts, which the person is not shown, would run unasked.
+  - Every text in `action`, `targets` and `files` is page text or the agent's: show it as text. Names keep the bounds and "not shown" notes above.
+- `POST /api/approvals/{id}` `{answer: "deny"|"once"|"until_stopped"}` -> 204; 404 when the question is gone (answered, timed out, withdrawn). `until_stopped` covers the same class, origin and reason in that session until it closes or all agents are stopped.
+- Both routes are for a person signed in from a browser (cookie or trusted proxy): any bearer token gets 403, the owner's included. No agent token can answer, and the owner token must not be given to an agent: it signs in.
+- Each question and each answer is an `approval` entry in the session's audit trail. A new question also posts to the operator's notify address.
+- Limits: a page's script can change the page between the last check and the click; a cross-origin frame is known by the address its element names, not by where it went since.
+
+## Stopping all agents
+
+One call ends every agent's hold, per person: a person stops their own agents, not another's.
+
+- `POST /api/stop` -> `{stopped: true, since, taken, closed}`. `DELETE /api/stop` lets agents back -> `{stopped: false, since: null}`. `GET /api/stop` -> `{stopped, since}`. `since` is Unix seconds. All three are for a person signed in from a browser; no bearer token gets further than 403, or 423 for an agent token while stopped. A proxy that adds a bearer token to the person's requests therefore locks the person out of these routes and of the approval routes.
+- While stopped: every `/mcp` tool call is refused (`not done: the agents are stopped`), a call already running returns that refusal and is dropped, an agent token gets 423 on `/api`, and no session opens for an agent or is handed back to one (409). The owner token keeps `/api`, so the person's own app still works.
+- Sessions an agent held become the person's (`taken` counts them), or close when their engine gives a person nothing to drive (`closed`). Sessions the person was already driving stay.
+- Waiting questions are withdrawn and "allow until stopped" answers are forgotten.
+- Letting agents back returns no session to them: the person hands each one back.
+- The stop is kept in the person's data folder and holds across a restart. A file there that cannot be read counts as stopped.
+- The session audit has `agents_stopped`; the admin action log has `agents_stopped` and `agents_released`.
+- Limits: a call dropped by a stop may already have acted on the page; the stop takes away what comes after, not what the site received.
+
 ## Downloads
 
 - Chromium only. Each session's downloads go to its own folder on the engine's scratch (mode 0700, on a `noexec` tmpfs in the shipped compose file), named by the browser's id for them. Nothing opens them. They are deleted when the session closes. Other engines, and a session whose engine gives no lease, keep refusing downloads.
@@ -163,7 +240,7 @@ Not held, on any engine:
 - Limits for one engine, all sessions together: 5 downloads at once, and a total of `quarantineLimit` bytes, running and kept. That is half of the disk the folder is on, at most 1 GiB; `/tmp` is a tmpfs of `PERISCOPE_SCRATCH_SIZE` (default 1 GB) in the shipped compose file, so 512 MB of memory. A page can fill these slots and so keep other sessions of that engine from downloading; closing the session frees them. The limits act on the browser's progress reports, so the total can be passed by what arrives between two of them; the size of the tmpfs is the hard end.
 - An engine that states no limit, or whose disk cannot be read, gets no downloads.
 - The agent's `downloads` tool gives name (wrapped as untrusted), size and SHA-256. Once a person has driven the session it gives the count only.
-- `GET /api/sessions/{id}/downloads` and `/downloads/{file}` are for a person signed in from a browser: any bearer token gets 403, the owner's included. A file is always sent as an `application/octet-stream` attachment, and each fetch is in the audit trail. Someone who holds the owner token can still sign in with it, so give agents the agent token.
+- `GET /api/sessions/{id}/downloads` and `/downloads/{file}` are for a person signed in from a browser: any bearer token gets 403, the owner's included. A file is always sent as an `application/octet-stream` attachment, and each fetch is in the audit trail. Someone who holds the owner token can still sign in with it, so give agents the act or agent token.
 - Links to other programs: only http, https, ws, wss, about, data and blob addresses pass the page policy, so `mailto:`, `tel:` and app links are refused.
 
 ## Engine boundary

@@ -41,6 +41,7 @@ export PERISCOPE_ENGINE_TOKEN=$(openssl rand -hex 32)
 
 - `PERISCOPE_OWNER_TOKEN` is yours: it can open `act` sessions, use profiles and sign in to the UI.
 - `PERISCOPE_AGENT_TOKEN` is for an agent: it can open `read` sessions only.
+- `PERISCOPE_ACT_TOKEN` (optional) is for an agent that has to type or submit: `act` sessions over MCP, with the person asked before risky steps. Do not give an agent the owner token.
 - `PERISCOPE_ENGINE_TOKEN` is shared between the control plane and every engine. Without it the engines refuse to start ([Troubleshooting](troubleshooting.md#an-engine-container-exits-with-periscope_engine_token-is-not-set)).
 
 An unset owner or agent token turns that tier off (fail closed). `PERISCOPE_PROFILE_KEY` is optional here; it is only needed to save logins ([Configuration](configuration.md#profiles-and-people)).

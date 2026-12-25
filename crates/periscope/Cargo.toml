@@ -40,6 +40,8 @@ ring = "0.17"
 rand = "0.10"
 url = "2"
 regex = "1"
+# The `run_code` sandbox (src/script.rs): the language has no functions, closures, modules or clock.
+rhai = { version = "1.27", default-features = false, features = ["std", "serde", "no_function", "no_closure", "no_module", "no_time", "no_custom_syntax"] }
 png = "0.18"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 ed25519-dalek = { version = "3", optional = true }

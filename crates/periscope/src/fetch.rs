@@ -1,6 +1,7 @@
 //! Tier 0: plain HTTP plus a small HTML-to-text pass. No JavaScript, reading only.
 use crate::netpolicy::NetGuard;
 use crate::request::{Kernel, RequestError, RequestLimits};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use url::Url;
 
@@ -31,6 +32,8 @@ pub enum FetchError {
 }
 
 struct Loaded {
+    /// Which load this is, so that an element of an earlier one is not taken for one of this.
+    nth: u64,
     url: String,
     title: String,
     items: Vec<Item>,
@@ -144,7 +147,9 @@ impl FetchPage {
         } else {
             (String::new(), vec![Item::Text(body)])
         };
+        static LOADS: AtomicU64 = AtomicU64::new(0);
         self.current = Some(Loaded {
+            nth: LOADS.fetch_add(1, Ordering::Relaxed),
             url: final_url.to_string(),
             title,
             items,
@@ -236,6 +241,10 @@ impl FetchPage {
                     input_type: input_type.clone(),
                     ..Default::default()
                 },
+            })
+            .map(|mut n: Node| {
+                n.seal = periscope_driver::Seal(serde_json::json!([c.nth, n.role, n.name, n.tag, n.input_type, n.href]).to_string());
+                n
             })
             .collect();
         periscope_driver::Snapshot {

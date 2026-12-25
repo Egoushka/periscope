@@ -16,10 +16,13 @@ use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig
 use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::handler::server::tool::ToolCallContext;
+use rmcp::model::{CallToolRequestParams, CallToolResponse};
 use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::approvals::Verdict;
 use crate::audit::{summarize_fill, summarize_type};
 use crate::auth::{Auth, Role, Tier, agent_name};
 use crate::driver_seam::{GuardError, guarded_click, guarded_fill, guarded_select, guarded_type};
@@ -31,8 +34,11 @@ use crate::manager::{Manager, ManagerError, OpenRequest, Who};
 use crate::netpolicy::NetPolicy;
 use crate::registry::Driver;
 use crate::request::{Extract, Mode, Request as KernelRequest, RequestLimits};
-use crate::safety::{Policy, redact_url};
+use crate::stop;
+use crate::safety::{Policy, Write, redact_url};
 
+mod ask;
+mod code;
 mod devices;
 pub use devices::DevicesP;
 
@@ -67,6 +73,9 @@ fn done(r: Out) -> CallToolResult {
 fn mgr(e: ManagerError) -> String {
     e.to_string()
 }
+
+/// The same words whether the address was found withheld on the way in or in the walk the step was judged on.
+const WITHHELD_WRITE: &str = "this page is withheld from you after a hand-off; navigate to another page before acting";
 
 fn guard(e: GuardError) -> String {
     e.to_string()
@@ -268,6 +277,14 @@ pub struct RequestP {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct RunCodeP {
+    /// Every call the script makes goes to this session.
+    pub session: String,
+    /// A Rhai script.
+    pub code: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct SearchP {
     pub session: String,
     /// Query text; it is URL-encoded into each configured source template.
@@ -455,7 +472,16 @@ impl Mcp {
             Err(e) => format!("failed: {e}"),
         };
         let _ = self.m.record(id, &c.actor, tool, summary, &outcome).await;
-        r
+        let Some(note) = self.clear_downloads(c, id).await else {
+            return r;
+        };
+        match r {
+            Ok(mut blocks) => {
+                blocks.push(ContentBlock::text(note));
+                Ok(blocks)
+            }
+            Err(e) => Err(format!("{e}\n{note}")),
+        }
     }
 
     pub async fn session_open(&self, c: &Caller, p: OpenP) -> Out {
@@ -498,8 +524,17 @@ impl Mcp {
         Ok(self.metered(&v.id, "", out))
     }
 
+    /// The page for `navigate` and `back`, which would swap out the page a waiting question is about.
+    async fn moving_page(&self, c: &Caller, session: &str) -> Result<Arc<dyn crate::driver_seam::PageDriver>, String> {
+        let (page, _) = self.m.agent_page(&c.who(), session).await.map_err(mgr)?;
+        if self.m.approvals().waiting_for(session) {
+            return Err(ask::refusal(Verdict::Busy));
+        }
+        Ok(page)
+    }
+
     pub async fn navigate(&self, c: &Caller, p: NavigateP) -> Out {
-        let (page, _) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
+        let page = self.moving_page(c, &p.session).await?;
         let mut refused = false;
         let r = async {
             if let Err(e) = self.m.guard_navigate(&p.url).await {
@@ -555,20 +590,30 @@ impl Mcp {
         session: &str,
     ) -> Result<(Arc<dyn crate::driver_seam::PageDriver>, Policy), ManagerError> {
         let (page, policy) = self.m.agent_page(&c.who(), session).await?;
+        // The person is judging a step on this page as it is; nothing else touches it meanwhile.
+        if self.m.approvals().waiting_for(session) {
+            return Err(ManagerError::Conflict(ask::refusal(Verdict::Busy)));
+        }
         let at = page.url().await.map_err(|e| {
             ManagerError::Conflict(format!("the page address could not be read: {e}"))
         })?;
         if self.m.is_blocked(&c.who(), session, &at).await? {
-            return Err(ManagerError::Conflict("this page is withheld from you after a hand-off; navigate to another page before acting".to_string()));
+            return Err(ManagerError::Conflict(WITHHELD_WRITE.to_string()));
         }
         Ok((page, policy))
     }
 
     pub async fn click(&self, c: &Caller, p: ClickP) -> Out {
         let (page, policy) = self.acting_page(c, &p.session).await.map_err(mgr)?;
-        let r = match guarded_click(&*page, policy, &p.reference).await {
-            Ok(()) => self.view(&c.who(), &p.session, false, None).await,
-            Err(e) => Err(guard(e)),
+        let r = match self
+            .clear_write(c, &p.session, &page, policy, Write::Click, "click", &[&p.reference], &[])
+            .await
+        {
+            Err(e) => Err(e),
+            Ok(judged) => match guarded_click(&*page, policy, &judged[0]).await {
+                Ok(()) => self.view(&c.who(), &p.session, false, None).await,
+                Err(e) => Err(guard(e)),
+            },
         };
         self.after_write(&p.session, c, "click", &p.reference, r)
             .await
@@ -576,9 +621,15 @@ impl Mcp {
 
     pub async fn type_text(&self, c: &Caller, p: TypeP) -> Out {
         let (page, policy) = self.acting_page(c, &p.session).await.map_err(mgr)?;
-        let r = match guarded_type(&*page, policy, &p.reference, &p.text).await {
-            Ok(()) => self.view(&c.who(), &p.session, false, None).await,
-            Err(e) => Err(guard(e)),
+        let r = match self
+            .clear_write(c, &p.session, &page, policy, Write::Type, "type", &[&p.reference], &[&p.text])
+            .await
+        {
+            Err(e) => Err(e),
+            Ok(judged) => match guarded_type(&*page, policy, &judged[0], &p.text).await {
+                Ok(()) => self.view(&c.who(), &p.session, false, None).await,
+                Err(e) => Err(guard(e)),
+            },
         };
         self.after_write(
             &p.session,
@@ -592,9 +643,15 @@ impl Mcp {
 
     pub async fn select(&self, c: &Caller, p: SelectP) -> Out {
         let (page, policy) = self.acting_page(c, &p.session).await.map_err(mgr)?;
-        let r = match guarded_select(&*page, policy, &p.reference, &p.value).await {
-            Ok(()) => self.view(&c.who(), &p.session, false, None).await,
-            Err(e) => Err(guard(e)),
+        let r = match self
+            .clear_write(c, &p.session, &page, policy, Write::Select, "select", &[&p.reference], &[&p.value])
+            .await
+        {
+            Err(e) => Err(e),
+            Ok(judged) => match guarded_select(&*page, policy, &judged[0], &p.value).await {
+                Ok(()) => self.view(&c.who(), &p.session, false, None).await,
+                Err(e) => Err(guard(e)),
+            },
         };
         self.after_write(
             &p.session,
@@ -613,9 +670,17 @@ impl Mcp {
             .into_iter()
             .map(|f| (f.reference, f.value))
             .collect();
-        let r = match guarded_fill(&*page, policy, &fields).await {
-            Ok(()) => self.view(&c.who(), &p.session, false, None).await,
-            Err(e) => Err(guard(e)),
+        let (refs, values): (Vec<&str>, Vec<&str>) =
+            fields.iter().map(|(r, v)| (r.as_str(), v.as_str())).unzip();
+        let r = match self
+            .clear_write(c, &p.session, &page, policy, Write::FillForm, "fill_form", &refs, &values)
+            .await
+        {
+            Err(e) => Err(e),
+            Ok(judged) => match guarded_fill(&*page, policy, &judged.into_iter().zip(values.iter().map(|v| v.to_string())).collect::<Vec<_>>()).await {
+                Ok(()) => self.view(&c.who(), &p.session, false, None).await,
+                Err(e) => Err(guard(e)),
+            },
         };
         self.after_write(&p.session, c, "fill_form", &summarize_fill(fields.len()), r)
             .await
@@ -698,6 +763,7 @@ impl Mcp {
     /// One tab per session: the engine drivers hold a single page.
     /// Name, size and hash of each quarantined file. There is no tool that returns the content or a path.
     pub async fn downloads(&self, c: &Caller, p: SessionP) -> Out {
+        let not_kept = self.clear_downloads(c, &p.session).await;
         let (page, _) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
         let read = read_checked(&self.m, &c.who(), &p.session, &*page, || async {
             page.downloads().await.map_err(|e| e.to_string())
@@ -731,6 +797,10 @@ impl Mcp {
                 ));
             }
         }
+        if let Some(note) = not_kept {
+            out.push('\n');
+            out.push_str(&note);
+        }
         Ok(self.metered(&p.session, &url, text(out)))
     }
 
@@ -759,7 +829,7 @@ impl Mcp {
     }
 
     pub async fn back(&self, c: &Caller, p: SessionP) -> Out {
-        let (page, _) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
+        let page = self.moving_page(c, &p.session).await?;
         let r = match page.back().await {
             Ok(()) => self.view(&c.who(), &p.session, false, None).await,
             Err(e) => Err(e.to_string()),
@@ -841,7 +911,7 @@ impl Mcp {
             return Err("this token may not use profiles".into());
         }
         self.m
-            .close(&c.who(), &p.session, p.save_profile.as_deref(), &c.actor)
+            .close_by_agent(&c.who(), &p.session, p.save_profile.as_deref(), &c.actor)
             .await
             .map_err(mgr)?;
         self.m.snapshots.lock().await.remove(&p.session);
@@ -849,6 +919,7 @@ impl Mcp {
     }
 
     pub async fn request(&self, c: &Caller, p: RequestP) -> Out {
+        self.clear_request(c, &p).await?;
         let mut limits = RequestLimits::from_env();
         if let Some(ms) = p.timeout_ms {
             if ms == 0 {
@@ -1050,6 +1121,18 @@ impl Mcp {
         Ok(done(Mcp::downloads(self, &caller(&ctx)?, p).await))
     }
     #[tool(
+        name = "run_code",
+        description = "Run several tool calls as one Rhai script (at most 4096 bytes). The person is asked before it runs. Functions: navigate, snapshot, click, type, select, fill_form, wait_for, tabs, back, downloads, request, search; each takes a map of that tool's arguments without session, e.g. click(#{ref: \"e1\"}), and returns its text. ref_of(snapshot_text, role, name) finds a ref. The last expression is the result. Each call is checked, asked about and logged like a direct one; the first that fails ends the script. No functions, imports, files or network."
+    )]
+    async fn t_run_code(
+        &self,
+        Parameters(p): Parameters<RunCodeP>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let c = caller(&ctx)?;
+        Ok(done(Mcp::run_code(self, &c, p, ctx).await))
+    }
+    #[tool(
         name = "screenshot_devices",
         description = "Picture the session's current address as phone, tablet, laptop and desktop, one call (chromium). Each is loaded again in a throwaway page with that screen, touch and user agent and the session's cookies; the session's own page is not touched. devices picks some of the four."
     )]
@@ -1119,6 +1202,37 @@ impl Mcp {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Mcp {
+    /// Every tool call goes through here, so a stop reaches all of them, the running ones included.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let person = caller(&context)?.person;
+        // An open or a close is not cut off half way: that would leave a page nobody holds.
+        let finishes = matches!(request.name.as_ref(), "session_open" | "session_close");
+        let mut latch = self.m.stops().watch(&person);
+        let at_start = *latch.borrow_and_update();
+        let refused = || Ok(done(Err(stop::REFUSAL.into())).into());
+        if at_start.since.is_some() {
+            return refused();
+        }
+        let call = self.tool_router.call(ToolCallContext::new(self, request, context));
+        if finishes {
+            let out = call.await;
+            let stopped = latch.borrow().stops != at_start.stops;
+            return if stopped { refused() } else { out };
+        }
+        let stopped = async {
+            let _ = latch.wait_for(|l| l.stops != at_start.stops).await;
+        };
+        tokio::select! {
+            biased;
+            _ = stopped => refused(),
+            out = call => out,
+        }
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
     }
@@ -1376,6 +1490,7 @@ mod tests {
             "session_close",
             "request",
             "search",
+            "run_code",
         ]
         .map(String::from)
         .to_vec();
@@ -2966,14 +3081,14 @@ mod tests {
             }
             Ok(s)
         }
-        async fn click(&self, r: &str) -> DriverResult<()> {
-            self.inner.click(r).await
+        async fn click(&self, r: &str, s: &periscope_driver::Seal) -> DriverResult<()> {
+            self.inner.click(r, s).await
         }
-        async fn type_text(&self, r: &str, t: &str) -> DriverResult<()> {
-            self.inner.type_text(r, t).await
+        async fn type_text(&self, r: &str, s: &periscope_driver::Seal, t: &str) -> DriverResult<()> {
+            self.inner.type_text(r, s, t).await
         }
-        async fn select(&self, r: &str, v: &str) -> DriverResult<()> {
-            self.inner.select(r, v).await
+        async fn select(&self, r: &str, s: &periscope_driver::Seal, v: &str) -> DriverResult<()> {
+            self.inner.select(r, s, v).await
         }
         async fn screenshot_png(&self) -> DriverResult<Vec<u8>> {
             self.inner.screenshot_png().await

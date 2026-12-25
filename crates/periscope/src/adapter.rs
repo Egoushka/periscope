@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use periscope_driver::{
-    Device,
-    Browser, Context, Error, MouseButton, Page, Quarantine, Snapshot, StorageState,
+    Device, ElementBox, QuarantinedFile,
+    Browser, Context, Error, MouseButton, Page, Quarantine, Seal, Snapshot, StorageState,
 };
 use tokio::sync::Mutex;
 
@@ -182,7 +182,11 @@ impl ContextHost for DriverHost {
         let quarantine = match &lease {
             Some(l) if self.browser.engine() == periscope_driver::Engine::Chromium && l.quarantine_limit > 0 => {
                 match ctx.quarantine_downloads(&l.quarantine, l.quarantine_limit).await {
-                    Ok(q) => Some(q),
+                    Ok(q) => {
+                        // A page is the agent's until a person takes it, and the agent's downloads wait for a yes.
+                        q.set_hold(true);
+                        Some(q)
+                    }
                     Err(e) => {
                         tracing::warn!("downloads stay refused: {e}");
                         None
@@ -291,14 +295,23 @@ impl PageDriver for DriverPage {
     async fn snapshot(&self) -> DriverResult<Snapshot> {
         Ok(crate::safety::mask_sensitive(self.page.snapshot().await?))
     }
-    async fn click(&self, r: &str) -> DriverResult<()> {
-        self.page.click(r).await
+    async fn frame_urls(&self) -> DriverResult<Vec<String>> {
+        self.page.frame_urls().await
     }
-    async fn type_text(&self, r: &str, t: &str) -> DriverResult<()> {
-        self.page.type_text(r, t).await
+    async fn chosen_files(&self) -> DriverResult<Vec<String>> {
+        self.page.chosen_files().await
     }
-    async fn select(&self, r: &str, v: &str) -> DriverResult<()> {
-        self.page.select(r, v).await
+    async fn element_box(&self, r: &str, seal: &Seal) -> DriverResult<Option<ElementBox>> {
+        self.page.element_box(r, seal).await
+    }
+    async fn click(&self, r: &str, seal: &Seal) -> DriverResult<()> {
+        self.page.click_sealed(r, seal).await
+    }
+    async fn type_text(&self, r: &str, seal: &Seal, t: &str) -> DriverResult<()> {
+        self.page.type_sealed(r, seal, t).await
+    }
+    async fn select(&self, r: &str, seal: &Seal, v: &str) -> DriverResult<()> {
+        self.page.select_sealed(r, seal, v).await
     }
     async fn submit(&self, r: &str) -> DriverResult<()> {
         self.page.submit(r).await
@@ -338,6 +351,19 @@ impl PageDriver for DriverPage {
         };
         self.lease.lock().unwrap_or_else(|e| e.into_inner()).take();
         closed
+    }
+    async fn hold_downloads(&self, on: bool) {
+        if let Some(q) = &self.quarantine {
+            q.set_hold(on);
+        }
+    }
+    async fn held_downloads(&self) -> Vec<QuarantinedFile> {
+        self.quarantine.as_ref().map(Quarantine::held).unwrap_or_default()
+    }
+    async fn settle_download(&self, id: &str, keep: bool) {
+        if let Some(q) = &self.quarantine {
+            q.settle(id, keep);
+        }
     }
     async fn downloads(&self) -> DriverResult<Vec<Download>> {
         let Some(q) = &self.quarantine else {
@@ -493,13 +519,18 @@ impl PageDriver for FetchDriver {
     async fn snapshot_text(&self) -> DriverResult<String> {
         self.0.lock().await.snapshot_text().map_err(fe)
     }
-    async fn click(&self, r: &str) -> DriverResult<()> {
-        self.0.lock().await.click(r).await.map_err(fe)
+    async fn click(&self, r: &str, seal: &Seal) -> DriverResult<()> {
+        // One lock over the check and the click: another call of the session cannot load a page in between.
+        let mut page = self.0.lock().await;
+        if page.snapshot().find(r).is_none_or(|n| n.seal != *seal) {
+            return Err(Error::PageChanged(r.to_string()));
+        }
+        page.click(r).await.map_err(fe)
     }
-    async fn type_text(&self, _r: &str, _t: &str) -> DriverResult<()> {
+    async fn type_text(&self, _r: &str, _: &Seal, _t: &str) -> DriverResult<()> {
         Err(Error::Unsupported(FETCH_READS_ONLY.into()))
     }
-    async fn select(&self, _r: &str, _v: &str) -> DriverResult<()> {
+    async fn select(&self, _r: &str, _: &Seal, _v: &str) -> DriverResult<()> {
         Err(Error::Unsupported(FETCH_READS_ONLY.into()))
     }
     async fn screenshot_png(&self) -> DriverResult<Vec<u8>> {
@@ -552,9 +583,12 @@ mod tests {
             FetchLimits::default(),
         )));
         d.goto(&format!("{base}/")).await.unwrap();
-        assert!(d.snapshot().await.unwrap().text().contains("go"));
+        let first = d.snapshot().await.unwrap();
+        assert!(first.text().contains("go"));
+        let link = first.find("e1").unwrap();
+        let input = first.find("e2").unwrap();
 
-        let typed = guarded_type(&d, Policy::Act, "e2", "x").await.unwrap_err();
+        let typed = guarded_type(&d, Policy::Act, input, "x").await.unwrap_err();
         assert!(
             !matches!(typed, GuardError::Driver(Error::ElementNotFound(_))),
             "a listed ref was not found"
@@ -564,18 +598,28 @@ mod tests {
                 && typed.to_string().contains("engine chromium"),
             "{typed}"
         );
-        let pressed = guarded_click(&d, Policy::Act, "e2").await.unwrap_err();
+        let pressed = guarded_click(&d, Policy::Act, input).await.unwrap_err();
         assert!(
             pressed.to_string().contains("fetch tier")
                 && pressed.to_string().contains("engine chromium"),
             "{pressed}"
         );
+        // A ref the page does not list is not clicked.
+        let absent = periscope_driver::Node { reference: Some("e9".into()), ..link.clone() };
         assert!(matches!(
-            guarded_click(&d, Policy::Act, "e9").await,
-            Err(GuardError::Driver(Error::ElementNotFound(_)))
+            guarded_click(&d, Policy::Act, &absent).await,
+            Err(GuardError::Driver(Error::PageChanged(_)))
         ));
+        // Another load of the same address is another document: what was judged on the first is not acted on.
+        d.goto(&format!("{base}/")).await.unwrap();
+        assert!(matches!(
+            guarded_click(&d, Policy::Act, link).await,
+            Err(GuardError::Driver(Error::PageChanged(_)))
+        ));
+        assert_eq!(d.snapshot().await.unwrap().title, "One");
 
-        guarded_click(&d, Policy::Read, "e1").await.unwrap();
+        let again = d.snapshot().await.unwrap();
+        guarded_click(&d, Policy::Read, again.find("e1").unwrap()).await.unwrap();
         assert!(d.snapshot().await.unwrap().text().contains("Second"));
         assert_eq!(d.snapshot().await.unwrap().title, "Two");
     }

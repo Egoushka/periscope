@@ -35,5 +35,5 @@ pub use cast::Screencast;
 pub use device::{Device, DEVICES};
 pub use page::{FrameLookup, FrameRef, NavigationResponse, Page, PageEvent, PageEvents, Progress, WALKER_JS};
 pub use popups::Popup;
-pub use snapshot::{snapshot_diff, Node, Snapshot};
+pub use snapshot::{snapshot_diff, ElementBox, Node, Seal, Snapshot};
 pub use types::{ConnectOptions, Cookie, Frame, JsError, LayoutMode, MouseButton, OriginStorage, StorageState};
