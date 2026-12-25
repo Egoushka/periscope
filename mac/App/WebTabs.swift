@@ -42,6 +42,23 @@ final class WebViews: WebHost {
         return page
     }
 
+    /// Whether the point lies in such a frame, looking through open shadow roots and frames of the page's own origin.
+    private static let blind = """
+        let at = document.elementFromPoint(x, y);
+        while (at) {
+          const inner = at.shadowRoot && at.shadowRoot.elementFromPoint(x, y);
+          if (inner && inner !== at) { at = inner; continue; }
+          if (at.localName !== 'iframe' && at.localName !== 'frame') break;
+          if (at.hasAttribute('sandbox') && !at.sandbox.contains('allow-scripts')) return true;
+          if (!at.contentDocument) break;
+          const box = at.getBoundingClientRect();
+          x -= box.x + at.clientLeft;
+          y -= box.y + at.clientTop;
+          at = at.contentDocument.elementFromPoint(x, y);
+        }
+        return false;
+        """
+
     func make(view: String, script: String, gate: Gate) async throws {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = gate.personsOwn() ? persons : agentsOwn
@@ -94,6 +111,12 @@ final class WebViews: WebHost {
         await pages[view]?.tell()
         let page = try agents(view)
         let web = page.web
+        // In a frame sandboxed without scripts no listener of the guard runs, so no press is sent into one.
+        let blind = try? await web.callAsyncJavaScript(Self.blind, arguments: ["x": x, "y": y], in: nil, contentWorld: page.world)
+        guard blind as? Bool == false else {
+            throw WebError.Failed(why: "nothing is pressed inside a frame that is sandboxed without scripts")
+        }
+        _ = try agents(view)
         let at = web.convert(NSPoint(x: x, y: web.isFlipped ? y : web.bounds.height - y), to: nil)
         page.reports = []
         for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {

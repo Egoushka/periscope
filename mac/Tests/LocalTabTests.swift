@@ -176,7 +176,7 @@ final class LocalTabTests: XCTestCase {
         try await eventually("the frames", view) { $0.contains("other ready") && $0.contains("boxed ready") }
         for _ in 0..<100 where !other.seen.contains("/form") { try await Task.sleep(for: .milliseconds(50)) }
         try await Task.sleep(for: .seconds(1))
-        // The frame with the form is sandboxed without scripts of its own; the app's guard is there all the same.
+        // The frame with the form is sandboxed without scripts: a guard there hears nothing, so no press goes in.
         _ = try? await views.press(view: view, x: 50, y: 260, token: "t")
 
         for y in [20.0, 140.0] { _ = try await views.press(view: view, x: 50, y: y, token: "t") }
