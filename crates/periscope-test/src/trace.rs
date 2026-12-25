@@ -769,6 +769,7 @@ impl Recorder {
     /// The same for every page, before one of them goes or the trace ends. Without a trace it does nothing.
     pub(crate) async fn look_everywhere(&self) {
         let Some((run, pages)) = self.with(|a| (a.run, a.pages.clone())) else { return };
+        // derive: LOOK for the pages that answer, and LOOK again for the silent ones asked last
         let _ = tokio::time::timeout(2 * LOOK, async {
             // One that did not answer before is asked last.
             let silent = self.during(run, |a| a.silent.clone()).unwrap_or_default();
