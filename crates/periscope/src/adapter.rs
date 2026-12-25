@@ -264,6 +264,15 @@ impl PageDriver for DriverPage {
     async fn select(&self, r: &str, v: &str) -> DriverResult<()> {
         self.page.select(r, v).await
     }
+    async fn submit(&self, r: &str) -> DriverResult<()> {
+        self.page.submit(r).await
+    }
+    async fn ref_at(&self, x: f64, y: f64) -> DriverResult<Option<String>> {
+        self.page.ref_at(x, y).await
+    }
+    async fn active_ref(&self) -> DriverResult<Option<String>> {
+        self.page.active_ref().await
+    }
     async fn screenshot_png(&self) -> DriverResult<Vec<u8>> {
         self.page.screenshot_png().await
     }

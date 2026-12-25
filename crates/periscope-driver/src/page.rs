@@ -605,6 +605,16 @@ impl Page {
         Snapshot::from_walker(self.walker("snapshot", &[]).await?)
     }
 
+    /// The ref of the interactive element at a viewport point, stamped by the last snapshot.
+    pub async fn ref_at(&self, x: f64, y: f64) -> Result<Option<String>> {
+        Ok(self.walker("refAt", &[json!(x), json!(y)]).await?.as_str().map(str::to_string))
+    }
+
+    /// The ref of the element that has the focus, stamped by the last snapshot.
+    pub async fn active_ref(&self) -> Result<Option<String>> {
+        Ok(self.walker("activeRef", &[]).await?.as_str().map(str::to_string))
+    }
+
     /// Whether coordinate input is used for this document.
     async fn use_layout(&self) -> Result<bool> {
         match self.inner.browser.opts.layout {
