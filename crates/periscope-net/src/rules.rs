@@ -287,7 +287,7 @@ mod tests {
             ("private 172.16/12", "172.31.255.254", true),
             ("private 192.168/16", "192.168.1.1", true),
             ("link local and metadata", "169.254.169.254", true),
-            ("carrier NAT", "100.64.0.4", true),
+            ("carrier NAT", "100.101.102.101", true),
             ("protocol assignments", "192.0.0.1", true),
             ("documentation", "203.0.113.9", true),
             ("benchmarking", "198.19.0.1", true),
