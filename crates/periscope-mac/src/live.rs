@@ -11,7 +11,8 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
-use crate::hub::{Address, Drive, Hub, HubError, Signin, check};
+use crate::api::{HubError, check};
+use crate::hub::{Address, Drive, Hub, Signin};
 use crate::route::Conn;
 use crate::runtime;
 
@@ -96,6 +97,14 @@ impl LiveTab {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|tx| tx.try_send(ev).is_ok())
+    }
+}
+
+#[uniffi::export]
+impl Hub {
+    /// Opens the live view of a tab. It reconnects on its own until `close` or the tab is gone.
+    pub fn watch(self: Arc<Self>, id: String, observer: Arc<dyn LiveObserver>) -> Arc<LiveTab> {
+        LiveTab::open(self, id, observer)
     }
 }
 

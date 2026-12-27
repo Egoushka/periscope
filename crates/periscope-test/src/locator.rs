@@ -6,11 +6,79 @@ use tokio::time::Instant;
 
 use crate::drag::DragOptions;
 use crate::error::{Error, ErrorKind, Result};
-use crate::expect::wait_assertion;
-use crate::frames::{FrameLocator, Scope};
-use crate::page::{locator_builders, Page};
-use crate::script::{settle, Settled};
+use crate::frames::wait_assertion;
+use crate::page::Page;
+use crate::script::{settle, Scope, Settled};
 use crate::steps::{RoleOptions, Step, TextMatch, WaitState};
+
+/// The locator builders `Page` and `Locator` share. The caller supplies `chain(Step) -> Locator`.
+macro_rules! locator_builders {
+    () => {
+        /// A CSS selector. Open shadow roots are searched too.
+        pub fn locator(&self, selector: &str) -> Locator {
+            self.chain(Step::Css { selector: selector.to_string() })
+        }
+
+        pub fn get_by_role(&self, role: &str, options: RoleOptions) -> Locator {
+            self.chain(options.into_step(role))
+        }
+
+        /// Elements whose own text contains `text`, ignoring case.
+        pub fn get_by_text(&self, text: &str) -> Locator {
+            self.get_by_text_matching(TextMatch::contains(text).ignoring_case())
+        }
+
+        pub fn get_by_text_matching(&self, text: TextMatch) -> Locator {
+            self.chain(Step::Text { text })
+        }
+
+        /// Form controls labelled by a `<label>`, `aria-label` or `aria-labelledby` containing `text`, ignoring case.
+        pub fn get_by_label(&self, text: &str) -> Locator {
+            self.get_by_label_matching(TextMatch::contains(text).ignoring_case())
+        }
+
+        pub fn get_by_label_matching(&self, text: TextMatch) -> Locator {
+            self.chain(Step::Label { text })
+        }
+
+        pub fn get_by_placeholder(&self, text: &str) -> Locator {
+            self.get_by_placeholder_matching(TextMatch::contains(text).ignoring_case())
+        }
+
+        pub fn get_by_placeholder_matching(&self, text: TextMatch) -> Locator {
+            self.chain(Step::Placeholder { text })
+        }
+
+        pub fn get_by_title(&self, text: &str) -> Locator {
+            self.chain(Step::Title { text: TextMatch::contains(text).ignoring_case() })
+        }
+
+        pub fn get_by_title_matching(&self, text: TextMatch) -> Locator {
+            self.chain(Step::Title { text })
+        }
+
+        pub fn get_by_alt_text(&self, text: &str) -> Locator {
+            self.chain(Step::Alt { text: TextMatch::contains(text).ignoring_case() })
+        }
+
+        pub fn get_by_alt_text_matching(&self, text: TextMatch) -> Locator {
+            self.chain(Step::Alt { text })
+        }
+
+        /// The element whose test-id attribute (`data-testid` unless configured) equals `id`.
+        pub fn get_by_test_id(&self, id: &str) -> Locator {
+            self.chain(Step::TestId { id: id.to_string() })
+        }
+    };
+}
+
+impl Page {
+    pub(crate) fn chain(&self, step: Step) -> Locator {
+        Locator::new(self.clone(), vec![step])
+    }
+
+    locator_builders!();
+}
 
 /// What an action needs from its element before it acts. Everything starts with the element being attached and
 /// the locator naming exactly one.
@@ -578,5 +646,54 @@ impl Locator {
             None => Ok(()),
             Some(last) => Err(self.timed_out("wait_for", limit, &Value::String(format!("waiting for the element to be {kind}, it is {}", last["received"].as_str().unwrap_or("unknown"))))),
         }
+    }
+}
+
+/// Names an iframe; everything made from it is looked up inside that frame. Like a `Locator` it holds the way to
+/// find the frame, not the frame, so a reload of the frame does not break it.
+#[derive(Clone)]
+pub struct FrameLocator {
+    /// The iframe element.
+    owner: Locator,
+}
+
+impl FrameLocator {
+    pub(crate) fn new(owner: Locator) -> FrameLocator {
+        FrameLocator { owner }
+    }
+
+    fn chain(&self, step: Step) -> Locator {
+        self.owner.chain(Step::Frame).chain(step)
+    }
+
+    locator_builders!();
+
+    /// An iframe inside this frame.
+    pub fn frame_locator(&self, selector: &str) -> FrameLocator {
+        self.locator(selector).content_frame()
+    }
+
+    /// The iframe element itself.
+    pub fn owner(&self) -> Locator {
+        self.owner.clone()
+    }
+
+    pub fn first(&self) -> FrameLocator {
+        self.nth(0)
+    }
+
+    pub fn last(&self) -> FrameLocator {
+        self.nth(-1)
+    }
+
+    pub fn nth(&self, index: i64) -> FrameLocator {
+        FrameLocator { owner: self.owner.nth(index) }
+    }
+}
+
+impl Page {
+    /// The frame of the iframe `selector` names.
+    pub fn frame_locator(&self, selector: &str) -> FrameLocator {
+        self.locator(selector).content_frame()
     }
 }

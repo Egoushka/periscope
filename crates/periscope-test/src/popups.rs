@@ -88,3 +88,10 @@ impl Page {
         Popups::listen(&self.inner.context, Some(self.id())).await
     }
 }
+
+impl Context {
+    /// The pages this context's pages open from now on.
+    pub async fn popups(&self) -> Result<Popups> {
+        Popups::listen(self, None).await
+    }
+}

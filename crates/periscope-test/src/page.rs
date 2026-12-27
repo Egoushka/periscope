@@ -2,23 +2,55 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
+use periscope_driver::{FrameRef, WALKER_JS};
+use serde::Deserialize;
+use serde_json::{json, Value};
 use tokio::time::timeout;
 
 use crate::browser::Context;
 use crate::error::{Error, ErrorKind, Result};
-use crate::session::LoadState;
-use crate::locator::Locator;
 use crate::options::Config;
-use crate::script::install_source;
-use crate::steps::{RoleOptions, Step, TextMatch};
+
+const ENGINE_JS: &str = include_str!("../js/engine.js");
+
+/// The script every document gets: the locator engine, built over the driver's page script.
+pub(crate) fn install_source(test_id_attribute: &str) -> String {
+    format!("({ENGINE_JS})({WALKER_JS}, {})", json!({"testId": test_id_attribute}))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LoadState {
+    Load,
+    #[serde(rename = "domcontentloaded")]
+    DomContentLoaded,
+    #[serde(rename = "networkidle")]
+    NetworkIdle,
+}
+
+#[derive(Debug, Clone)]
+pub struct Dialog {
+    /// `alert`, `confirm`, `prompt` or `beforeunload`.
+    pub kind: String,
+    pub message: String,
+    /// What a prompt's field holds when it opens.
+    pub default_value: String,
+}
+
+#[derive(Default)]
+pub(crate) struct Dragging {
+    /// What an HTML5 drag carries, from its start until the drop.
+    pub(crate) data: Option<Value>,
+    /// The frame the button went down in, when it is known.
+    pub(crate) source: Option<FrameRef>,
+}
 
 pub(crate) struct PageInner {
     pub(crate) page: periscope_driver::Page,
     pub(crate) cfg: Arc<Config>,
     pub(crate) context: Context,
     pub(crate) install: String,
-    pub(crate) drag: Mutex<crate::drag::Dragging>,
+    pub(crate) drag: Mutex<Dragging>,
     pub(crate) tokens: AtomicU64,
     /// Whether the page's context has touch enabled (`hasTouch`), so `locator.tap` can be refused.
     pub(crate) touch: AtomicBool,
@@ -29,7 +61,7 @@ pub(crate) struct PageInner {
     /// Emulated media features by name (`prefers-color-scheme`, `prefers-reduced-motion`), so setting one keeps the other.
     pub(crate) media: Mutex<BTreeMap<String, String>>,
     /// Who takes the page's dialogs; with nobody there they are closed.
-    pub(crate) dialogs: Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::dialogs::Dialog>>>,
+    pub(crate) dialogs: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Dialog>>>,
 }
 
 /// One tab. Cheap to clone; every clone drives the same tab.
@@ -174,74 +206,11 @@ impl Page {
     pub async fn close(&self) -> Result<()> {
         Ok(self.inner.page.close().await?)
     }
+}
 
-    pub(crate) fn chain(&self, step: Step) -> Locator {
-        Locator::new(self.clone(), vec![step])
+impl Context {
+    pub async fn new_page(&self) -> Result<Page> {
+        let page = self.ctx.new_page().await?;
+        Page::create(page, self.clone()).await
     }
-}
-
-/// The locator builders `Page` and `Locator` share. The caller supplies `chain(Step) -> Locator`.
-macro_rules! locator_builders {
-    () => {
-        /// A CSS selector. Open shadow roots are searched too.
-        pub fn locator(&self, selector: &str) -> Locator {
-            self.chain(Step::Css { selector: selector.to_string() })
-        }
-
-        pub fn get_by_role(&self, role: &str, options: RoleOptions) -> Locator {
-            self.chain(options.into_step(role))
-        }
-
-        /// Elements whose own text contains `text`, ignoring case.
-        pub fn get_by_text(&self, text: &str) -> Locator {
-            self.get_by_text_matching(TextMatch::contains(text).ignoring_case())
-        }
-
-        pub fn get_by_text_matching(&self, text: TextMatch) -> Locator {
-            self.chain(Step::Text { text })
-        }
-
-        /// Form controls labelled by a `<label>`, `aria-label` or `aria-labelledby` containing `text`, ignoring case.
-        pub fn get_by_label(&self, text: &str) -> Locator {
-            self.get_by_label_matching(TextMatch::contains(text).ignoring_case())
-        }
-
-        pub fn get_by_label_matching(&self, text: TextMatch) -> Locator {
-            self.chain(Step::Label { text })
-        }
-
-        pub fn get_by_placeholder(&self, text: &str) -> Locator {
-            self.get_by_placeholder_matching(TextMatch::contains(text).ignoring_case())
-        }
-
-        pub fn get_by_placeholder_matching(&self, text: TextMatch) -> Locator {
-            self.chain(Step::Placeholder { text })
-        }
-
-        pub fn get_by_title(&self, text: &str) -> Locator {
-            self.chain(Step::Title { text: TextMatch::contains(text).ignoring_case() })
-        }
-
-        pub fn get_by_title_matching(&self, text: TextMatch) -> Locator {
-            self.chain(Step::Title { text })
-        }
-
-        pub fn get_by_alt_text(&self, text: &str) -> Locator {
-            self.chain(Step::Alt { text: TextMatch::contains(text).ignoring_case() })
-        }
-
-        pub fn get_by_alt_text_matching(&self, text: TextMatch) -> Locator {
-            self.chain(Step::Alt { text })
-        }
-
-        /// The element whose test-id attribute (`data-testid` unless configured) equals `id`.
-        pub fn get_by_test_id(&self, id: &str) -> Locator {
-            self.chain(Step::TestId { id: id.to_string() })
-        }
-    };
-}
-pub(crate) use locator_builders;
-
-impl Page {
-    locator_builders!();
 }

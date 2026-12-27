@@ -8,16 +8,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::time::timeout;
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::page::Page;
-
-#[derive(Debug, Clone)]
-pub struct Dialog {
-    /// `alert`, `confirm`, `prompt` or `beforeunload`.
-    pub kind: String,
-    pub message: String,
-    /// What a prompt's field holds when it opens.
-    pub default_value: String,
-}
+use crate::page::{Dialog, Page};
 
 /// The dialogs of a page from the moment this was made. Each one waits for `accept_dialog` or `dismiss_dialog`; once
 /// this is dropped, they close by themselves again.

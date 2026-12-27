@@ -3,19 +3,25 @@
 
 use std::time::Duration;
 
-use periscope_driver::{Error as DriverError, WALKER_JS};
+use periscope_driver::{Error as DriverError, FrameRef};
 use serde_json::{json, Value};
 use tokio::time::{timeout, timeout_at, Instant};
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::frames::Scope;
 use crate::page::Page;
+use crate::steps::Step;
 
-const ENGINE_JS: &str = include_str!("../js/engine.js");
+/// Where a call runs: the main frame, or a child frame and the iframe elements that lead to it, outermost first.
+#[derive(Clone, Default)]
+pub(crate) struct Scope {
+    pub(crate) frame: Option<FrameRef>,
+    pub(crate) owners: Vec<(Option<FrameRef>, Vec<Step>)>,
+}
 
-/// The script every document gets: the locator engine, built over the driver's page script.
-pub(crate) fn install_source(test_id_attribute: &str) -> String {
-    format!("({ENGINE_JS})({WALKER_JS}, {})", json!({"testId": test_id_attribute}))
+impl Scope {
+    pub(crate) fn in_frame(&self) -> bool {
+        self.frame.is_some()
+    }
 }
 
 pub(crate) enum Settled {

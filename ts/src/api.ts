@@ -1,11 +1,12 @@
 // The @playwright/test surface his suites use, over the JSON-line RPC to periscope-test.
 
-import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { createReadStream } from 'node:fs';
+import { copyFile, mkdir, rm, writeFile } from 'node:fs/promises';
+import { basename, dirname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { Clock, type ClockStep } from './clock.ts';
-import { Dialog, Download, FileChooser, inputFiles, waitForEvent, type InputFile } from './events.ts';
-import { WebSocketRoute, socketMatcher } from './sockets.ts';
+import { inputFiles, waitForEvent, type InputFile } from './events.ts';
+import { read, shape, socketMatcher, type Message, type WebSocketServerSide } from './sockets.ts';
 import { PeriscopeError, SkipSignal, requireRpc, state } from './state.ts';
 
 const pagesById = new Map<string, Page>();
@@ -860,6 +861,199 @@ export class CDPSession {
   on(_event: string, _handler: Function) {}
   off(_event: string, _handler: Function) {}
   once(_event: string, _handler: Function) {}
+}
+
+// ---- what a page's events hand out ------------------------------------------------------------------------------
+
+export class Download {
+  _page: Page;
+  _guid: string;
+  _url: string;
+  _name: string;
+  _end?: Promise<{ path?: string; failure?: string }>;
+
+  constructor(page: Page, msg: any) {
+    this._page = page;
+    this._guid = String(msg.guid);
+    this._url = String(msg.url ?? '');
+    this._name = String(msg.suggestedFilename ?? '');
+  }
+
+  private _ended() {
+    this._end ??= this._page._rpc().call('download.end', { context: this._page.contextId, guid: this._guid });
+    return this._end!;
+  }
+
+  page(): Page { return this._page; }
+  url(): string { return this._url; }
+  suggestedFilename(): string { return this._name; }
+
+  /** Where the finished file is until its context closes. */
+  async path(): Promise<string> {
+    const end = await this._ended();
+    if (!end.path) throw new PeriscopeError('invalid', `download.path: the download failed: ${end.failure}`);
+    return end.path;
+  }
+  async failure(): Promise<string | null> { return (await this._ended()).failure ?? null; }
+  async saveAs(path: string): Promise<void> {
+    const from = await this.path();
+    await mkdir(dirname(resolve(path)), { recursive: true });
+    await copyFile(from, path);
+  }
+  async createReadStream() { return createReadStream(await this.path()); }
+  async cancel(): Promise<void> { await this._page._rpc().call('download.cancel', { context: this._page.contextId, guid: this._guid }); }
+  async delete(): Promise<void> {
+    const { path } = await this._ended();
+    if (path) await rm(path, { force: true });
+  }
+  toString() { return `Download<${basename(this._name)}>`; }
+}
+
+export class FileChooser {
+  _page: Page;
+  _node: number;
+  _multiple: boolean;
+
+  constructor(page: Page, msg: any) {
+    this._page = page;
+    this._node = Number(msg.node);
+    this._multiple = !!msg.multiple;
+  }
+
+  page(): Page { return this._page; }
+  isMultiple(): boolean { return this._multiple; }
+  element(): never {
+    throw new PeriscopeError('unsupported', 'fileChooser.element: element handles are not supported; use a locator');
+  }
+  async setFiles(files: InputFile | InputFile[], _opts?: any): Promise<void> {
+    const list = inputFiles(files);
+    if (list.length > 1 && !this._multiple) throw new PeriscopeError('invalid', 'fileChooser.setFiles: this input takes one file (it has no `multiple`)');
+    await this._page._rpc().call('filechooser.setFiles', { page: this._page.pageId, node: this._node, files: list });
+  }
+}
+
+/** An open `alert`, `confirm`, `prompt` or `beforeunload`. The page stands still until it is accepted or dismissed. */
+export class Dialog {
+  _page: Page;
+  _msg: any;
+  _handled = false;
+
+  constructor(page: Page, msg: any) {
+    this._page = page;
+    this._msg = msg;
+  }
+
+  page(): Page { return this._page; }
+  type(): string { return String(this._msg.type); }
+  message(): string { return String(this._msg.message ?? ''); }
+  defaultValue(): string { return String(this._msg.defaultValue ?? ''); }
+
+  accept(promptText?: string): Promise<void> { return this._answer('accept', { accept: true, promptText }); }
+  dismiss(): Promise<void> { return this._answer('dismiss', { accept: false }); }
+
+  private async _answer(how: string, answer: any): Promise<void> {
+    if (this._handled) throw new PeriscopeError('invalid', `dialog.${how}: Cannot ${how} dialog which is already handled!`);
+    this._handled = true;
+    await this._page._rpc().call('page.handleDialog', { page: this._page.pageId, ...answer });
+  }
+}
+
+export class WebSocketRoute {
+  _page: Page;
+  _document: number;
+  _socket: string;
+  _url: string;
+  _protocols: string[];
+  _connected = false;
+  _gone = false;
+  _queue: any[] = [];
+  _sending?: Promise<void>;
+  _pageMessage?: Function;
+  _pageClose?: Function;
+  _serverMessage?: Function;
+  _serverClose?: Function;
+
+  constructor(page: Page, document: number, message: any) {
+    this._page = page;
+    this._document = document;
+    this._socket = message.socket;
+    this._url = message.url;
+    this._protocols = message.protocols ?? [];
+  }
+
+  url(): string { return this._url; }
+  protocols(): string[] { return [...this._protocols]; }
+  send(message: string | Uint8Array): void { void this._tell('toPage', shape(message)); }
+  onMessage(handler: (message: Message) => unknown): void { this._pageMessage = handler; }
+  onClose(handler: (code: number | undefined, reason: string | undefined) => unknown): void { this._pageClose = handler; }
+  close(options: { code?: number; reason?: string } = {}): Promise<void> { return this._tell('closePage', options); }
+
+  connectToServer(): WebSocketServerSide {
+    if (this._connected) throw new Error('Already connected to the server');
+    this._connected = true;
+    void this._tell('connect');
+    return {
+      url: () => this._url,
+      protocols: () => this.protocols(),
+      send: (message) => void this._tell('toServer', shape(message)),
+      onMessage: (handler) => { this._serverMessage = handler; },
+      onClose: (handler) => { this._serverClose = handler; },
+      close: (options = {}) => this._tell('closeServer', options),
+      connectToServer: () => { throw new Error('connectToServer must be called on the page-side WebSocketRoute'); },
+    };
+  }
+
+  /** In order: what is told while a call is under way goes together in the next one. */
+  _tell(type: string, more: any = {}): Promise<void> {
+    if (this._gone) return Promise.resolve();
+    this._queue.push({ socket: this._socket, type, ...more });
+    this._sending ??= (async () => {
+      while (this._queue.length) {
+        const messages = this._queue.splice(0);
+        // Fails when the document has just gone, and the socket with it.
+        await this._page._rpc().call('page.answerSockets', { page: this._page.pageId, document: this._document, messages }).catch(() => {});
+      }
+      this._sending = undefined;
+    })();
+    return this._sending;
+  }
+
+  async _handle(handler: Function) {
+    await this._run(handler, this);
+    if (!this._connected) await this._tell('open');
+  }
+
+  async _run(handler: Function, ...args: any[]) {
+    try {
+      await handler(...args);
+    } catch (e: any) {
+      process.stderr.write(`periscope: a handler of the WebSocket ${this._url} failed: ${e?.stack ?? e}\n`);
+    }
+  }
+
+  _onReport(m: any) {
+    if (m.type === 'pageMessage') {
+      if (this._pageMessage) void this._run(this._pageMessage, read(m));
+      else if (this._connected) void this._tell('toServer', { text: m.text, base64: m.base64 });
+    } else if (m.type === 'serverMessage') {
+      if (this._serverMessage) void this._run(this._serverMessage, read(m));
+      else void this._tell('toPage', { text: m.text, base64: m.base64 });
+    } else if (m.type === 'pageClose') {
+      if (this._pageClose) void this._run(this._pageClose, m.code, m.reason);
+      else void this._tell('closeServer', { code: m.code, reason: m.reason });
+    } else if (m.type === 'serverClose') {
+      if (this._serverClose) void this._run(this._serverClose, m.code, m.reason);
+      else void this._tell('closePage', { code: m.code, reason: m.reason });
+    }
+  }
+
+  /** The document, and the socket in it, no longer exist. */
+  _end() {
+    if (this._gone) return;
+    this._gone = true;
+    if (this._pageClose) void this._run(this._pageClose, undefined, undefined);
+    if (this._serverClose) void this._run(this._serverClose, undefined, undefined);
+  }
 }
 
 /** Text as a string, a binary frame as its bytes. */

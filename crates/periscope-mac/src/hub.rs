@@ -1,6 +1,5 @@
 use std::fmt;
-use std::net::IpAddr;
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 use std::time::Duration;
 
 use periscope_core::wire::{self, TabState};
@@ -9,80 +8,15 @@ use serde::Deserialize;
 use tokio::time::Instant;
 use url::{Host, Url};
 
+use crate::api::{HubError, JSON, check, parse_address, plain, read, tls, url_of};
 use crate::device::{DeviceKey, signature};
 use periscope::people::valid_person;
-use crate::live::{LiveObserver, LiveTab};
 use crate::on_runtime;
 use crate::route::{ANSWER, DIAL, LOOKUP, Net, SystemRoutes};
 
 /// derive: a sign-in is renewed before it ends, by longer than one request may take to arrive
 const RENEW_BEFORE: Duration = Duration::from_secs(ANSWER.as_secs() * 2);
 const _: () = assert!(RENEW_BEFORE.as_secs() > LOOKUP.as_secs() + DIAL.as_secs());
-
-/// No variant carries a sign-in or an address with a query.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
-#[uniffi(flat_error)]
-pub enum HubError {
-    #[error("That is not a hub address. Use a name such as hub.example.net.")]
-    BadAddress,
-    #[error("A hub address must start with https. Your tabs would be readable on the way.")]
-    NotEncrypted,
-    #[error("The hub does not accept this Mac's key.")]
-    Refused,
-    #[error("This Mac was removed on the hub. Pair it again to sign in.")]
-    Removed,
-    #[error("This address does not pass this Mac's own sign-in to the hub. Check how the hub is published.")]
-    NotDevice,
-    #[error("This Mac's key could not sign. Pair this Mac again.")]
-    KeyUnusable,
-    #[error("The hub has too many requests waiting. Try again in a few minutes.")]
-    Busy,
-    #[error("This hub cannot pair a Mac yet. Update the hub.")]
-    NoPairing,
-    #[error("The hub calls itself {0}. Enter that address.")]
-    OtherAddress(String),
-    #[error("This address answers, but not as a hub.")]
-    NotAHub,
-    /// What was tried follows the first sentence.
-    #[error("The hub can't be reached.{0}")]
-    Unreachable(String),
-    #[error("This tab is gone from the hub.")]
-    Gone,
-    #[error("The hub answered with error {0}.")]
-    Failed(u16),
-}
-
-/// The hub's origin. HTTPS, except on this Mac itself.
-pub fn parse_address(text: &str) -> Result<Url, HubError> {
-    let text = text.trim();
-    let full = if text.contains("://") {
-        text.to_string()
-    } else {
-        format!("https://{text}")
-    };
-    let url = Url::parse(&full).map_err(|_| HubError::BadAddress)?;
-    let loopback = match url.host().ok_or(HubError::BadAddress)? {
-        Host::Domain(d) => d == "localhost",
-        Host::Ipv4(ip) => IpAddr::from(ip).is_loopback(),
-        Host::Ipv6(ip) => IpAddr::from(ip).is_loopback(),
-    };
-    match url.scheme() {
-        "https" => {}
-        "http" if loopback => {}
-        "http" => return Err(HubError::NotEncrypted),
-        _ => return Err(HubError::BadAddress),
-    }
-    let bare = url.username().is_empty()
-        && url.password().is_none()
-        && url.path() == "/"
-        && url.query().is_none()
-        && url.fragment().is_none();
-    if bare {
-        Ok(url)
-    } else {
-        Err(HubError::BadAddress)
-    }
-}
 
 /// Where a page is, in the parts a window shows; a query never leaves this library. All empty when it is not known.
 #[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
@@ -158,24 +92,6 @@ impl From<wire::Session> for HubSession {
     }
 }
 
-/// One TLS configuration for requests and the live socket.
-pub(crate) fn tls() -> Arc<rustls::ClientConfig> {
-    static PROVIDER: Once = Once::new();
-    PROVIDER.call_once(|| {
-        // The provider the control plane already links. Its replacement is a second TLS library in C.
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-    // Same reason as above: the builder without a named provider takes the one installed here.
-    #[allow(deprecated)]
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Arc::new(config)
-}
-
 /// A short sign-in, held in memory only and sent only as a header to the hub's origin.
 #[derive(Clone)]
 pub(crate) struct Signin {
@@ -190,25 +106,6 @@ pub struct Hub {
     device: String,
     key: Arc<dyn DeviceKey>,
     held: tokio::sync::Mutex<Option<Signin>>,
-}
-
-/// `/api/<parts>`; each part is one path segment, so an id from the hub cannot leave the path.
-pub(crate) fn url_of(base: &Url, parts: &[&str]) -> Url {
-    let mut u = base.clone();
-    u.path_segments_mut()
-        .expect("an http address has a path")
-        .clear()
-        .push("api")
-        .extend(parts);
-    u
-}
-
-/// The header that goes with a JSON body.
-pub(crate) const JSON: (&str, &str) = ("content-type", "application/json");
-
-/// An id, challenge or token from the hub that is safe inside a signed message, a path or a header.
-pub(crate) fn plain(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 impl fmt::Debug for Hub {
@@ -321,26 +218,6 @@ impl Hub {
     }
 }
 
-pub(crate) fn read<T: serde::de::DeserializeOwned>(answer: &[u8]) -> Result<T, HubError> {
-    serde_json::from_slice(answer).map_err(|_| HubError::NotAHub)
-}
-
-/// What a status means to the person.
-pub(crate) fn check(status: u16) -> Result<(), HubError> {
-    match StatusCode::from_u16(status) {
-        Ok(s) if s.is_success() => Ok(()),
-        // A sign-in page in front of the hub answers with a redirect.
-        Ok(s) if s.is_redirection() => Err(HubError::NotAHub),
-        Ok(StatusCode::UNAUTHORIZED) => Err(HubError::Refused),
-        Ok(StatusCode::FORBIDDEN) => Err(HubError::NotDevice),
-        Ok(StatusCode::NOT_FOUND) => Err(HubError::Gone),
-        Ok(StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT) => {
-            Err(HubError::Unreachable(" The server in front of it says it is not running.".into()))
-        }
-        _ => Err(HubError::Failed(status)),
-    }
-}
-
 #[uniffi::export]
 impl Hub {
     /// The hub this Mac was paired with as `device`; nothing is sent yet.
@@ -418,36 +295,11 @@ impl Hub {
     pub async fn hand_back(self: Arc<Self>, id: String) -> Result<HubSession, HubError> {
         self.change(id, "handback").await
     }
-
-    /// Opens the live view of a tab. It reconnects on its own until `close` or the tab is gone.
-    pub fn watch(self: Arc<Self>, id: String, observer: Arc<dyn LiveObserver>) -> Arc<LiveTab> {
-        LiveTab::open(self, id, observer)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn addresses() {
-        let ok = |s: &str| parse_address(s).map(|u| u.origin().ascii_serialization());
-        assert_eq!(ok("nickel.example.net").unwrap(), "https://nickel.example.net");
-        assert_eq!(ok(" https://hub.test:8443/ ").unwrap(), "https://hub.test:8443");
-        assert_eq!(ok("http://127.0.0.1:9000").unwrap(), "http://127.0.0.1:9000");
-        assert_eq!(ok("http://hub.test"), Err(HubError::NotEncrypted));
-        assert_eq!(ok("http://localhost.evil.test"), Err(HubError::NotEncrypted));
-        for bad in [
-            "",
-            "ftp://hub.test",
-            "https://me:pw@hub.test",
-            "https://hub.test/x",
-            "https://hub.test/?token=1",
-            "https://hub.test/#t",
-        ] {
-            assert_eq!(ok(bad), Err(HubError::BadAddress), "{bad}");
-        }
-    }
 
     struct NoRoutes;
 

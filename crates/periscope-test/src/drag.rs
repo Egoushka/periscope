@@ -9,15 +9,7 @@ use serde_json::Value;
 use tokio::time::{timeout_at, Instant};
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::page::Page;
-
-#[derive(Default)]
-pub(crate) struct Dragging {
-    /// What an HTML5 drag carries, from its start until the drop.
-    data: Option<Value>,
-    /// The frame the button went down in, when it is known.
-    source: Option<FrameRef>,
-}
+use crate::page::{Dragging, Page};
 
 /// The options of `drag_to_with`. Any of them can be left at its default.
 #[derive(Debug, Clone, Default)]

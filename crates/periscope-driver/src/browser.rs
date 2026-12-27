@@ -1,14 +1,14 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
 use crate::conn::{Conn, CLOSED_EVENT};
-use crate::downloads::Downloads;
+use crate::downloads::{DownloadEnd, Downloads, Quarantine};
 use crate::engine::{Engine, Protocol};
 use crate::error::{Error, Result};
-use crate::page::Page;
-use crate::popups::Popups;
+use crate::page::{BrowserInner, Page, Popups};
 use crate::types::{ConnectOptions, Cookie, OriginStorage, StorageState};
 
 const STORAGE_JS: &str = include_str!("../js/storage.js");
@@ -39,21 +39,9 @@ pub const ONE_SESSION: &str = "this engine holds one session at a time; use anot
 
 impl Browser {
     pub(crate) fn build(conn: Arc<Conn>, engine: Engine, opts: ConnectOptions, version: String) -> Browser {
-        Browser { inner: Arc::new(BrowserInner { conn, engine, opts, version, pages: Mutex::default(), ctxs: Mutex::default(), popups: Popups::default(), downloads: Downloads::default() }) }
+        let downloads = Arc::new(Downloads::new(conn.clone()));
+        Browser { inner: Arc::new(BrowserInner { conn, engine, opts, version, pages: Mutex::default(), ctxs: Mutex::default(), popups: Popups::default(), downloads }) }
     }
-}
-
-pub(crate) struct BrowserInner {
-    pub conn: Arc<Conn>,
-    pub engine: Engine,
-    pub opts: ConnectOptions,
-    pub version: String,
-    /// Attached pages by target id.
-    pub pages: Mutex<HashMap<String, Page>>,
-    /// Browser contexts this handle created.
-    pub ctxs: Mutex<HashSet<String>>,
-    pub popups: Popups,
-    pub downloads: Downloads,
 }
 
 #[derive(Clone)]
@@ -338,7 +326,7 @@ impl Context {
         for p in self.pages().await.unwrap_or_default() {
             let _ = p.close().await;
         }
-        crate::downloads::release(&self.browser, c).await;
+        self.browser.downloads.release(c).await;
         self.browser.ctxs.lock().unwrap().remove(c);
         self.browser.popups.forget(c);
         self.browser.conn.call("Target.disposeBrowserContext", json!({"browserContextId": c}), None).await.map(|_| ())
@@ -349,6 +337,36 @@ impl Context {
             Some(p) => Ok(p),
             None => self.new_page().await,
         }
+    }
+}
+
+impl Context {
+    /// Writes this context's downloads to `dir` (a path on the engine's side) under the browser's own ids, and stops
+    /// a download that passes the limits. `limit` bounds the bytes of all sessions of this browser together. When
+    /// this fails the context is left refusing downloads.
+    pub async fn quarantine_downloads(&self, dir: &Path, limit: u64) -> Result<Quarantine> {
+        let Some(ctx) = self.ctx.clone() else {
+            return Err(Error::Unsupported("downloads need an isolated context".into()));
+        };
+        self.browser.downloads.quarantine(ctx, dir, limit).await
+    }
+
+    /// Writes this context's downloads to `dir`. A page then reports `Page.downloadWillBegin` for each.
+    pub async fn accept_downloads(&self, dir: &Path) -> Result<()> {
+        let Some(ctx) = &self.ctx else {
+            return Err(Error::Unsupported("downloads need an isolated context".into()));
+        };
+        self.browser.downloads.accept(ctx, dir).await
+    }
+
+    /// Waits until a download ends. The caller bounds the wait.
+    pub async fn download_end(&self, guid: &str) -> Result<DownloadEnd> {
+        self.browser.downloads.end(guid).await
+    }
+
+    pub async fn cancel_download(&self, guid: &str) -> Result<()> {
+        let p = json!({"guid": guid, "browserContextId": self.ctx});
+        self.browser.conn.call("Browser.cancelDownload", p, None).await.map(|_| ())
     }
 }
 

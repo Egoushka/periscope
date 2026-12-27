@@ -1,19 +1,19 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch, OnceCell};
 
-use crate::browser::BrowserInner;
-use crate::conn::{Event, CLOSED_EVENT};
+use crate::conn::{Conn, Event, CLOSED_EVENT};
+use crate::downloads::Downloads;
 use crate::engine::{Engine, Protocol};
 use crate::error::{Error, Result};
 use crate::input::{self, Mods};
 use crate::snapshot::{ElementBox, Seal, Snapshot};
-use crate::types::{Frame, JsError, LayoutMode, MouseButton};
+use crate::types::{ConnectOptions, Frame, JsError, LayoutMode, MouseButton};
 
 mod drag;
 mod frames;
@@ -61,6 +61,51 @@ fn guard_calls() -> [(&'static str, Value); 2] {
 
 /// The page script as one expression that evaluates to its object (`roleOf` and `nameOf` among its members).
 pub const WALKER_JS: &str = include_str!("../js/walker.js");
+
+/// What one browser handle shares with its contexts and pages.
+pub(crate) struct BrowserInner {
+    pub conn: Arc<Conn>,
+    pub engine: Engine,
+    pub opts: ConnectOptions,
+    pub version: String,
+    /// Attached pages by target id.
+    pub pages: Mutex<HashMap<String, Page>>,
+    /// Browser contexts this handle created.
+    pub ctxs: Mutex<HashSet<String>>,
+    pub popups: Popups,
+    pub downloads: Arc<Downloads>,
+}
+
+/// A window that has not made a request yet. It answers few calls before `resume`: one opened with `noopener` answers
+/// none, so anything it needs beforehand is sent with `Page::post`.
+#[derive(Clone)]
+pub struct Popup {
+    pub page: Page,
+    /// Target id of the page that opened it.
+    pub opener: String,
+    pub(crate) resumed: Arc<AtomicBool>,
+}
+
+impl Popup {
+    pub fn resume(&self) {
+        if !self.resumed.swap(true, Ordering::SeqCst) {
+            self.page.post("Runtime.runIfWaitingForDebugger", json!({}));
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Popups {
+    pub(crate) started: OnceCell<()>,
+    pub(crate) listeners: Mutex<HashMap<String, Vec<mpsc::UnboundedSender<Popup>>>>,
+}
+
+impl Popups {
+    /// Ends the streams of a context that closes.
+    pub(crate) fn forget(&self, ctx: &str) {
+        self.listeners.lock().unwrap().remove(ctx);
+    }
+}
 
 #[derive(Clone)]
 pub struct Page {

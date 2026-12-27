@@ -23,7 +23,7 @@ use tokio_socks::tcp::Socks5Stream;
 use tower_service::Service;
 use url::Url;
 
-use crate::hub::HubError;
+use crate::api::HubError;
 
 /// One way to a hub, as this Mac's own settings name it.
 #[derive(Clone, PartialEq, Eq, uniffi::Enum)]

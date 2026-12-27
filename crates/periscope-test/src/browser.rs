@@ -3,17 +3,23 @@ use std::sync::{Arc, Mutex};
 use periscope_driver::{connect_with, ConnectOptions, Cookie, Engine, LayoutMode};
 use periscope_engines::{start_chromium, Running, StartError, StartOptions};
 
-use crate::downloads::DownloadDir;
 use crate::error::{Error, ErrorKind, Result};
 use crate::options::{Config, LaunchOptions, Timeouts};
-use crate::page::Page;
-use crate::popups::Popups;
 
 struct BrowserInner {
     driver: periscope_driver::Browser,
     cfg: Arc<Config>,
     /// The browser process, when this library started it.
     running: Mutex<Option<Running>>,
+}
+
+/// The directory a context's downloads land in; it goes with the value.
+pub(crate) struct DownloadDir(pub(crate) std::path::PathBuf);
+
+impl Drop for DownloadDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// A Chromium reached over CDP: one this library started, or one already running.
@@ -89,11 +95,6 @@ impl Context {
         self.ctx.id()
     }
 
-    pub async fn new_page(&self) -> Result<Page> {
-        let page = self.ctx.new_page().await?;
-        Page::create(page, self.clone()).await
-    }
-
     pub async fn cookies(&self) -> Result<Vec<Cookie>> {
         Ok(self.ctx.cookies().await?)
     }
@@ -119,10 +120,5 @@ impl Context {
         let closed = self.ctx.close().await;
         self.downloads.lock().await.take();
         Ok(closed?)
-    }
-
-    /// The pages this context's pages open from now on.
-    pub async fn popups(&self) -> Result<Popups> {
-        Popups::listen(self, None).await
     }
 }

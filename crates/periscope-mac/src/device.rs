@@ -8,7 +8,7 @@ use hyper::Method;
 use periscope::devices::pairing_code;
 use serde::Deserialize;
 
-use crate::hub::{HubError, JSON, check, parse_address, plain, read, tls, url_of};
+use crate::api::{HubError, JSON, check, parse_address, plain, read, tls, url_of};
 use crate::on_runtime;
 use crate::route::{Net, SystemRoutes};
 

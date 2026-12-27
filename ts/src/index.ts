@@ -3,10 +3,9 @@
 export { expect, Page, Locator, FrameLocator, Request, Response, Route, Context, Browser, APIRequestContext, APIResponse } from './api.ts';
 export type { Context as BrowserContext } from './api.ts';
 export { AxeBuilder } from './axe.ts';
-export { Dialog, Download, FileChooser } from './events.ts';
+export { Dialog, Download, FileChooser, WebSocketRoute } from './api.ts';
 export type { InputFile } from './events.ts';
 export { Clock } from './clock.ts';
-export { WebSocketRoute } from './sockets.ts';
 export type { WebSocketServerSide } from './sockets.ts';
 export { SkipSignal, PeriscopeError, state } from './state.ts';
 import { existsSync, readdirSync } from 'node:fs';

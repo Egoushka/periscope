@@ -1,48 +1,15 @@
 //! Windows opened by a page, for a test context. The browser holds every new window before its first request, so the
 //! caller can set it up (init scripts, viewport) and then let it go on.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc, OnceCell};
+use tokio::sync::{broadcast, mpsc};
 
-use crate::browser::{BrowserInner, Context};
+use crate::browser::Context;
 use crate::conn::CLOSED_EVENT;
 use crate::error::{Error, Result};
-use crate::page::Page;
-
-/// A window that has not made a request yet. It answers few calls before `resume`: one opened with `noopener` answers
-/// none, so anything it needs beforehand is sent with `Page::post`.
-#[derive(Clone)]
-pub struct Popup {
-    pub page: Page,
-    /// Target id of the page that opened it.
-    pub opener: String,
-    resumed: Arc<AtomicBool>,
-}
-
-impl Popup {
-    pub fn resume(&self) {
-        if !self.resumed.swap(true, Ordering::SeqCst) {
-            self.page.post("Runtime.runIfWaitingForDebugger", json!({}));
-        }
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct Popups {
-    started: OnceCell<()>,
-    listeners: Mutex<HashMap<String, Vec<mpsc::UnboundedSender<Popup>>>>,
-}
-
-impl Popups {
-    /// Ends the streams of a context that closes.
-    pub(crate) fn forget(&self, ctx: &str) {
-        self.listeners.lock().unwrap().remove(ctx);
-    }
-}
+use crate::page::{BrowserInner, Page, Popup};
 
 impl Context {
     /// Every window this context's pages open from now on, held until `Popup::resume`.

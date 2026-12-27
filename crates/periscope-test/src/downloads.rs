@@ -6,17 +6,9 @@ use std::time::Duration;
 use periscope_driver::{DownloadEnd, PageEvents};
 use tokio::time::{timeout_at, Instant};
 
-use crate::browser::Context;
+use crate::browser::{Context, DownloadDir};
 use crate::error::{Error, ErrorKind, Result};
 use crate::page::Page;
-
-pub(crate) struct DownloadDir(PathBuf);
-
-impl Drop for DownloadDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn io(what: &str, path: &Path, e: std::io::Error) -> Error {
     Error::new(ErrorKind::Invalid, format!("{what} {}: {e}", path.display()))

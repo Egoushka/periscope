@@ -3,7 +3,6 @@
 //! and Firefox's lack of one cannot.
 
 use bytes::Bytes;
-use crate::lease::SessionRules;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -11,16 +10,16 @@ use hyper::header::{HeaderName, HeaderValue, CONTENT_LENGTH, HOST, UPGRADE};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use periscope_net::rules::{ip_forbidden, name_forbidden, parse_ip_literal, Exemptions};
+use periscope_net::rules::{ip_forbidden, name_forbidden, parse_ip_literal, Exemptions, HostLists};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 
 pub const DEFAULT_PORT: u16 = 9225;
 
@@ -71,6 +70,38 @@ pub type FrameRx = mpsc::Receiver<Bytes>;
 pub enum Refused {
     Request(&'static str),
     Failed,
+}
+
+/// What a session's exit proxy knows beyond the shared one.
+pub struct SessionRules {
+    pub(crate) sites: HostLists,
+    /// A name only the control plane knows. A request for it proves that the session's traffic arrives here.
+    pub(crate) probe: String,
+    pub(crate) proved: AtomicBool,
+    pub(crate) out: mpsc::Sender<Bytes>,
+    pub(crate) ended: watch::Receiver<()>,
+}
+
+impl SessionRules {
+    pub fn permits(&self, host: &str) -> bool {
+        self.sites.permits(host)
+    }
+
+    pub fn is_probe(&self, host: &str) -> bool {
+        if host != self.probe {
+            return false;
+        }
+        if !self.proved.swap(true, Ordering::SeqCst) {
+            let _ = self.out.try_send(Bytes::from_static(b"proved\n"));
+        }
+        true
+    }
+
+    /// Resolves when the lease is over, so that open tunnels end with it.
+    pub fn ended(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut rx = self.ended.clone();
+        async move { while rx.changed().await.is_ok() {} }
+    }
 }
 
 type AcceptFut = Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send>>;

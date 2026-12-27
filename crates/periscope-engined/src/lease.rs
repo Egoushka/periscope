@@ -2,7 +2,7 @@
 //! download folder. The control plane asks for one on the control port and holds the answer open; when that
 //! connection ends, for any reason, the address stops answering and the folder is deleted.
 
-use crate::egress::{Egress, FrameRx, Refused};
+use crate::egress::{Egress, FrameRx, Refused, SessionRules};
 use bytes::Bytes;
 use periscope_net::rules::HostLists;
 use hyper::body::{Body, Frame, SizeHint};
@@ -26,38 +26,6 @@ static NEXT_PORT: AtomicU32 = AtomicU32::new(10240);
 const MAX_QUARANTINE_BYTES: u64 = 1 << 30;
 /// A peer that vanished without closing the connection is noticed when one of these cannot be written.
 const HEARTBEAT: Duration = Duration::from_secs(10);
-
-/// What a session's exit proxy knows beyond the shared one.
-pub struct SessionRules {
-    sites: HostLists,
-    /// A name only the control plane knows. A request for it proves that the session's traffic arrives here.
-    probe: String,
-    proved: AtomicBool,
-    out: mpsc::Sender<Bytes>,
-    ended: watch::Receiver<()>,
-}
-
-impl SessionRules {
-    pub fn permits(&self, host: &str) -> bool {
-        self.sites.permits(host)
-    }
-
-    pub fn is_probe(&self, host: &str) -> bool {
-        if host != self.probe {
-            return false;
-        }
-        if !self.proved.swap(true, Ordering::SeqCst) {
-            let _ = self.out.try_send(Bytes::from_static(b"proved\n"));
-        }
-        true
-    }
-
-    /// Resolves when the lease is over, so that open tunnels end with it.
-    pub fn ended(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let mut rx = self.ended.clone();
-        async move { while rx.changed().await.is_ok() {} }
-    }
-}
 
 pub struct Leases {
     egress: Option<Arc<Egress>>,

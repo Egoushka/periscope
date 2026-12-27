@@ -1,9 +1,10 @@
 //! What the Mac app does in Rust: it runs the control plane inside the app on a socket only this user can open
-//! (`local`) and talks to a hub (`hub`, `live`). Swift calls it through the generated binding.
+//! (`local`) and talks to a hub (`api`, `hub`, `live`). Swift calls it through the generated binding.
 //! The window, the keychain and the page views are Swift's (docs/specs/2026-12-13-two-products.md, 4.2).
 
 uniffi::setup_scaffolding!();
 
+pub mod api;
 pub mod device;
 pub mod hub;
 pub mod live;

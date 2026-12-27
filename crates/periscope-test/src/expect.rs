@@ -4,31 +4,12 @@
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::time::Instant;
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::frames::{split_frames, Scope};
+use crate::frames::wait_assertion;
 use crate::locator::Locator;
 use crate::page::Page;
-use crate::script::{settle, Settled};
 use crate::steps::{Step, TextMatch};
-
-/// Waits for the assertion described by `spec` (`kind` and what it compares to). `None` means it held; `Some` is
-/// what the last attempt saw when the time ran out.
-pub(crate) async fn wait_assertion(page: &Page, steps: &[Step], mut spec: Value, not: bool, limit: Duration, describe: &str) -> Result<Option<Value>> {
-    let (path, last) = split_frames(steps)?;
-    spec["steps"] = json!(last);
-    spec["not"] = json!(not);
-    let deadline = Instant::now() + limit;
-    if !path.is_empty() {
-        return page.assert_in_frame(&path, &spec, deadline, describe).await;
-    }
-    let build = |t: &str| format!("__periscopeTest.waitAssert({}, {})", json!(t), spec);
-    match page.call_in(&Scope::default(), deadline, true, None, &build).await? {
-        Settled::Done(v) => settle(v, describe).map(|_| None),
-        Settled::TimedOut(last) | Settled::Lost(last) => Ok(Some(last)),
-    }
-}
 
 /// How the last attempt's received value reads in a message. Words that name a state are bare, texts are quoted.
 fn received(kind: &str, last: &Value) -> String {

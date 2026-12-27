@@ -4,34 +4,20 @@
 
 use std::time::Duration;
 
-use periscope_driver::{FrameLookup, FrameRef};
+use periscope_driver::FrameLookup;
 use serde_json::{json, Value};
 use tokio::time::{sleep, Instant};
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::locator::Locator;
-use crate::page::{locator_builders, Page};
-use crate::script::{context_lost, settle, Settled};
-use crate::steps::{chain_describe, RoleOptions, Step, TextMatch};
+use crate::page::Page;
+use crate::script::{context_lost, settle, Scope, Settled};
+use crate::steps::{chain_describe, Step};
 
 /// How long one wait stays in a child frame before the frame is looked up again. A frame's first document can be
 /// replaced without its context being destroyed, and then a wait in it would never wake.
 const FIRST_SLICE: Duration = Duration::from_millis(500);
 /// Between two looks at an iframe element whose document is not there yet.
 pub(crate) const FRAME_PAUSE: Duration = Duration::from_millis(20);
-
-/// Where a call runs: the main frame, or a child frame and the iframe elements that lead to it, outermost first.
-#[derive(Clone, Default)]
-pub(crate) struct Scope {
-    pub(crate) frame: Option<FrameRef>,
-    owners: Vec<(Option<FrameRef>, Vec<Step>)>,
-}
-
-impl Scope {
-    pub(crate) fn in_frame(&self) -> bool {
-        self.frame.is_some()
-    }
-}
 
 enum Entry {
     In(Scope),
@@ -274,52 +260,20 @@ pub(crate) fn held_expression(steps: &[Step], op: &str) -> String {
     format!("(globalThis.__periscopeTest && __periscopeTest.peek({}, {{name: '{op}'}}).status === 'ok' ? __periscopeTest.held : null)", json!(steps))
 }
 
-/// Names an iframe; everything made from it is looked up inside that frame. Like a `Locator` it holds the way to
-/// find the frame, not the frame, so a reload of the frame does not break it.
-#[derive(Clone)]
-pub struct FrameLocator {
-    /// The iframe element.
-    owner: Locator,
-}
-
-impl FrameLocator {
-    pub(crate) fn new(owner: Locator) -> FrameLocator {
-        FrameLocator { owner }
+/// Waits for the assertion described by `spec` (`kind` and what it compares to). `None` means it held; `Some` is
+/// what the last attempt saw when the time ran out.
+pub(crate) async fn wait_assertion(page: &Page, steps: &[Step], mut spec: Value, not: bool, limit: Duration, describe: &str) -> Result<Option<Value>> {
+    let (path, last) = split_frames(steps)?;
+    spec["steps"] = json!(last);
+    spec["not"] = json!(not);
+    let deadline = Instant::now() + limit;
+    if !path.is_empty() {
+        return page.assert_in_frame(&path, &spec, deadline, describe).await;
     }
-
-    fn chain(&self, step: Step) -> Locator {
-        self.owner.chain(Step::Frame).chain(step)
-    }
-
-    locator_builders!();
-
-    /// An iframe inside this frame.
-    pub fn frame_locator(&self, selector: &str) -> FrameLocator {
-        self.locator(selector).content_frame()
-    }
-
-    /// The iframe element itself.
-    pub fn owner(&self) -> Locator {
-        self.owner.clone()
-    }
-
-    pub fn first(&self) -> FrameLocator {
-        self.nth(0)
-    }
-
-    pub fn last(&self) -> FrameLocator {
-        self.nth(-1)
-    }
-
-    pub fn nth(&self, index: i64) -> FrameLocator {
-        FrameLocator { owner: self.owner.nth(index) }
-    }
-}
-
-impl Page {
-    /// The frame of the iframe `selector` names.
-    pub fn frame_locator(&self, selector: &str) -> FrameLocator {
-        self.locator(selector).content_frame()
+    let build = |t: &str| format!("__periscopeTest.waitAssert({}, {})", json!(t), spec);
+    match page.call_in(&Scope::default(), deadline, true, None, &build).await? {
+        Settled::Done(v) => settle(v, describe).map(|_| None),
+        Settled::TimedOut(last) | Settled::Lost(last) => Ok(Some(last)),
     }
 }
 

@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use periscope::devices::pairing_code;
 use periscope_mac::device::{DeviceKey, Paired, Pairing};
-use periscope_mac::hub::{Address, Drive, Hub, HubError};
+use periscope_mac::api::HubError;
+use periscope_mac::hub::{Address, Drive, Hub};
 use periscope_mac::live::{Health, Link, LiveInput, LiveObserver};
 use support::key::SoftKey;
 use support::Plain;

@@ -8,8 +8,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 use tokio::sync::{broadcast, watch, OnceCell};
 
-use crate::browser::{BrowserInner, Context};
-use crate::conn::{CLOSED_EVENT, Event};
+use crate::conn::{CLOSED_EVENT, Conn, Event};
 use crate::error::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,15 +18,16 @@ pub enum DownloadEnd {
 }
 
 pub(crate) struct Downloads {
+    conn: Arc<Conn>,
     quarantined: OnceCell<()>,
     ledger: Arc<Mutex<Ledger>>,
     started: OnceCell<()>,
     ended: watch::Sender<HashMap<String, DownloadEnd>>,
 }
 
-impl Default for Downloads {
-    fn default() -> Self {
-        Downloads { quarantined: OnceCell::new(), ledger: Arc::default(), started: OnceCell::new(), ended: watch::channel(HashMap::new()).0 }
+impl Downloads {
+    pub(crate) fn new(conn: Arc<Conn>) -> Self {
+        Downloads { conn, quarantined: OnceCell::new(), ledger: Arc::default(), started: OnceCell::new(), ended: watch::channel(HashMap::new()).0 }
     }
 }
 
@@ -214,149 +214,135 @@ impl Drop for Quarantine {
     }
 }
 
-impl Context {
-    /// Writes this context's downloads to `dir` (a path on the engine's side) under the browser's own ids, and stops
-    /// a download that passes the limits. `limit` bounds the bytes of all sessions of this browser together. When
-    /// this fails the context is left refusing downloads.
-    pub async fn quarantine_downloads(&self, dir: &Path, limit: u64) -> Result<Quarantine> {
-        let Some(ctx) = self.ctx.clone() else {
-            return Err(Error::Unsupported("downloads need an isolated context".into()));
-        };
-        let shared = &self.browser.downloads;
-        shared.quarantined.get_or_init(|| async { keep_ledger(&self.browser) }).await;
+impl Downloads {
+    /// `Context::quarantine_downloads` for the context `ctx`.
+    pub(crate) async fn quarantine(self: &Arc<Self>, ctx: String, dir: &Path, limit: u64) -> Result<Quarantine> {
+        self.quarantined.get_or_init(|| async { self.keep_ledger() }).await;
         {
-            let mut l = shared.ledger.lock().unwrap();
+            let mut l = self.ledger.lock().unwrap();
             l.limit = limit;
             l.owners.insert(dir.into(), Owner { ctx: ctx.clone(), files: Vec::new(), kept: 0, hold: false, held: Vec::new() });
         }
-        let made = Quarantine { ledger: shared.ledger.clone(), dir: dir.into() };
+        let made = Quarantine { ledger: self.ledger.clone(), dir: dir.into() };
         let p = json!({"behavior": "allowAndName", "browserContextId": ctx, "downloadPath": dir, "eventsEnabled": true});
-        if let Err(e) = self.browser.conn.call("Browser.setDownloadBehavior", p, None).await {
-            let _ = deny(&self.browser, &ctx).await;
+        if let Err(e) = self.conn.call("Browser.setDownloadBehavior", p, None).await {
+            let _ = self.deny(&ctx).await;
             return Err(e);
         }
         Ok(made)
     }
 
-    /// Writes this context's downloads to `dir`. A page then reports `Page.downloadWillBegin` for each.
-    pub async fn accept_downloads(&self, dir: &Path) -> Result<()> {
-        let Some(ctx) = &self.ctx else {
-            return Err(Error::Unsupported("downloads need an isolated context".into()));
-        };
-        self.browser.downloads.started.get_or_init(|| async { follow(&self.browser) }).await;
+    /// `Context::accept_downloads` for the context `ctx`.
+    pub(crate) async fn accept(self: &Arc<Self>, ctx: &str, dir: &Path) -> Result<()> {
+        self.started.get_or_init(|| async { self.follow() }).await;
         let p = json!({"behavior": "allowAndName", "browserContextId": ctx, "downloadPath": dir, "eventsEnabled": true});
-        self.browser.conn.call("Browser.setDownloadBehavior", p, None).await.map(|_| ())
+        self.conn.call("Browser.setDownloadBehavior", p, None).await.map(|_| ())
     }
 
     /// Waits until a download ends. The caller bounds the wait.
-    pub async fn download_end(&self, guid: &str) -> Result<DownloadEnd> {
-        let mut rx = self.browser.downloads.ended.subscribe();
+    pub(crate) async fn end(&self, guid: &str) -> Result<DownloadEnd> {
+        let mut rx = self.ended.subscribe();
         loop {
             if let Some(end) = rx.borrow_and_update().get(guid) {
                 return Ok(end.clone());
             }
-            if self.browser.conn.is_closed() || rx.changed().await.is_err() {
+            if self.conn.is_closed() || rx.changed().await.is_err() {
                 return Err(Error::Closed);
             }
         }
     }
 
-    pub async fn cancel_download(&self, guid: &str) -> Result<()> {
-        let p = json!({"guid": guid, "browserContextId": self.ctx});
-        self.browser.conn.call("Browser.cancelDownload", p, None).await.map(|_| ())
-    }
-}
-
-/// Ends the downloads of a context that is about to go. The browser reports nothing for them afterwards, so they would
-/// hold their slots for good.
-pub(crate) async fn release(browser: &BrowserInner, ctx: &str) {
-    let running: Vec<String> = {
-        let l = browser.downloads.ledger.lock().unwrap();
-        if !l.owners.values().any(|o| o.ctx == ctx) {
-            return;
-        }
-        l.running.keys().cloned().collect()
-    };
-    let _ = deny(browser, ctx).await;
-    for guid in running {
-        if stop(browser, ctx, &guid).await {
-            if let Some(r) = browser.downloads.ledger.lock().unwrap().running.get_mut(&guid) {
-                r.refused = true;
+    /// Ends the downloads of a context that is about to go. The browser reports nothing for them afterwards, so they
+    /// would hold their slots for good.
+    pub(crate) async fn release(&self, ctx: &str) {
+        let running: Vec<String> = {
+            let l = self.ledger.lock().unwrap();
+            if !l.owners.values().any(|o| o.ctx == ctx) {
+                return;
+            }
+            l.running.keys().cloned().collect()
+        };
+        let _ = self.deny(ctx).await;
+        for guid in running {
+            if self.stop(ctx, &guid).await {
+                if let Some(r) = self.ledger.lock().unwrap().running.get_mut(&guid) {
+                    r.refused = true;
+                }
             }
         }
     }
-}
 
-/// The browser cancels a download only for the context that owns it, and nobody knows which that is.
-async fn cancel(browser: &BrowserInner, guid: &str) {
-    let all = browser.downloads.ledger.lock().unwrap().contexts();
-    for ctx in all {
-        if stop(browser, &ctx, guid).await {
-            return;
+    /// The browser cancels a download only for the context that owns it, and nobody knows which that is.
+    async fn cancel(&self, guid: &str) {
+        let all = self.ledger.lock().unwrap().contexts();
+        for ctx in all {
+            if self.stop(&ctx, guid).await {
+                return;
+            }
         }
     }
-}
 
-/// True when the download is this context's.
-async fn stop(browser: &BrowserInner, ctx: &str, guid: &str) -> bool {
-    browser.conn.call("Browser.cancelDownload", json!({"guid": guid, "browserContextId": ctx}), None).await.is_ok()
-}
+    /// True when the download is this context's.
+    async fn stop(&self, ctx: &str, guid: &str) -> bool {
+        self.conn.call("Browser.cancelDownload", json!({"guid": guid, "browserContextId": ctx}), None).await.is_ok()
+    }
 
-/// Counts every download of the browser. It never waits for an answer, so that it falls behind on no event.
-fn keep_ledger(browser: &Arc<BrowserInner>) {
-    let mut rx = browser.conn.subscribe();
-    let weak = Arc::downgrade(browser);
-    tokio::spawn(async move {
-        loop {
-            let ev = rx.recv().await;
-            let Some(browser) = weak.upgrade() else { break };
-            let Some((over, full)) = browser.downloads.ledger.lock().unwrap().heard(ev) else { break };
-            if over.is_none() && full.is_empty() {
-                continue;
+    /// Counts every download of the browser. It never waits for an answer, so that it falls behind on no event.
+    fn keep_ledger(self: &Arc<Self>) {
+        let mut rx = self.conn.subscribe();
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let ev = rx.recv().await;
+                let Some(downloads) = weak.upgrade() else { break };
+                let Some((over, full)) = downloads.ledger.lock().unwrap().heard(ev) else { break };
+                if over.is_none() && full.is_empty() {
+                    continue;
+                }
+                tokio::spawn(async move {
+                    if let Some(guid) = over {
+                        downloads.cancel(&guid).await;
+                    }
+                    for ctx in full {
+                        let _ = downloads.deny(&ctx).await;
+                    }
+                });
             }
-            tokio::spawn(async move {
-                if let Some(guid) = over {
-                    cancel(&browser, &guid).await;
-                }
-                for ctx in full {
-                    let _ = deny(&browser, &ctx).await;
-                }
-            });
-        }
-    });
-}
+        });
+    }
 
-async fn deny(browser: &BrowserInner, ctx: &str) -> Result<()> {
-    browser.conn.call("Browser.setDownloadBehavior", json!({"behavior": "deny", "browserContextId": ctx}), None).await.map(|_| ())
-}
+    async fn deny(&self, ctx: &str) -> Result<()> {
+        self.conn.call("Browser.setDownloadBehavior", json!({"behavior": "deny", "browserContextId": ctx}), None).await.map(|_| ())
+    }
 
-fn follow(browser: &Arc<BrowserInner>) {
-    let mut rx = browser.conn.subscribe();
-    let weak = Arc::downgrade(browser);
-    tokio::spawn(async move {
-        loop {
-            match rx.recv().await {
-                Ok(ev) if ev.method == CLOSED_EVENT => break,
-                Ok(ev) if ev.method == "Browser.downloadProgress" => {
-                    let end = match ev.params["state"].as_str() {
-                        Some("completed") => DownloadEnd::Completed(ev.params["filePath"].as_str().map(PathBuf::from)),
-                        Some("canceled") => DownloadEnd::Canceled,
-                        _ => continue,
-                    };
-                    let (Some(browser), Some(guid)) = (weak.upgrade(), ev.params["guid"].as_str()) else { continue };
-                    browser.downloads.ended.send_modify(|m| {
-                        m.insert(guid.to_string(), end);
-                    });
+    fn follow(self: &Arc<Self>) {
+        let mut rx = self.conn.subscribe();
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) if ev.method == CLOSED_EVENT => break,
+                    Ok(ev) if ev.method == "Browser.downloadProgress" => {
+                        let end = match ev.params["state"].as_str() {
+                            Some("completed") => DownloadEnd::Completed(ev.params["filePath"].as_str().map(PathBuf::from)),
+                            Some("canceled") => DownloadEnd::Canceled,
+                            _ => continue,
+                        };
+                        let (Some(downloads), Some(guid)) = (weak.upgrade(), ev.params["guid"].as_str()) else { continue };
+                        downloads.ended.send_modify(|m| {
+                            m.insert(guid.to_string(), end);
+                        });
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
                 }
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(_) => break,
             }
-        }
-        // Wakes the waiters, which then see the closed connection.
-        if let Some(browser) = weak.upgrade() {
-            browser.downloads.ended.send_modify(|_| {});
-        }
-    });
+            // Wakes the waiters, which then see the closed connection.
+            if let Some(downloads) = weak.upgrade() {
+                downloads.ended.send_modify(|_| {});
+            }
+        });
+    }
 }
 
 #[cfg(test)]

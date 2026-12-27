@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use periscope_mac::device::{DeviceKey, Paired, Pairing};
-use periscope_mac::hub::{Hub, HubError};
+use periscope_mac::api::HubError;
+use periscope_mac::hub::Hub;
 use periscope_mac::live::{Health, Link, LiveObserver};
 use periscope_mac::route::{Route, SystemRoutes};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
@@ -62,7 +63,7 @@ fn run<F: Future<Output = ()>>(test: impl FnOnce() -> F) {
     tokio::runtime::Runtime::new().unwrap().block_on(test());
 }
 
-// The provider the app itself uses (src/hub.rs).
+// The provider the app itself uses (src/api.rs).
 #[allow(deprecated)]
 fn acceptor(name: &str, by: &Issuer<'static, KeyPair>) -> TlsAcceptor {
     let key = KeyPair::generate().unwrap();

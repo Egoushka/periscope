@@ -3,22 +3,11 @@
 
 use base64::Engine as _;
 use periscope_driver::PageEvents;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::time::{timeout_at, Duration, Instant};
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::page::Page;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LoadState {
-    Load,
-    #[serde(rename = "domcontentloaded")]
-    DomContentLoaded,
-    #[serde(rename = "networkidle")]
-    NetworkIdle,
-}
+use crate::page::{LoadState, Page};
 
 /// What a paused request is told to do.
 #[derive(Debug, Clone)]

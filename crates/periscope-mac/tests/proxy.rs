@@ -4,7 +4,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use periscope_mac::device::DeviceKey;
-use periscope_mac::hub::{Hub, HubError};
+use periscope_mac::api::HubError;
+use periscope_mac::hub::Hub;
 use periscope_mac::route::{Route, SystemRoutes};
 
 struct Plain;
