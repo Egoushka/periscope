@@ -24,7 +24,7 @@ A control plane (`crates/periscope`) owns sessions, saved profiles and memory li
 
 ## Where it stands
 
-periscope is at version 0.1.0 (git tag `v0.1.0`). Images are published to `ghcr.io/egoushka/periscope` and `ghcr.io/egoushka/periscope-session` when a `v*` tag is pushed ([.github/workflows/ci.yml](../../.github/workflows/ci.yml)). Some behaviour is covered only by tests against fake endpoints; the places where that matters are marked "not verified" in these pages.
+periscope is at version 0.1.4 (git tag `v0.1.4`). Images are published to `ghcr.io/egoushka/periscope` and `ghcr.io/egoushka/periscope-session` when a `v*` tag is pushed ([.github/workflows/ci.yml](../../.github/workflows/ci.yml)). Some behaviour is covered only by tests against fake endpoints; the places where that matters are marked "not verified" in these pages.
 
 ## Where to go next
 

@@ -1,6 +1,6 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".github/readme/banner-dark.svg">
-  <img alt="periscope: A browser that an AI agent drives over MCP while you watch the same session live, take over for a login or a captcha, and hand back." src=".github/readme/banner-light.svg" width="100%">
+  <source media="(max-width: 600px)" srcset=".github/readme/welcome-phone.svg">
+  <img alt="periscope: a browser with two steering wheels. An AI agent drives, you sit beside it. Passwords, cards and one-time codes are never the agent's to type." src=".github/readme/welcome.svg" width="100%">
 </picture>
 
 <p>
@@ -8,30 +8,78 @@
   <a href="LICENSE"><img alt="Licence: MIT" src="https://img.shields.io/badge/licence-MIT-5f5a51"></a>
 </p>
 
-A browser that an AI agent drives over MCP while you watch the same session live, take over for a login or a captcha, and hand back.
+Give your agent a browser you can step into: it stops at passwords and payments, you take over in the same session, and it carries on.
 
-<!-- readme:status:start -->
-**Active**. I work on it this month.
-<!-- readme:status:end -->
+## What you can hand an agent
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".github/readme/demo-dark.svg">
-  <img alt="Terminal recording: an agent reads a page over MCP; a private address is refused (real run, docs/demo.txt)" src=".github/readme/demo-light.svg">
-</picture>
+- **A signed-in page, without your password.** The agent is refused the password field and calls `handoff`. You open the same session in your browser, type, and hand back. The agent goes on with the signed-in session and does not get the pages you used. Try it with [examples/handoff](examples/handoff/demo.py).
+- **Risky work, with a yes or no from you.** On a payment, bank, password-manager or account-security page, and for an upload, a download or a script, the step waits for your answer in the web UI. No answer in a minute is a no. One call stops all your agents at once. The known addresses are a list, so a site it does not name is not caught ([rules](docs/contract.md#asking-the-person-approvals)).
+- **Your Playwright specs, without Playwright.** `periscope-test` is a Rust runner that takes specs as they are, imports included. On one suite of 121 cases on a 24-core machine, the median run took 98 s against 158 s, with 1.0 GiB of peak memory against 3.7 GiB ([how it was measured](docs/measurements/2026-12-18-console.md)). `periscope-test bench --against playwright` measures yours.
+- **One page on four screens in one call.** `screenshot_devices` returns phone, tablet, laptop and desktop pictures of the page the agent is on, with that session's cookies. Ask your agent to check a layout it just changed. Chromium only ([contract](docs/contract.md#device-pictures-screenshot_devices-tool)).
+- **Cheap reading, a real browser only when needed.** The `fetch` tier reads a page as text with no browser engine. The `request` tool returns text, links, a feed or one JSON field. With `engine: auto`, periscope picks the lightest engine that fits ([MCP tools](docs/guide/mcp.md)).
+- **A fence around what it reaches.** A `read` session cannot type or submit. Private network addresses are refused, `allow` and `deny` host lists limit a session, page text comes back marked as untrusted, and each call lands in an audit trail ([safety rules](docs/guide/safety.md)).
 
-<sub>One real run, quoted from <a href="docs/demo.txt">docs/demo.txt</a>: an MCP client opens a session on the `fetch` tier, reads a public page, and is refused a loopback address.</sub>
+## Sign in for your agent
 
-## Why
+This starts a small shop on your machine, a headless browser with a throwaway profile, and periscope. The script plays the agent over MCP. You play the person. You need Rust, Node 24 or later, Python 3 and a Chromium or Chrome; it was run on Linux.
 
-An agent that browses through a real website is hard to see and hard to trust. The person running it cannot watch what the agent does, cannot step in when a page asks for a captcha, a sign-in, or a card number, and cannot be sure the agent will not type secrets into the wrong place. periscope gives the agent and the person the same browser session: the agent drives it through tools, the person can watch it and take control for the steps that must stay human. It is for developers and operators who run agents that need a real browser and need a human hand-off path.
+```sh
+git clone --depth 1 https://github.com/Egoushka/periscope && cd periscope
+cargo build -p periscope
+(cd ui && npm ci && npm run build)
+CHROMIUM_BIN=/path/to/chrome python3 examples/handoff/demo.py
+```
 
-## Who uses it
+The agent opens the sign-in page, tries the password field and is stopped:
 
-| Person | Job | How |
-| --- | --- | --- |
-| Developer building an agent | Let an agent read or act on web pages while keeping a person in the loop | Point the agent at `/mcp` and call `session_open`, then `navigate` and other tools ([MCP tools](docs/guide/mcp.md)) |
-| Operator running an agent | Watch a live session and handle a login, captcha, or payment when the agent asks | Open the web UI, take over the session, do the step, hand back ([Take over and hand back](docs/guide/handoff.md)) |
-| Team self-hosting browser automation | Run a browser the agent can use without giving it passwords or access to private network addresses | Start the control plane and engines with Docker Compose; keep secrets in environment variables ([Quickstart](docs/guide/quickstart.md)) |
+```text
+> navigate /login
+  url: http://127.0.0.1:40551/login
+  <untrusted-page-content>
+  - heading "Sign in" [ref=e1] [level=1]
+  ...
+        - textbox "Password" [ref=e8] [type=password] [field=password] [required] [value-hidden]
+  ...
+  </untrusted-page-content>
+
+> type the password
+  Refused: the page marks its value as hidden. Call handoff(reason) so the person enters it themselves; the page is not read back afterwards.
+```
+
+The script then prints a link and a one-run owner token. Sign in to the web UI, open the session that needs you, type any email and password into the page, press Sign in, then Hand back to the agent:
+
+```text
+> handoff (returns when you hand back)
+  The person handed the session back. Page content is withheld because the reason was sensitive.
+  url: http://127.0.0.1:40551
+
+> navigate /orders
+  url: http://127.0.0.1:40551/orders
+  <untrusted-page-content>
+  - heading "Your orders" [ref=e1] [level=1]
+  - list [ref=e2]
+    - listitem "Order 1041: two notebooks, shipped" [ref=e3]
+    - listitem "Order 1042: one desk lamp, packing" [ref=e4]
+  </untrusted-page-content>
+```
+
+The orders page only opens for a signed-in visitor. The agent reads it, and never saw what you typed.
+
+## Run your specs
+
+[examples/specs](examples/specs/signup.spec.ts) holds two ordinary Playwright specs. You need Rust, Node 22.18 or later and a Chromium or Chrome. No `npm install`: in a checkout the runner uses its own package.
+
+```sh
+cargo build -p periscope-test
+CHROMIUM_BIN=/path/to/chrome target/debug/periscope-test run --config examples/specs/playwright.config.ts
+```
+
+```text
+✓  1/2 ./signup.spec.ts: joining greets the person (631ms)
+✓  2/2 ./signup.spec.ts: the form starts empty (117ms)
+
+2 passed (830ms)
+```
 
 ## Quickstart
 
@@ -79,62 +127,69 @@ tool navigate "{\"session\":\"$SESSION\",\"url\":\"https://example.com\"}" | tee
 grep -q 'Example Domain' page.txt
 ```
 
-A real run of these calls is recorded in [docs/demo.txt](docs/demo.txt) (including a refused request to a non-public address). The same call to `http://127.0.0.1:8080/healthz` through a session answers `navigation refused: a non-public address is not reachable`.
+A real run of these calls is recorded in [docs/demo.txt](docs/demo.txt) (including a refused request to a non-public address). Ask the same session for `https://127.0.0.1/` and it answers `navigation refused: a non-public address is not reachable`.
 
-To run real browsers and the live view, use Docker Compose (`chromium`, `firefox`, `moli`, `lightpanda`); see [Quickstart](docs/guide/quickstart.md).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/readme/demo-dark.svg">
+  <img alt="Terminal recording: an agent reads a page over MCP; a private address is refused (real run, docs/demo.txt)" src=".github/readme/demo-light.svg">
+</picture>
+
+<sub>One real run, quoted from <a href="docs/demo.txt">docs/demo.txt</a>: an MCP client opens a session on the `fetch` tier, reads a public page, and is refused a loopback address.</sub>
+
+## Connect your agent
+
+With the quickstart running, point any MCP client that speaks Streamable HTTP at `/mcp` with the agent token. In Claude Code:
+
+```sh
+claude mcp add --transport http periscope http://127.0.0.1:8080/mcp --header "Authorization: Bearer $PERISCOPE_AGENT_TOKEN"
+```
+
+To run the four browser engines as containers, use Docker Compose; see the [Compose quickstart](docs/guide/quickstart.md) and [deploy/compose.yaml](deploy/compose.yaml). The published images are release 0.1.4. Asking you before a risky step, `run_code`, the stop call and the act token (an agent token that may type) came after it, so build from source for those.
 
 ## What it does
 
-- **One session for an agent and a person.** The agent drives it over MCP at `/mcp` (Streamable HTTP, bearer tokens);
-  you watch and take over in the web UI. The tools are in [MCP tools](docs/guide/mcp.md).
-- **Hand-off.** The agent calls `handoff` with a reason and waits. You do the step in the live view and hand back. It
-  can pass `done_when` (a URL pattern or a text) so control returns on its own ([Take over and hand back](docs/guide/handoff.md)).
-- **Five engines.** `fetch` reads pages as text; `moli`, `lightpanda`, `chromium` and `firefox` run a page.
-  With `engine: auto` it picks the lightest one that works. The engines run in separate containers behind the
-  supervisor `periscope-engined`; engine details are in [session/README.md](session/README.md).
-- **Saved profiles.** The owner can save a session's cookies and storage, encrypted with an age key
-  (`PERISCOPE_PROFILE_KEY`), and start later sessions from it.
-- **Limits on what an agent can reach.** `read` sessions cannot type or submit; `allow` and `deny` host lists are
-  enforced on every connection on Chromium and moli and refused elsewhere; addresses that are not public are refused
-  ([Safety rules](docs/guide/safety.md)).
-
-## Measured
-
-| Claim | Source | Date | Reproduced |
-| --- | --- | --- | --- |
-| MCP tool list and session contract are defined in code and docs (15 tools listed in `docs/contract.md`: session_open, navigate, snapshot, click, type, select, fill_form, screenshot, wait_for, tabs, back, handoff, session_close, request, search) | [docs/contract.md](docs/contract.md) "MCP" and "Request kernel"/"Federated search" sections; [crates/periscope/src/mcp.rs](crates/periscope/src/mcp.rs) | 2026-12-19 (read from source) | Source inspected; not executed as a live MCP call in this run |
-| Control-plane and driver fast tests are defined as `cargo test -p periscope -p periscope-driver` and UI tests as `npm test` in `ui/` | [CLAUDE.md](CLAUDE.md) "Building and testing"; [.github/workflows/ci.yml](.github/workflows/ci.yml) `unit` job | 2026-12-19 (read from source) | Not run in this environment (no shell tool in this session); CI workflow defines the same commands |
-| A real fetch-tier MCP session can open a page and refuses a non-public address | [docs/demo.txt](docs/demo.txt) (recorded run) | 2026-12-19 (file inspected) | Recorded output present in repo; not re-run in this session |
-
-What is not measured yet:
-- End-to-end agent task success rate on real websites (how often an agent completes a task without human help). A measurement would run a fixed set of tasks against public test sites, record success/failure per task, and publish the script and log.
-- Time and memory overhead of a session per engine under load. A measurement would start N sessions per engine, record RSS and response times, and publish the command and raw output.
-- How often hand-off is needed on real sites. A measurement would log `handoff` reasons across a defined task set and report counts by reason.
-
-## What it does not do
-
-- It does not give an agent your passwords or card numbers. Password, card, and one-time-code fields are refused for the agent; the agent calls `handoff` instead.
-- It does not publish a port or handle TLS (the encryption used by HTTPS). Put a reverse proxy in front of the control plane.
-- It does not block private networks for UDP (a network protocol used by some real-time browser features). Compose cannot filter UDP by destination; use host firewall rules.
-- The `fetch` tier runs no scripts. `allow`/`deny` host lists are enforced on `chromium` and `moli`; `firefox`, `lightpanda` and `fetch` refuse a session that has them.
-- It is not a hosted service. You run it yourself.
-- Firefox has no request filter, so only the check at navigation time applies to it; page-initiated requests are not filtered the same way as on Chromium-family engines ([Safety rules](docs/guide/safety.md)).
+- **One session for an agent and a person.** The agent drives it over MCP at `/mcp` (bearer tokens). You watch and take over in the web UI.
+- **Hand-off.** `handoff` carries a reason and waits. With `done_when` (a URL pattern or a text) control returns on its own ([take over and hand back](docs/guide/handoff.md)).
+- **Five engines.** `fetch` reads pages as text; `moli`, `lightpanda`, `chromium` and `firefox` run them. The engines run in separate containers behind the supervisor `periscope-engined` ([session/README.md](session/README.md)).
+- **Saved profiles.** The owner can save a session's cookies and storage, encrypted with an age key (`PERISCOPE_PROFILE_KEY`), and start later sessions from it.
+- **Scripts.** `run_code` runs several steps as one small [Rhai](https://rhai.rs/book/) script that you read before it runs.
 
 ## How it works
 
-periscope is a Rust workspace. `crates/periscope` is the control plane: it owns sessions, saved profiles, limits, the web UI API (REST and WebSocket), and the MCP endpoint at `/mcp`. `crates/periscope-driver` drives browser engines over CDP (Chrome DevTools Protocol) and WebDriver BiDi. `crates/periscope-engined` runs inside each engine container and exposes the engine's debugging port and health stats. `crates/periscope-e2e` holds end-to-end tests against real engines. `ui/` is the Angular web UI.
+periscope is a Rust workspace. `crates/periscope` is the control plane: sessions, profiles, limits, the web UI API and the MCP endpoint. `crates/periscope-driver` drives engines over CDP (Chrome DevTools Protocol) and WebDriver BiDi, and the test runner in `crates/periscope-test` is built on the same driver. `ui/` is the Angular web UI. It is a preview, version 0.1.4.
 
-Five engines are supported: `fetch` (text only, built in), `moli`, `lightpanda`, `chromium`, and `firefox`. With `engine: auto`, periscope picks the lightest available engine that fits the job.
+## What it does not do
 
-## Status
+- It does not give an agent your passwords or card numbers. Password, card and one-time-code fields are refused; the agent hands off instead.
+- It opens pages over HTTPS only, unless you set `PERISCOPE_ALLOW_HTTP=1`.
+- It does not publish a port or handle TLS. Put a reverse proxy in front of the control plane.
+- It does not block private networks for UDP (used by some real-time browser features). Use host firewall rules.
+- `allow` and `deny` host lists work on `chromium` and `moli`; the other engines refuse a session that has them. Firefox has no request filter, so only the address check at navigation applies.
+- `periscope-test` drives Chromium only, supports [a subset of Playwright's calls](docs/test/library.md), and is not on npm yet. A single click is slower than Playwright's ([66.9 ms against 47.0 ms median](docs/measurements/2026-12-24-runner-speed.md)).
+- It is not a hosted service. You run it yourself.
 
-Preview, version 0.1.4 (workspace version in [Cargo.toml](Cargo.toml), 2026-12-25). The control plane and driver have automated tests in CI; real-engine end-to-end tests run in CI against the four browser engines. See [docs/guide/index.md](docs/guide/index.md) for current scope notes.
+## Where it is going
+
+| | State | Source |
+|---|---|---|
+| Agent and person sharing one live browser session | Works today | [examples/handoff](examples/handoff/demo.py) |
+| Playwright specs on a Rust runner | Works today from source | [docs/test/library.md](docs/test/library.md) |
+| `npm install -D @periscope/test` brings the runner | Planned | [the npm package](docs/test/library.md#the-npm-package) |
+| A Mac app you use as your main browser, with agents beside you | In progress | [spec](docs/specs/2026-12-13-two-products.md), [mac/](mac) |
+| Tests on Firefox | Planned | [VISION.md](VISION.md) |
+| Passkey sign-in and several people on one hub | Planned | [#179](https://github.com/Egoushka/periscope/issues/179), [#177](https://github.com/Egoushka/periscope/issues/177) |
+| Agent tokens limited to chosen sites | Planned | [#186](https://github.com/Egoushka/periscope/issues/186) |
+| DNS and UDP leaks closed or recorded for each engine | Planned | [#202](https://github.com/Egoushka/periscope/issues/202) |
+| Encrypted backup of saved profiles | Planned | [#174](https://github.com/Egoushka/periscope/issues/174) |
+| Recorded flows you can replay | Idea | [VISION.md](VISION.md) |
+| Signed bot identity (Web Bot Auth) and tools a site offers agents (WebMCP) | Idea, internal prototypes | [VISION.md](VISION.md#whats-next) |
 
 ## Help and feedback
 
 - Docs: [Guide](docs/guide/index.md), [MCP tools](docs/guide/mcp.md), [Configuration](docs/guide/configuration.md), [Safety rules](docs/guide/safety.md), [Troubleshooting](docs/guide/troubleshooting.md)
 - Contract (rules an agent and a person can rely on): [docs/contract.md](docs/contract.md)
 - Measured claims: [docs/claims.md](docs/claims.md)
+- Playwright-style runner: [library](docs/test/library.md), [moving scripts over](docs/test/adoption.md)
 - Problems and missing features: [open an issue](https://github.com/Egoushka/periscope/issues/new/choose). Include the engine, image tag or commit, what you did, and the output with tokens removed.
 - Questions and ideas: [Discussions](https://github.com/Egoushka/periscope/discussions)
 - Security problems: [report privately](https://github.com/Egoushka/periscope/security/advisories/new)
