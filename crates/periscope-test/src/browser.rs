@@ -112,7 +112,7 @@ impl Context {
         Ok(self.ctx.storage_export().await?)
     }
 
-    pub async fn storage_import(&self, state: &periscope_driver::StorageState) -> Result<()> {
+    pub async fn storage_import(&self, state: &periscope_driver::StorageState) -> Result<periscope_driver::StorageImportResult> {
         Ok(self.ctx.storage_import(state).await?)
     }
 

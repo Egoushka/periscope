@@ -201,6 +201,38 @@ async fn import_skips_non_http_origins() {
     assert!(fake.calls_of("Page.navigate").is_empty());
 }
 
+#[tokio::test]
+async fn restore_skips_an_origin_that_redirected_elsewhere() {
+    let restored: Arc<Mutex<Vec<String>>> = Arc::default();
+    let r2 = restored.clone();
+    let fake = start(cdp_handler(move |e| {
+        if e == "location.href" {
+            // The page redirected to a different origin than the one we imported.
+            Ok(json!("http://other.test/"))
+        } else if e.contains(".restore(") {
+            r2.lock().unwrap().push(e.to_string());
+            Ok(Value::Null)
+        } else {
+            Ok(Value::Null)
+        }
+    }))
+    .await;
+    let b = connect(&fake.http, Engine::Chromium).await.unwrap();
+    let ctx = b.new_context().await.unwrap();
+    let st = StorageState {
+        cookies: vec![],
+        origins: vec![OriginStorage {
+            origin: "http://a.test".into(),
+            local_storage: vec![("k".into(), "v".into())],
+            indexed_db: Value::Null,
+        }],
+    };
+    let result = ctx.storage_import(&st).await.unwrap();
+    assert!(restored.lock().unwrap().is_empty(), "restore must not run on a redirected page");
+    assert_eq!(result.skipped, vec!["http://a.test".to_string()]);
+    assert!(fake.calls_of("Page.navigate").iter().any(|c| c.params["url"] == "http://a.test/robots.txt"));
+}
+
 fn snap(nodes: Value) -> Snapshot {
     serde_json::from_value(json!({"url": "http://x.test/", "title": "T", "nodes": nodes})).unwrap()
 }

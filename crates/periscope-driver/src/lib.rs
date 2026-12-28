@@ -35,4 +35,4 @@ pub use cast::Screencast;
 pub use device::{Device, DEVICES};
 pub use page::{FrameLookup, FrameRef, NavigationResponse, Page, PageEvent, PageEvents, Popup, Progress, WALKER_JS};
 pub use snapshot::{snapshot_diff, Control, ElementBox, Node, Seal, Snapshot};
-pub use types::{ConnectOptions, Cookie, Frame, JsError, LayoutMode, MouseButton, OriginStorage, StorageState};
+pub use types::{ConnectOptions, Cookie, Frame, JsError, LayoutMode, MouseButton, OriginStorage, StorageImportResult, StorageState};

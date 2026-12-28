@@ -36,6 +36,14 @@ pub struct StorageState {
     pub origins: Vec<OriginStorage>,
 }
 
+/// What `Context::storage_import` reports: origins whose page redirected elsewhere were skipped.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StorageImportResult {
+    /// Saved origins that were not restored because the page had redirected to a different origin.
+    pub skipped: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JsError {

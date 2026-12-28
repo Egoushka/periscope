@@ -9,7 +9,7 @@ use crate::downloads::{DownloadEnd, Downloads, Quarantine};
 use crate::engine::{Engine, Protocol};
 use crate::error::{Error, Result};
 use crate::page::{BrowserInner, Page, Popups};
-use crate::types::{ConnectOptions, Cookie, OriginStorage, StorageState};
+use crate::types::{ConnectOptions, Cookie, OriginStorage, StorageImportResult, StorageState};
 
 const STORAGE_JS: &str = include_str!("../js/storage.js");
 
@@ -302,15 +302,22 @@ impl Context {
         Ok(StorageState { cookies, origins })
     }
     /// Sets cookies, then for each origin opens a temporary page on `<origin>/robots.txt` and restores its storage.
-    pub async fn storage_import(&self, state: &StorageState) -> Result<()> {
+    /// An origin whose page redirected elsewhere is skipped and named in the result.
+    pub async fn storage_import(&self, state: &StorageState) -> Result<StorageImportResult> {
         self.set_cookies(&state.cookies).await?;
+        let mut skipped = Vec::new();
         for o in &state.origins {
-            if origin_of(&o.origin).is_none() {
+            let saved = origin_of(&o.origin);
+            if saved.is_none() {
                 continue;
             }
             let page = self.new_page().await?;
             let res = async {
                 page.goto(&format!("{}/robots.txt", o.origin.trim_end_matches('/'))).await?;
+                if origin_of(&page.url().await.unwrap_or_default()) != saved {
+                    skipped.push(o.origin.clone());
+                    return Ok(Value::Null);
+                }
                 let data = serde_json::to_string(o).map_err(|e| Error::protocol(e.to_string()))?;
                 page.evaluate(&format!("{STORAGE_JS}.restore({data})")).await
             }
@@ -318,7 +325,7 @@ impl Context {
             let _ = page.close().await;
             res?;
         }
-        Ok(())
+        Ok(StorageImportResult { skipped })
     }
     /// Closes the context and its pages (a no-op for the default context).
     pub async fn close(&self) -> Result<()> {
