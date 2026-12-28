@@ -1,4 +1,8 @@
 //! Owns the sessions: open, close, hand-off, escalation, profiles, audit. One context per session.
+
+mod flows;
+pub use flows::RecordingInfo;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -144,6 +148,8 @@ const STOP_URL_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 pub struct Who {
     pub person: String,
     pub tier: Caller,
+    /// The call is one of an agent's tools, which never reaches the session of a person's own run.
+    pub via_tools: bool,
 }
 
 impl Who {
@@ -151,6 +157,7 @@ impl Who {
         Who {
             person: person.into(),
             tier,
+            via_tools: false,
         }
     }
 
@@ -234,11 +241,19 @@ struct Session {
     /// Set when `auto` had to settle for the fetch tier: what the session lacks and which engines refused it.
     degraded: Option<String>,
     url_at_handoff: String,
+    /// The session of a flow the person runs: theirs for as long as it lives.
+    persons_run: bool,
+    /// The hand-off under way is private whatever its reason says.
+    private_asked: bool,
     /// Pages the person clicked or typed on since they got control; kept from the agent at hand-back
     /// when the hand-off was sensitive, the person asked for it, or the agent never asked for the take-over.
     acted_on: Vec<String>,
     /// The person took control without the agent asking.
     unasked: bool,
+    /// How many times they did: a run of a flow that sees this move is stopped, however soon they hand back.
+    takeovers: u64,
+    /// Name, who started it and the steps so far, while the session is recorded.
+    recording: Option<(String, crate::flow::By, crate::flow::capture::Capture)>,
     /// Serializes rendered transports on this session's one page.
     render_lock: Arc<tokio::sync::Mutex<()>>,
     viewers: Arc<AtomicUsize>,
@@ -256,7 +271,7 @@ impl Session {
             // The routes turn a device into its person before asking; anything else that comes with one sees nothing.
             Caller::Device => false,
         };
-        self.person == who.person && may
+        !(self.persons_run && who.via_tools) && self.person == who.person && may
     }
 
     /// The caller identity this session was opened with, for work the control plane does on its behalf.
@@ -264,6 +279,7 @@ impl Session {
         Who {
             person: self.person.clone(),
             tier: self.owner_tier,
+            via_tools: false,
         }
     }
 }
@@ -762,6 +778,10 @@ impl Manager {
         // An approval for a write is for the address the agent named.
         scope.writes_stay_on_origin = true;
         scope.refuse_write_redirect = Some(|url| crate::risk::sensitive_address(url).is_some());
+        // A redirect is not asked about, so from an address that was not either it may not lead to one that commits.
+        if block_url.is_some_and(|url| !crate::risk::commits(url)) {
+            scope.refuse_redirect = Some(crate::risk::commits);
+        }
         Ok((page, scope, engine, render_lock))
     }
 
@@ -1042,7 +1062,11 @@ impl Manager {
         url: &str,
         timeout: std::time::Duration,
     ) -> Result<crate::driver_seam::RenderedPage, ManagerError> {
-        match page.render_page(url).await {
+        let went = match crate::risk::commits(url) {
+            true => page.render_page(url).await,
+            false => page.render_page_held(url, crate::risk::commits).await,
+        };
+        match went {
             Ok(rendered) => {
                 let _ = self.blocked_note(id).await;
                 Ok(rendered)
@@ -1709,6 +1733,19 @@ impl Manager {
     // ---- open / close ----
 
     pub async fn open(&self, req: OpenRequest) -> Result<SessionView, ManagerError> {
+        self.open_as(req, false).await
+    }
+
+    /// A session for a flow the person runs, which no agent tool can reach.
+    pub async fn open_persons_run(&self, req: OpenRequest) -> Result<SessionView, ManagerError> {
+        self.open_as(req, true).await
+    }
+
+    async fn open_as(
+        &self,
+        req: OpenRequest,
+        persons_run: bool,
+    ) -> Result<SessionView, ManagerError> {
         let pinned_engine =
             if req.engine == "auto" {
                 None
@@ -1885,10 +1922,14 @@ impl Manager {
                 last_activity: now,
                 cost,
                 escalated_from: None,
+                recording: None,
                 degraded,
                 url_at_handoff: String::new(),
+                persons_run,
+                private_asked: false,
                 acted_on: Vec::new(),
                 unasked: req.driver == Driver::Human,
+                takeovers: 0,
                 render_lock: Arc::new(tokio::sync::Mutex::new(())),
                 viewers: Arc::new(AtomicUsize::new(0)),
                 released: Arc::new(Notify::new()),
@@ -2116,7 +2157,7 @@ impl Manager {
             )));
         }
         s.last_activity = util::unix_now();
-        Ok((s.page.clone(), s.policy))
+        Ok((s.writing_page(), s.policy))
     }
 
     /// Whether a person has driven this session: what was downloaded then is theirs, name included.
@@ -2163,7 +2204,9 @@ impl Manager {
         s.url_at_handoff = s.page.url().await.unwrap_or_default();
         // Sticky until the hand-back: a `handoff` call made while the person already drives must not turn
         // their own take-over into one the agent asked for.
-        s.unasked |= s.handoff.reason().is_none();
+        let unasked = s.handoff.reason().is_none();
+        s.unasked |= unasked;
+        s.takeovers += u64::from(unasked);
         s.last_activity = util::unix_now();
         s.audit.record(actor, "takeover", "person took over", "ok");
         // The page is the person's now: their downloads do not wait, and a question about the agent's step is moot.
@@ -2184,6 +2227,20 @@ impl Manager {
         done_when: Option<DoneWhen>,
         actor: &str,
     ) -> Result<SessionView, ManagerError> {
+        self.request_handoff_as(who, id, reason, done_when, actor, false)
+            .await
+    }
+
+    /// `private`: what the person does stays from agents, whatever the reason says.
+    async fn request_handoff_as(
+        &self,
+        who: &Who,
+        id: &str,
+        reason: &str,
+        done_when: Option<DoneWhen>,
+        actor: &str,
+        private: bool,
+    ) -> Result<SessionView, ManagerError> {
         let mut sessions = self.sessions.lock().await;
         let s = visible_mut(&mut sessions, id, who)?;
         s.handoff
@@ -2191,6 +2248,7 @@ impl Manager {
             .map_err(|e| ManagerError::Conflict(e.to_string()))?;
         s.last_activity = util::unix_now();
         s.done_when = done_when;
+        s.private_asked = private;
         s.url_at_handoff = s.page.url().await.unwrap_or_default();
         let cond = s
             .done_when
@@ -2262,6 +2320,7 @@ impl Manager {
             .map_err(|e| ManagerError::Conflict(e.to_string()))?;
         s.page.hold_downloads(true).await;
         let after = s.page.url().await.unwrap_or_default();
+        let private = std::mem::take(&mut s.private_asked) || private;
         let before = s.url_at_handoff.clone();
         let acted = std::mem::take(&mut s.acted_on);
         let unasked = std::mem::take(&mut s.unasked);
@@ -2440,7 +2499,7 @@ impl Manager {
             // The hand-back blocks only the first and last page. Every page the person acts on in between
             // is recorded here, or the agent could go `back` to a page that showed what the person typed.
             (
-                s.page.clone(),
+                s.writing_page(),
                 !matches!(ev.kind.as_str(), "move" | "scroll"),
             )
         };

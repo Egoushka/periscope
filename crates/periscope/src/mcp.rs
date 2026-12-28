@@ -1,5 +1,7 @@
 //! MCP server (Streamable HTTP at `/mcp`). Tools call the session manager; page text is always
 //! wrapped as untrusted, actions return snapshot diffs, safety refusals name `handoff`.
+mod flow_tools;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +11,7 @@ use axum::http::{StatusCode, header, request::Parts};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
-use periscope_driver::snapshot_diff;
+use periscope_driver::{Seal, snapshot_diff};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig};
@@ -38,6 +40,7 @@ use crate::stop;
 use crate::safety::{Policy, Write, redact_url};
 
 mod ask;
+pub(crate) use ask::goto_question;
 mod code;
 mod devices;
 pub use devices::DevicesP;
@@ -53,7 +56,10 @@ pub struct Caller {
 
 impl Caller {
     fn who(&self) -> Who {
-        Who::new(self.person.clone(), self.tier)
+        Who {
+            via_tools: true,
+            ..Who::new(self.person.clone(), self.tier)
+        }
     }
 }
 
@@ -301,16 +307,18 @@ pub struct Mcp {
     tool_router: ToolRouter<Self>,
 }
 
+const MOVED_UNDER_STEP: &str = "not done: the page changed since the step was judged. Take a new snapshot.";
+
 impl Mcp {
     pub fn new(m: Arc<Manager>) -> Self {
         Mcp {
             m,
-            tool_router: Self::tool_router(),
+            tool_router: Self::tool_router() + Self::flow_router(),
         }
     }
 
     pub fn tool_names() -> Vec<String> {
-        Self::tool_router()
+        (Self::tool_router() + Self::flow_router())
             .list_all()
             .into_iter()
             .map(|t| t.name.to_string())
@@ -534,14 +542,29 @@ impl Mcp {
     }
 
     pub async fn navigate(&self, c: &Caller, p: NavigateP) -> Out {
-        let page = self.moving_page(c, &p.session).await?;
+        let mut page = self.moving_page(c, &p.session).await?;
         let mut refused = false;
         let r = async {
             if let Err(e) = self.m.guard_navigate(&p.url).await {
                 refused = true;
                 return Err(format!("navigation refused: {e}"));
             }
-            if let Err(e) = page.goto(&p.url).await {
+            if self.clear_goto(c, &p.session, &p.url).await? {
+                // The person took a while: the session must still be the agent's to move.
+                page = self.moving_page(c, &p.session).await?;
+            }
+            // A redirect is not asked about, so from an address that was not either it may not lead to one that commits.
+            let went = match crate::risk::commits(&p.url) {
+                true => page.goto(&p.url).await,
+                false => page.goto_held(&p.url, crate::risk::commits).await,
+            };
+            if let Err(periscope_driver::Error::Held(to)) = &went {
+                return Err(format!(
+                    "not done: the address redirects to {}, which pays, sends or deletes, and that was not requested. Navigate there yourself: the person is asked.",
+                    redact_url(to)
+                ));
+            }
+            if let Err(e) = went {
                 let blocked = self.m.blocked_note(&p.session).await.ok().flatten();
                 return Err(blocked.map_or(e.to_string(), |b| format!("{e}\n{b}")));
             }
@@ -604,12 +627,18 @@ impl Mcp {
     }
 
     pub async fn click(&self, c: &Caller, p: ClickP) -> Out {
+        self.click_on(c, p, None).await
+    }
+
+    /// `on`: the seal of the node a replayed step was judged on. The element must still be that one.
+    pub(crate) async fn click_on(&self, c: &Caller, p: ClickP, on: Option<&Seal>) -> Out {
         let (page, policy) = self.acting_page(c, &p.session).await.map_err(mgr)?;
         let r = match self
             .clear_write(c, &p.session, &page, policy, Write::Click, "click", &[&p.reference], &[])
             .await
         {
             Err(e) => Err(e),
+            Ok(judged) if on.is_some_and(|seal| *seal != judged[0].seal) => Err(MOVED_UNDER_STEP.into()),
             Ok(judged) => match guarded_click(&*page, policy, &judged[0]).await {
                 Ok(()) => self.view(&c.who(), &p.session, false, None).await,
                 Err(e) => Err(guard(e)),
@@ -620,12 +649,18 @@ impl Mcp {
     }
 
     pub async fn type_text(&self, c: &Caller, p: TypeP) -> Out {
+        self.type_on(c, p, None).await
+    }
+
+    /// `on`: the seal of the node a replayed step was judged on. The element must still be that one.
+    pub(crate) async fn type_on(&self, c: &Caller, p: TypeP, on: Option<&Seal>) -> Out {
         let (page, policy) = self.acting_page(c, &p.session).await.map_err(mgr)?;
         let r = match self
             .clear_write(c, &p.session, &page, policy, Write::Type, "type", &[&p.reference], &[&p.text])
             .await
         {
             Err(e) => Err(e),
+            Ok(judged) if on.is_some_and(|seal| *seal != judged[0].seal) => Err(MOVED_UNDER_STEP.into()),
             Ok(judged) => match guarded_type(&*page, policy, &judged[0], &p.text).await {
                 Ok(()) => self.view(&c.who(), &p.session, false, None).await,
                 Err(e) => Err(guard(e)),
@@ -642,12 +677,18 @@ impl Mcp {
     }
 
     pub async fn select(&self, c: &Caller, p: SelectP) -> Out {
+        self.select_on(c, p, None).await
+    }
+
+    /// `on`: the seal of the node a replayed step was judged on. The element must still be that one.
+    pub(crate) async fn select_on(&self, c: &Caller, p: SelectP, on: Option<&Seal>) -> Out {
         let (page, policy) = self.acting_page(c, &p.session).await.map_err(mgr)?;
         let r = match self
             .clear_write(c, &p.session, &page, policy, Write::Select, "select", &[&p.reference], &[&p.value])
             .await
         {
             Err(e) => Err(e),
+            Ok(judged) if on.is_some_and(|seal| *seal != judged[0].seal) => Err(MOVED_UNDER_STEP.into()),
             Ok(judged) => match guarded_select(&*page, policy, &judged[0], &p.value).await {
                 Ok(()) => self.view(&c.who(), &p.session, false, None).await,
                 Err(e) => Err(guard(e)),
@@ -1473,6 +1514,9 @@ mod tests {
         let mut names = Mcp::tool_names();
         names.sort();
         let mut want = [
+            "flow_list",
+            "flow_record",
+            "flow_run",
             "session_open",
             "navigate",
             "snapshot",
@@ -2883,7 +2927,7 @@ mod tests {
     async fn rest_screenshot_of_a_withheld_page_returns_no_image() {
         let (m, mcp, _d) = setup();
         let id = session_id(&mcp.session_open(&owner(), open("act")).await.unwrap());
-        mcp.navigate(&owner(), nav(&id, "https://shop.test/pay"))
+        mcp.navigate(&owner(), nav(&id, "https://shop.test/card"))
             .await
             .unwrap();
         let task = {

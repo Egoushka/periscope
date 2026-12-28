@@ -199,8 +199,8 @@ async fn a_file_a_hidden_input_holds_is_named_before_the_step() {
     for place in ["page", "shadow", "frame"] {
         rig.navigate(&id, &format!("/upload.html?where={place}")).await;
         let asks = rig.answer_asks("once").await;
-        let send = ref_for(&rig.snapshot_full(&id).await, &["button", "\"Send\""]);
-        rig.call_ok("click", json!({"session": id, "ref": send})).await;
+        let next = ref_for(&rig.snapshot_full(&id).await, &["button", "\"Next\""]);
+        rig.call_ok("click", json!({"session": id, "ref": next})).await;
         assert_eq!(asks.classes(), ["upload"], "{place}");
         let said = asks.actions().concat();
         assert!(said.contains(&format!("\"{place}-payslip.pdf\"")), "{place}: {said}");

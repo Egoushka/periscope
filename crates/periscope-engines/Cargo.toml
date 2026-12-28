@@ -11,4 +11,5 @@ libc = "0.2"
 tempfile = "3"
 
 [dev-dependencies]
+periscope-driver = { path = "../periscope-driver" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

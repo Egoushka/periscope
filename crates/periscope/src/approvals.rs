@@ -31,6 +31,8 @@ pub enum Class {
     Download,
     Script,
     SensitivePage,
+    /// A step that pays, sends or deletes, asked every time: one yes says nothing about the next.
+    Commit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -53,6 +55,7 @@ pub enum Kind {
     Download,
     Script,
     Request,
+    Navigate,
 }
 
 /// An element or a file the step acts on. Both words come from the page.
@@ -259,7 +262,7 @@ impl Approvals {
             return Err(Verdict::Refused);
         }
         // A step with no site of its own can not be told from the next one, so it is asked every time.
-        let until_stopped = (!ask.site.is_empty()).then(|| Covers {
+        let until_stopped = (!ask.site.is_empty() && ask.class != Class::Commit).then(|| Covers {
             class: ask.class,
             site: ask.site.clone(),
             why: ask.why.clone(),

@@ -7,7 +7,8 @@ use periscope_driver::{Node, Snapshot};
 
 use super::target::describe;
 use super::{
-    By, Expect, Flow, Header, MAX_STEPS, Method, Step, Var, address_template, host_of, tidy,
+    By, Expect, Flow, Header, MAX_STEPS, Method, Step, Var, address_template, host_of, origin_of,
+    readings, tidy,
 };
 use crate::handoff::origin_path;
 
@@ -33,6 +34,8 @@ pub struct Recorder {
     secret: Option<Secret>,
     /// Refs that were ever secret: a "show password" button must not reveal them to the recording.
     secret_refs: HashSet<String>,
+    in_flight: usize,
+    person_waiting: bool,
 }
 
 fn headings(snap: &Snapshot) -> BTreeSet<String> {
@@ -52,6 +55,132 @@ fn text_field(n: &Node) -> bool {
 
 fn tick_box(n: &Node) -> bool {
     n.tag == "input" && matches!(n.input_type.as_deref(), Some("checkbox" | "radio"))
+}
+
+/// A name under which a code, a card or a key is typed, on a field the page does not mark as secret. Wider than
+/// the rule for writing (`safety::sensitive_reason`): a wrong guess costs a person step, a miss leaves the value
+/// in the file.
+fn names_a_secret(name: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "key",
+        "apikey",
+        "secretkey",
+        "privatekey",
+        "accesskey",
+        "secret",
+        "passphrase",
+        "phrase",
+        "mnemonic",
+        "seed",
+        "pin",
+        "otp",
+        "totp",
+        "mfa",
+        "2fa",
+        "sms",
+        "cvv",
+        "cvv2",
+        "cvc",
+        "cvc2",
+        "iban",
+        "recovery",
+        "voucher",
+        "ключ",
+        "ключа",
+        "ключем",
+        "ключом",
+        "пін",
+        "пин",
+        "смс",
+        "ваучер",
+    ];
+    // Codes that are an address, a discount or a choice from a public list.
+    const PUBLIC: &[&str] = &[
+        "zip",
+        "postal",
+        "post",
+        "country",
+        "area",
+        "promo",
+        "discount",
+        "coupon",
+        "referral",
+        "dial",
+        "dialing",
+        "dialling",
+        "language",
+        "currency",
+        "bar",
+        "qr",
+        "поштовий",
+        "почтовый",
+        "країни",
+        "страны",
+        "міста",
+        "города",
+    ];
+    readings(name).iter().any(|text| {
+        let words: Vec<&str> = text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        words.iter().enumerate().any(|(i, w)| {
+            if let Some(kind) = w.strip_suffix("codes").or_else(|| w.strip_suffix("code")) {
+                let beside = [i.checked_sub(1), Some(i + 1)];
+                let public = beside
+                    .iter()
+                    .filter_map(|j| words.get((*j)?))
+                    .any(|n| PUBLIC.contains(n));
+                return !PUBLIC.contains(&kind) && !(kind.is_empty() && public);
+            }
+            WORDS.contains(w)
+                || w.ends_with("card")
+                || w.ends_with("cards")
+                || w.ends_with("token")
+                || ["парол", "секрет", "токен", "фраз"]
+                    .iter()
+                    .any(|stem| w.starts_with(stem))
+                // "картинка" is a picture.
+                || (w.starts_with("карт") && !w.starts_with("картин"))
+                || (w.starts_with("код")
+                    && !["країни", "страны", "міста", "города"]
+                        .iter()
+                        .any(|n| words.get(i + 1) == Some(n))
+                    && !["поштовий", "почтовый"]
+                        .iter()
+                        .any(|n| i > 0 && words[i - 1] == *n))
+        })
+    })
+}
+
+fn keeps_out_of_the_file(n: &Node) -> bool {
+    [
+        Some(&n.name),
+        n.field_name.as_ref(),
+        n.id.as_ref(),
+        n.placeholder.as_ref(),
+        n.title.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|s| names_a_secret(s))
+}
+
+/// A card number, whatever the field is called: 13 to 19 digits, grouped or not, that pass the Luhn check.
+fn card_number(value: &str) -> bool {
+    let digits: Option<Vec<u32>> = value
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '.' | '\u{a0}'))
+        .map(|c| c.to_digit(10))
+        .collect();
+    digits.is_some_and(|d| {
+        let luhn = d.iter().rev().enumerate().map(|(i, &v)| match i % 2 {
+            0 => v,
+            _ if v > 4 => v * 2 - 9,
+            _ => v * 2,
+        });
+        (13..=19).contains(&d.len()) && luhn.sum::<u32>() % 10 == 0
+    })
 }
 
 fn variable(vars: &mut BTreeMap<String, Var>, node: &Node, value: &str) -> String {
@@ -108,6 +237,8 @@ impl Recorder {
             field: None,
             secret: None,
             secret_refs: HashSet::new(),
+            in_flight: 0,
+            person_waiting: false,
         }
     }
 
@@ -156,11 +287,14 @@ impl Recorder {
         let appeared = headings(now)
             .into_iter()
             .find(|h| !headings_before.contains(h));
+        // What a page says after a secret may repeat it, or be what the secret opened: no later heading is kept.
+        let secret = self.steps.iter().any(|s| s.params.secret.is_some());
         let vars = &self.head.vars;
         let Some(step) = self.steps.last_mut() else {
             return;
         };
         let moved = url != origin_path(&url_before);
+        let appeared = appeared.filter(|_| !secret);
         let stays = matches!(
             step.method,
             Method::Fill | Method::SelectOption | Method::Check | Method::Uncheck
@@ -197,12 +331,15 @@ impl Recorder {
 
     fn on_element(&mut self, method: Method, before: &Snapshot, reference: &str) -> Option<Step> {
         let mut step = Step::new(method);
+        step.origin = origin_of(&before.url);
         step.target = Some(describe(&tidy(before.clone()), reference)?);
         Some(step)
     }
 
     fn secret_field(&self, n: &Node) -> bool {
         n.redacted
+            || (n.editable || text_field(n) || matches!(n.tag.as_str(), "textarea" | "select"))
+                && keeps_out_of_the_file(n)
             || n.reference
                 .as_ref()
                 .is_some_and(|r| self.secret_refs.contains(r))
@@ -220,7 +357,9 @@ impl Recorder {
 
     pub fn back(&mut self, before: &Snapshot) {
         self.observe(before);
-        self.add(Step::new(Method::GoBack), before);
+        let mut step = Step::new(Method::GoBack);
+        step.origin = origin_of(&before.url);
+        self.add(step, before);
     }
 
     pub fn click(&mut self, before: &Snapshot, reference: &str) {
@@ -256,8 +395,14 @@ impl Recorder {
         let Some(node) = before.find(reference) else {
             return;
         };
-        // A refused field never reaches here; this holds if a guard upstream ever fails to.
-        if self.secret_field(node) {
+        if self.secret_field(node) || card_number(value) {
+            // A field the page marks is refused upstream; one only its name or its value gives away is the
+            // person's on replay.
+            if !node.redacted {
+                let name = variable(&mut BTreeMap::new(), node, "");
+                let name = name.trim_matches(['{', '}']).to_string();
+                self.person_step(before, "type it yourself and go on", Some(name));
+            }
             return;
         }
         let Some(mut step) = self.on_element(method, before, reference) else {
@@ -272,10 +417,30 @@ impl Recorder {
         self.add(step, before);
     }
 
+    /// An agent's action is on its way to the page and not yet written down: what a person does in an agent's
+    /// recording meanwhile is written after it.
+    pub fn acting(&mut self) {
+        self.in_flight += 1;
+    }
+
+    pub fn acted(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if std::mem::take(&mut self.person_waiting) {
+            // An action that was dropped half way is still counted; it must not hold the step back.
+            let others = std::mem::take(&mut self.in_flight);
+            self.person_elsewhere();
+            self.in_flight = others;
+        }
+    }
+
     // ---- what a person does ----
 
     /// A person acted during an agent's recording: the step is kept, what they did is not.
     pub fn person_elsewhere(&mut self) {
+        if self.in_flight > 0 {
+            self.person_waiting = true;
+            return;
+        }
         if self
             .steps
             .last()
@@ -297,6 +462,7 @@ impl Recorder {
             return;
         }
         let mut step = Step::new(Method::Person);
+        step.origin = origin_of(&before.url);
         step.params.reason = Some(reason.into());
         step.params.secret = secret;
         self.add(step, before);
@@ -484,6 +650,10 @@ impl Recorder {
 
     /// The flow, with the last field and result written from `now` when the recorder may look.
     pub fn finish(mut self, now: Option<&Snapshot>) -> Flow {
+        if std::mem::take(&mut self.person_waiting) {
+            self.in_flight = 0;
+            self.person_elsewhere();
+        }
         if let Some(now) = now {
             if !self.in_secret(now) {
                 self.flush(now);

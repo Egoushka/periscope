@@ -1,6 +1,6 @@
 (function () {
   const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'META', 'LINK', 'TITLE']);
-  const NAME_FROM_CONTENT = new Set(['button', 'link', 'heading', 'option', 'tab', 'menuitem', 'cell', 'columnheader', 'rowheader', 'checkbox', 'radio', 'switch', 'treeitem', 'listitem', 'caption', 'legend', 'label', 'tooltip']);
+  const NAME_FROM_CONTENT = new Set(['button', 'link', 'heading', 'option', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'cell', 'columnheader', 'rowheader', 'checkbox', 'radio', 'switch', 'treeitem', 'listitem', 'caption', 'legend', 'label', 'tooltip']);
   const SENSITIVE_AC = /^(cc-|one-time-code|current-password|new-password)/;
   const INPUT_ROLE = { button: 'button', submit: 'button', reset: 'button', image: 'button', checkbox: 'checkbox', radio: 'radio', range: 'slider', number: 'spinbutton', search: 'searchbox', email: 'textbox', tel: 'textbox', url: 'textbox', text: 'textbox', password: 'textbox', date: 'textbox', 'datetime-local': 'textbox', month: 'textbox', week: 'textbox', time: 'textbox', color: 'textbox', file: 'button' };
   const TAG_ROLE = { A: 'link', BUTTON: 'button', SELECT: 'combobox', TEXTAREA: 'textbox', OPTION: 'option', IMG: 'img', H1: 'heading', H2: 'heading', H3: 'heading', H4: 'heading', H5: 'heading', H6: 'heading', UL: 'list', OL: 'list', LI: 'listitem', NAV: 'navigation', MAIN: 'main', HEADER: 'banner', FOOTER: 'contentinfo', ASIDE: 'complementary', FORM: 'form', TABLE: 'table', TR: 'row', TD: 'cell', TH: 'columnheader', P: 'paragraph', DIALOG: 'dialog', FIELDSET: 'group', LABEL: 'label', SUMMARY: 'button', PRE: 'code', BLOCKQUOTE: 'blockquote', IFRAME: 'iframe', HR: 'separator', PROGRESS: 'progressbar', ARTICLE: 'article', SECTION: 'region', LEGEND: 'legend', CAPTION: 'caption' };
@@ -52,7 +52,8 @@
 
   function roleOf(el) {
     const explicit = attr(el, 'role');
-    if (explicit) return explicit.split(/\s+/)[0];
+    // A role is matched in any case, as browsers read it.
+    if (explicit) return explicit.trim().toLowerCase().split(/\s+/)[0];
     const t = read(el, 'tagName');
     if (t === 'INPUT') return INPUT_ROLE[(read(el, 'type') || 'text').toLowerCase()] || 'textbox';
     if (t === 'A' && !call(el, 'hasAttribute', 'href')) return null;
@@ -184,12 +185,86 @@
     const plain = read(el, 'tagName') === 'BUTTON' || read(el, 'tagName') === 'OPTION' || (read(el, 'tagName') === 'INPUT' && SENT_AS_WRITTEN.has((read(el, 'type') || '').toLowerCase()));
     return plain ? call(el, 'getAttribute', 'value') : null;
   }
+  // Buttons and links by their role, in any case, and by their element.
+  const ACTING_ROLES = new Set(['button', 'link', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'switch', 'option', 'treeitem']);
+  const actingRole = (el) => (call(el, 'getAttribute', 'role') || '').toLowerCase().split(/\s+/).some((r) => ACTING_ROLES.has(r));
+  const CONTROLS = 'a, area, button, summary, input[type=button], input[type=submit], input[type=reset], input[type=image]';
+  const isControl = (n) => read(n, 'nodeType') === 1 && (is(n, CONTROLS) || actingRole(n));
+  // What a control says besides its name: the text it shows, and the alt, aria-label, title and SVG title of it and of
+  // everything inside it, through shadow roots and slots. The words of an icon are often nowhere else.
+  function says(el) {
+    const found = new Set();
+    const note = (t) => { const s = collapse(t); if (s) found.add(s); };
+    const visit = (n) => {
+      for (const a of ['alt', 'aria-label', 'title']) note(call(n, 'getAttribute', a));
+      // SVG's <title>; the tag of HTML's own is in capitals.
+      if (read(n, 'tagName') === 'title') note(read(n, 'textContent'));
+      const root = read(n, 'shadowRoot');
+      if (root) inside(root);
+      if (read(n, 'tagName') === 'SLOT') {
+        for (const c of call(n, 'assignedNodes', { flatten: true })) {
+          if (read(c, 'nodeType') === 3) note(read(c, 'data'));
+          else if (read(c, 'nodeType') === 1) { visit(c); inside(c); }
+        }
+      }
+    };
+    const inside = (from) => {
+      note(contentText(from));
+      for (const c of call(from, 'querySelectorAll', '*')) visit(c);
+    };
+    visit(el);
+    inside(el);
+    return Array.from(found);
+  }
+  // Named once in a snapshot: a clickable card is around everything in it.
+  let named = null;
+  function control(el) {
+    let c = named && named.get(el);
+    if (!c) {
+      const tag = read(el, 'tagName').toLowerCase();
+      const link = tag === 'a' || tag === 'area';
+      const role = roleOf(el) || (link ? 'link' : '');
+      const href = link ? call(el, 'getAttribute', 'href') || call(el, 'getAttribute', 'xlink:href') : null;
+      c = { role, name: nameOf(el, role), tag, href: leads(docOf(el), href), says: says(el) };
+      if (named) named.set(el, c);
+    }
+    return c;
+  }
+  // The buttons and links a press on `el` uses as well: those around it, as the press's own event goes (through slots
+  // and open shadow roots), and whatever a label hands the press to.
+  function within(el) {
+    const found = new Set();
+    const climb = (from) => {
+      for (let n = from; n; n = read(n, 'assignedSlot') || up(n)) {
+        if (n !== el && isControl(n)) found.add(n);
+        const held = read(n, 'tagName') === 'LABEL' && read(n, 'control');
+        if (held && held !== el && !found.has(held)) { found.add(held); climb(held); }
+      }
+    };
+    climb(el);
+    return Array.from(found, control);
+  }
+  // The button Enter presses from `el`: the first submit button of its form in tree order, which may stand outside
+  // the form (`form="…"`) or not be shown.
+  let defaults = null;
+  function enterOf(el) {
+    const f = read(el, 'form') || around(el, 'form');
+    if (!f) return null;
+    let b = defaults ? defaults.get(f) : undefined;
+    if (b === undefined) {
+      b = Array.from(call(call(f, 'getRootNode'), 'querySelectorAll', 'button, input'))
+        .find((x) => read(x, 'form') === f && /^(submit|image)$/.test((read(x, 'type') || '').toLowerCase())) || null;
+      if (defaults) defaults.set(f, b);
+    }
+    return b ? control(b) : null;
+  }
   function sealOf(el, role, name) {
     const r = role === undefined ? roleOf(el) : role;
     const label = around(el, 'label');
-    const control = label && label.control;
-    const behind = control && control !== el ? [kindOf(control), goes(control)] : null;
-    return JSON.stringify([markOf(docOf(el)), r, name === undefined ? nameOf(el, r) : name, kindOf(el), goes(el), behind, stands(el)]);
+    // Not `control`: that is the function describing a button or link, called below.
+    const labelled = label && label.control;
+    const behind = labelled && labelled !== el ? [kindOf(labelled), goes(labelled)] : null;
+    return JSON.stringify([markOf(docOf(el)), r, name === undefined ? nameOf(el, r) : name, kindOf(el), goes(el), behind, stands(el), within(el), isControl(el) ? control(el).says : null, enterOf(el)]);
   }
 
   function sensitive(el) {
@@ -238,12 +313,17 @@
     else if (attr(el, 'aria-level')) n.level = +call(el, 'getAttribute', 'aria-level');
     if (attr(el, 'aria-disabled') === 'true') n.disabled = true;
     try { if (read(docOf(el), 'activeElement') === el) n.focused = true; } catch (e) {}
+    n.within = within(el);
+    if (isControl(el)) n.says = control(el).says;
+    n.enter = enterOf(el);
     n.seal = sealOf(el, role, n.name);
     return n;
   }
 
   function snapshot() {
     seen = new Set();
+    named = new Map();
+    defaults = new Map();
     const nodes = [];
     function walk(node, depth, inFrame, emitText) {
       for (let c = read(node, 'firstChild'); c; c = read(c, 'nextSibling')) {
@@ -279,6 +359,8 @@
       }
     }
     if (read(document, 'body')) walk(read(document, 'body'), 0, false, true);
+    named = null;
+    defaults = null;
     return { url: location.href, title: read(document, 'title'), nodes };
   }
 
@@ -505,7 +587,7 @@
     call(el, 'click');
     return true;
   };
-  const ACTIVATES = 'a[href], area[href], button, input, select, textarea, label, summary';
+  const activates = (n) => read(n, 'nodeType') === 1 && (is(n, 'a[href], area[href], button, input, select, textarea, label, summary') || actingRole(n));
   const FOCUSABLE = 'a[href], area[href], button, input, select, textarea, summary, iframe, [tabindex], [contenteditable]';
   // The deepest part of `el` at its middle, as a real click names it. `el` itself when something lies over it or when
   // that part has an act of its own, such as a link put inside a button.
@@ -528,7 +610,7 @@
   function partOf(hit, el) {
     for (let n = hit; n; n = up(n)) {
       if (n === el) return true;
-      if (is(n, ACTIVATES)) break;
+      if (activates(n)) break;
     }
     return false;
   }
@@ -672,7 +754,7 @@
       holds: (path) => {
         for (const n of path) {
           if (n === el) return holds();
-          if (is(n, ACTIVATES)) break;
+          if (activates(n)) break;
         }
         return false;
       },
@@ -685,6 +767,7 @@
     const el = checked(ref, seal);
     if (kind === 'click') return press(el, layout);
     if (kind === 'type') return enter(ref, value, layout);
+    if (kind === 'submit') return S.domSubmit(ref);
     return S.domSelect(ref, value);
   };
   S.domSubmit = function (ref) {

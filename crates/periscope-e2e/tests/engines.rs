@@ -47,7 +47,7 @@ async fn form_submit(engine: &str) {
     let filled = rig.snapshot_full(&id).await;
     rig.call_ok("click", json!({"session": id, "ref": send})).await;
     rig.call_ok("wait_for", json!({"session": id, "text": "Received", "timeout_ms": 15000})).await;
-    assert_eq!(asks.classes(), ["sensitive_page"; 3], "[{engine}] one question for the fill, the select and the send");
+    assert_eq!(asks.classes(), ["sensitive_page", "sensitive_page", "commit"], "[{engine}] the send is asked about as a send, on any page");
 
     let got = rig.fixture.first_submission(Duration::from_secs(10)).await.unwrap_or_else(|| panic!("[{engine}] the fixture server never saw the form"));
     assert_eq!(got.get("name").map(String::as_str), Some("Ada Lovelace"), "[{engine}] submitted: {got:?}\nbefore the click the page read:\n{filled}");

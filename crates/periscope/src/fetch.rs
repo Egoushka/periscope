@@ -110,7 +110,7 @@ impl FetchPage {
         self.current.as_ref().map(|c| c.url.as_str())
     }
 
-    async fn load(&mut self, url: &str) -> Result<(), FetchError> {
+    async fn load(&mut self, url: &str, held: Option<fn(&str) -> bool>) -> Result<(), FetchError> {
         let u = Url::parse(url).map_err(|e| FetchError::Url(e.to_string()))?;
         if !matches!(u.scheme(), "http" | "https") {
             return Err(FetchError::Scheme);
@@ -127,7 +127,7 @@ impl FetchPage {
         };
         let page = self
             .kernel
-            .fetch_page(u, "periscope-fetch/0.1", &limits)
+            .fetch_page_held(u, "periscope-fetch/0.1", &limits, held)
             .await
             .map_err(|e| match e {
                 RequestError::TooLarge(n) => FetchError::TooLarge(n),
@@ -158,8 +158,13 @@ impl FetchPage {
     }
 
     pub async fn goto(&mut self, url: &str) -> Result<(), FetchError> {
+        self.goto_held(url, None).await
+    }
+
+    /// `goto` that does not request an address `held` names when a redirect leads there.
+    pub async fn goto_held(&mut self, url: &str, held: Option<fn(&str) -> bool>) -> Result<(), FetchError> {
         let prev = self.url().map(String::from);
-        self.load(url).await?;
+        self.load(url, held).await?;
         if let Some(p) = prev {
             self.history.push(p);
         }
@@ -185,7 +190,7 @@ impl FetchPage {
 
     pub async fn back(&mut self) -> Result<(), FetchError> {
         let prev = self.history.pop().ok_or(FetchError::NoHistory)?;
-        self.load(&prev).await
+        self.load(&prev, None).await
     }
 
     /// Unwrapped snapshot text; wrap with `wrap_untrusted` before it reaches an agent.

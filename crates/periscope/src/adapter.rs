@@ -12,7 +12,7 @@ use periscope_driver::{
 };
 use tokio::sync::Mutex;
 
-use crate::driver_seam::{ByteStream, ContextHost, Download, DriverResult, InputEvent, PageDriver, RenderedPage};
+use crate::driver_seam::{ByteStream, ContextHost, Download, DriverResult, InputEvent, PageDriver, RenderedPage, UrlHeld};
 use crate::fetch::{FetchLimits, FetchPage};
 use crate::lease::Lease;
 use crate::netpolicy::{NetGuard, NetPolicy};
@@ -249,12 +249,8 @@ impl DriverPage {
         let l = self.lease.lock().unwrap_or_else(|e| e.into_inner());
         l.clone().ok_or(Error::Closed)
     }
-}
 
-#[async_trait]
-impl PageDriver for DriverPage {
-    async fn goto(&self, url: &str) -> DriverResult<()> {
-        self.page.goto(url).await?;
+    async fn settled(&self) -> DriverResult<()> {
         if !self.settle {
             return Ok(());
         }
@@ -263,6 +259,53 @@ impl PageDriver for DriverPage {
             Err(Error::Timeout(_)) => Ok(()),
             done => done,
         }
+    }
+
+    async fn rendered(&self, url: &str, nav: Option<periscope_driver::NavigationResponse>) -> DriverResult<RenderedPage> {
+        match self.page.wait_network_idle(Duration::from_secs(10)).await {
+            Ok(()) | Err(Error::Timeout(_)) => {}
+            Err(e) => return Err(e),
+        }
+        let html = self
+            .page
+            .evaluate(
+                "document.documentElement ? document.documentElement.outerHTML : (document.body ? document.body.outerHTML : '')",
+            )
+            .await?
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let cur = self.page.url().await.unwrap_or_else(|_| url.to_string());
+        let (status, content_type, headers) = match nav {
+            Some(r) => {
+                let ct = r
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, v)| v.clone());
+                (r.status, ct, r.headers)
+            }
+            None => (200, Some("text/html".to_string()), Vec::new()),
+        };
+        Ok(RenderedPage {
+            url: if cur.is_empty() { url.to_string() } else { cur },
+            status,
+            content_type,
+            html,
+            headers,
+        })
+    }
+}
+
+#[async_trait]
+impl PageDriver for DriverPage {
+    async fn goto(&self, url: &str) -> DriverResult<()> {
+        self.page.goto(url).await?;
+        self.settled().await
+    }
+    async fn goto_held(&self, url: &str, held: UrlHeld) -> DriverResult<()> {
+        self.page.goto_held(url, held).await?;
+        self.settled().await
     }
     async fn device_page(
         &self,
@@ -313,8 +356,8 @@ impl PageDriver for DriverPage {
     async fn select(&self, r: &str, seal: &Seal, v: &str) -> DriverResult<()> {
         self.page.select_sealed(r, seal, v).await
     }
-    async fn submit(&self, r: &str) -> DriverResult<()> {
-        self.page.submit(r).await
+    async fn submit(&self, r: &str, seal: &Seal) -> DriverResult<()> {
+        self.page.submit_sealed(r, seal).await
     }
     async fn ref_at(&self, x: f64, y: f64) -> DriverResult<Option<String>> {
         self.page.ref_at(x, y).await
@@ -433,38 +476,11 @@ impl PageDriver for DriverPage {
     }
     async fn render_page(&self, url: &str) -> DriverResult<RenderedPage> {
         let nav = self.page.goto_with_response(url).await?;
-        match self.page.wait_network_idle(Duration::from_secs(10)).await {
-            Ok(()) | Err(Error::Timeout(_)) => {}
-            Err(e) => return Err(e),
-        }
-        let html = self
-            .page
-            .evaluate(
-                "document.documentElement ? document.documentElement.outerHTML : (document.body ? document.body.outerHTML : '')",
-            )
-            .await?
-            .as_str()
-            .unwrap_or("")
-            .to_string();
-        let cur = self.page.url().await.unwrap_or_else(|_| url.to_string());
-        let (status, content_type, headers) = match nav {
-            Some(r) => {
-                let ct = r
-                    .headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-                    .map(|(_, v)| v.clone());
-                (r.status, ct, r.headers)
-            }
-            None => (200, Some("text/html".to_string()), Vec::new()),
-        };
-        Ok(RenderedPage {
-            url: if cur.is_empty() { url.to_string() } else { cur },
-            status,
-            content_type,
-            html,
-            headers,
-        })
+        self.rendered(url, nav).await
+    }
+    async fn render_page_held(&self, url: &str, held: UrlHeld) -> DriverResult<RenderedPage> {
+        let nav = self.page.goto_held(url, held).await?;
+        self.rendered(url, nav).await
     }
 }
 
@@ -506,6 +522,9 @@ fn fe(e: crate::fetch::FetchError) -> Error {
 impl PageDriver for FetchDriver {
     async fn goto(&self, url: &str) -> DriverResult<()> {
         self.0.lock().await.goto(url).await.map_err(fe)
+    }
+    async fn goto_held(&self, url: &str, held: UrlHeld) -> DriverResult<()> {
+        self.0.lock().await.goto_held(url, Some(held)).await.map_err(fe)
     }
     async fn back(&self) -> DriverResult<()> {
         self.0.lock().await.back().await.map_err(fe)

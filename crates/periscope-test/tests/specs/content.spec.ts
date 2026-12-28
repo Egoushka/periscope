@@ -77,8 +77,9 @@ test('locator.evaluateHandle waits for the element as locator.evaluate does', as
 
   const missing = page.locator('#missing');
   const id = (el: any) => el.id;
-  for (const call of [missing.evaluate(id, undefined, { timeout: 500 }), missing.evaluateHandle(id, undefined, { timeout: 500 })]) {
-    expect(await failure(call)).toContain('Timeout 500ms exceeded');
+  // Both failures are caught as the calls are made: either one may reject first.
+  for (const message of await Promise.all([failure(missing.evaluate(id, undefined, { timeout: 500 })), failure(missing.evaluateHandle(id, undefined, { timeout: 500 }))])) {
+    expect(message).toContain('Timeout 500ms exceeded');
   }
   await page.setContent('<p>a</p><p>b</p>');
   expect(await failure(page.locator('p').evaluateHandle(id))).toContain('strict mode violation');

@@ -1,0 +1,10 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>fixture</title></head>
+<body>
+<!-- Enter in each box is the press of a button that is not beside it: outside its form, or not shown. -->
+<form id="outside" method="post" action="/submit"><label>Note <input name="note"></label></form>
+<button type="submit" form="outside">Delete account</button>
+<form method="post" action="/submit"><label>Memo <input name="memo"></label>
+  <button type="submit" style="display:none">Delete account</button>
+  <button type="button">Help</button></form>
+</body></html>

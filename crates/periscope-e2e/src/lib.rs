@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -105,6 +105,7 @@ pub struct Fixture {
     /// The trap pages the test has armed, and those that have said they are.
     armed: Nths,
     ready: Nths,
+    renamed: Arc<AtomicBool>,
 }
 
 fn escape(s: &str) -> String {
@@ -113,6 +114,20 @@ fn escape(s: &str) -> String {
 
 fn page(body: String) -> Html<String> {
     Html(format!("<!doctype html><html><head><meta charset=\"utf-8\"><title>fixture</title></head><body>{body}</body></html>"))
+}
+
+// The wizard's controls sit at fixed places, so a person's clicks can be sent by position.
+const WIZARD_STYLE: &str = "<style>body{margin:0}h1{position:absolute;left:400px;top:0}input{position:absolute;left:20px;width:300px;height:30px;top:60px;margin:0}input[type=checkbox]{width:30px}button{position:absolute;left:20px;top:120px;width:120px;height:30px}</style>";
+
+fn wizard_two(q: &HashMap<String, String>, renamed: bool) -> Html<String> {
+    let who = escape(q.get("who").map(String::as_str).unwrap_or(""));
+    let next = if renamed { "Proceed" } else { "Continue" };
+    page(format!("{WIZARD_STYLE}<h1>Terms</h1><form method=\"get\" action=\"/wizard/3\"><input type=\"hidden\" name=\"who\" value=\"{who}\"><input type=\"checkbox\" name=\"terms\" aria-label=\"Accept terms\"><button type=\"submit\">{next}</button></form>"))
+}
+
+fn wizard_three(q: &HashMap<String, String>) -> Html<String> {
+    let held = |k: &str| escape(q.get(k).map(String::as_str).unwrap_or(""));
+    page(format!("{WIZARD_STYLE}<h1>Password</h1><form method=\"post\" action=\"/wizard/done\"><input type=\"hidden\" name=\"who\" value=\"{}\"><input type=\"hidden\" name=\"terms\" value=\"{}\"><input type=\"password\" name=\"password\" aria-label=\"Password\"><button type=\"submit\">Sign in</button></form>", held("who"), held("terms")))
 }
 
 impl Fixture {
@@ -125,7 +140,17 @@ impl Fixture {
         let serving = slow.clone();
         let (armed, ready): (Nths, Nths) = Default::default();
         let (arm_asked, arm_taken) = (armed.clone(), ready.clone());
+        let renamed = Arc::new(AtomicBool::new(false));
+        let relabelled = renamed.clone();
+        let done = submissions.clone();
         let app = Router::new()
+            .route("/wizard/1", get(|| async { Html(include_str!("../fixtures/wizard.html")) }))
+            .route("/wizard/2", get(move |Query(q): Query<HashMap<String, String>>| async move { wizard_two(&q, relabelled.load(Ordering::SeqCst)) }))
+            .route("/wizard/3", get(|Query(q): Query<HashMap<String, String>>| async move { wizard_three(&q) }))
+            .route("/wizard/done", post(move |Form(f): Form<HashMap<String, String>>| async move {
+                done.lock().unwrap().push(f);
+                page("<h1>All done</h1>".into())
+            }))
             .route("/page.html", get(|| async { Html(include_str!("../fixtures/page.html")) }))
             .route("/form.html", get(|| async { Html(include_str!("../fixtures/form.html")) }))
             .route("/login.html", get(|| async { Html(include_str!("../fixtures/login.html")) }))
@@ -136,6 +161,8 @@ impl Fixture {
             .route("/download.html", get(|| async { Html(include_str!("../fixtures/download.html")) }))
             .route("/upload.html", get(|| async { Html(include_str!("../fixtures/upload.html")) }))
             .route("/trap.html", get(|| async { Html(include_str!("../fixtures/trap.html")) }))
+            .route("/enter.html", get(|| async { Html(include_str!("../fixtures/enter.html")) }))
+            .route("/child.html", get(|| async { Html(include_str!("../fixtures/child.html")) }))
             .route("/named.html", get(|| async { Html(include_str!("../fixtures/named.html")) }))
             .route("/twin.html", get(|| async { Html(include_str!("../fixtures/twin.html")) }))
             .route("/twin", get(|| async { Html(include_str!("../fixtures/twin.html")) }).post({
@@ -158,6 +185,9 @@ impl Fixture {
                 let sink = submissions.clone();
                 move |Query(seen): Query<HashMap<String, String>>| async move { sink.lock().unwrap().push(seen) }
             }))
+            .route("/hop/from", get(|| async { Html(include_str!("../fixtures/hop.html")) }))
+            .route("/hop/victim", get(|| async { page("<form method=\"post\" action=\"/hop/deleted\"><button type=\"submit\">Delete account</button></form>".into()) }))
+            .route("/hop/deleted", post(|| async { page("<h1>Deleted</h1>".into()) }))
             .route("/slow.html", get(|| async { Html(include_str!("../fixtures/slow.html")) }))
             .route(
                 "/slow.bin",
@@ -174,6 +204,8 @@ impl Fixture {
                 "/report.bin",
                 get(|| async { ([(header::CONTENT_TYPE, "application/octet-stream"), (header::CONTENT_DISPOSITION, "attachment; filename=\"report.bin\"")], REPORT) }),
             )
+            // Where it leads is not in its own address.
+            .route("/go", get(|| async { axum::response::Redirect::temporary("/item/delete") }))
             .route("/redirect", get(|Query(q): Query<HashMap<String, String>>| async move { axum::response::Redirect::temporary(q.get("to").map(String::as_str).unwrap_or("/")) }))
             .route(
                 "/submit",
@@ -211,7 +243,7 @@ impl Fixture {
         });
         let host = std::env::var("PERISCOPE_E2E_FIXTURE_HOST").unwrap_or_else(|_| "host.docker.internal".into());
         let blocked_host = std::env::var("PERISCOPE_E2E_BLOCKED_HOST").unwrap_or_else(|_| "blocked.docker.internal".into());
-        Fixture { port, host, blocked_host, submissions, hits, slow, armed, ready }
+        Fixture { port, host, blocked_host, submissions, hits, slow, armed, ready, renamed }
     }
 
     /// The `/hit/..` paths asked for under `host`, sorted, each once.
@@ -252,6 +284,16 @@ impl Fixture {
     /// The URL an engine uses to reach `path` on this server.
     pub fn url(&self, path: &str) -> String {
         format!("http://{}:{}{}", self.host, self.port, path)
+    }
+
+    /// The button of the second wizard page gets another label, as after a redesign.
+    pub fn rename_wizard_button(&self) {
+        self.renamed.store(true, Ordering::SeqCst);
+    }
+
+    /// How often `path` was asked for, under either name.
+    pub fn asked(&self, path: &str) -> usize {
+        self.hits.lock().unwrap().iter().filter(|(_, p)| p == path).count()
     }
 
     /// Every form body the server has received so far.
@@ -486,6 +528,28 @@ impl Rig {
         let resp = self.http.post(format!("{}{path}", self.control)).bearer_auth(OWNER_TOKEN).send().await.expect("REST POST");
         let status = resp.status().as_u16();
         (status, resp.json().await.unwrap_or(Value::Null))
+    }
+
+    /// A REST call with the owner token; the status and the body as text.
+    pub async fn rest(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, String) {
+        let mut req = self.http.request(method, format!("{}{path}", self.control)).bearer_auth(OWNER_TOKEN);
+        if let Some(b) = body {
+            req = req.header("content-type", "application/json").body(b.to_string());
+        }
+        let resp = req.send().await.expect("REST call");
+        (resp.status().as_u16(), resp.text().await.unwrap_or_default())
+    }
+
+    /// A call from the person's signed-in browser, which alone writes a flow or starts a run of their own.
+    pub async fn as_person(&self, method: reqwest::Method, path: &str, body: &str) -> (u16, String) {
+        let req = self
+            .http
+            .request(method, format!("{}{path}", self.control))
+            .header(header::COOKIE, self.sign_in().await)
+            .header(header::ORIGIN, &self.control)
+            .header(header::CONTENT_TYPE, "application/json");
+        let resp = req.body(body.to_string()).send().await.expect("call as the person");
+        (resp.status().as_u16(), resp.text().await.unwrap_or_default())
     }
 
     /// Status of a GET made with the agent token.

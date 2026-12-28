@@ -343,6 +343,19 @@ mod tests {
         }
     }
 
+    // The driver's page script runs only in a browser, so a fake endpoint cannot catch a fault in it.
+    #[tokio::test]
+    async fn the_drivers_page_script_reads_buttons_and_links_in_a_real_browser() {
+        let r = must_start().await;
+        let b = periscope_driver::connect(r.ws_url(), periscope_driver::Engine::Chromium).await.unwrap();
+        let p = b.default_context().new_page().await.unwrap();
+        p.goto("data:text/html,<form><label>Nickname<input></label><button>Next</button></form><a href=/x>go</a><div role=button>press</div><label><button type=button>in</button> label</label>").await.unwrap();
+        let snap = p.snapshot().await.unwrap();
+        for name in ["Next", "go", "press", "in"] {
+            assert!(snap.nodes.iter().any(|n| n.name == name), "no node named {name}");
+        }
+    }
+
     #[tokio::test]
     async fn chromium_starts_on_a_free_port_with_a_fresh_profile_and_stop_leaves_nothing() {
         let a = must_start().await;

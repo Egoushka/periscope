@@ -1,6 +1,7 @@
 //! Which agent steps the person is asked about first: acting on a bank, payment, password-manager or
-//! account-security page (its frames too), and sending a file. It goes by the address, the frame addresses and the
-//! fields of the page, so it is a list and can miss a site; a false hit only asks. It never allows anything that was
+//! account-security page (its frames too), sending a file, and a button, option or address whose words say that it
+//! pays, sends or deletes. It goes by the address, the frame addresses, the fields of the page and those words, so it
+//! is a list and can miss one; a false hit only asks. It never allows anything that was
 //! refused before: password, card and one-time-code fields stay refused in `safety`.
 
 use periscope_driver::Node;
@@ -8,6 +9,10 @@ use periscope_http::address::percent_decode;
 use url::Url;
 
 use crate::approvals::Class;
+
+mod words;
+pub(crate) use words::consequential;
+pub(crate) use words::{readings, risky};
 
 const PAYMENT_SITES: &[&str] = &[
     "paypal.com", "stripe.com", "stripe.network", "wise.com", "revolut.com", "adyen.com", "braintreegateway.com",
@@ -103,8 +108,50 @@ fn holds_a_file(node: &Node) -> bool {
         && node.value.as_deref().is_some_and(|v| !v.is_empty())
 }
 
+const COMMITS: &str = "a button or choice that pays, sends or deletes";
+const COMMITS_ADDRESS: &str = "an address that pays, sends or deletes";
+
+/// The one judgement of a step on a page, which an agent's tool and a replayed flow both go by: the page (its
+/// address, fields, frames and files, `of_write`) and what the step says it does. `values` are what is written into
+/// `targets`, one each; none for a press. The reason quotes no page text: it is noted and notified.
+pub fn of_step(
+    url: &str,
+    frames: &[String],
+    files: &[String],
+    nodes: &[Node],
+    targets: &[&Node],
+    values: &[&str],
+) -> Option<Risk> {
+    let commits = || {
+        targets
+            .iter()
+            .enumerate()
+            .any(|(i, n)| words::commits_step(url, nodes, n, values.get(i).copied()))
+    };
+    let held = of_write(url, frames, nodes, targets)
+        .or_else(|| (!files.is_empty()).then(|| risk(Class::Upload, "file upload")));
+    // A commit comes first: a yes "until stopped" for a page or for files must never cover it.
+    if !commits() {
+        return held;
+    }
+    Some(match held {
+        Some(held) => risk(Class::Commit, format!("{COMMITS} ({})", held.why)),
+        None => risk(Class::Commit, COMMITS),
+    })
+}
+
+/// Whether opening this address pays, sends or deletes, by its words: what a redirect is held by.
+pub fn commits(url: &str) -> bool {
+    words::commits_address(url)
+}
+
+/// Opening this address: its path, query and fragment are read for the same words.
+pub fn of_goto(url: &str) -> Option<Risk> {
+    words::commits_address(url).then(|| risk(Class::Commit, COMMITS_ADDRESS))
+}
+
 /// The risk of acting on `targets` of a page at `url` with these frames and elements.
-pub fn of_write(url: &str, frames: &[String], nodes: &[Node], targets: &[&Node]) -> Option<Risk> {
+fn of_write(url: &str, frames: &[String], nodes: &[Node], targets: &[&Node]) -> Option<Risk> {
     if let Some(kind) = sensitive_address(url) {
         return Some(risk(Class::SensitivePage, format!("{kind} page")));
     }
@@ -122,17 +169,29 @@ pub fn of_write(url: &str, frames: &[String], nodes: &[Node], targets: &[&Node])
     None
 }
 
-/// The risk of a `request` call. Safe methods only read.
+/// The risk of a `request` call. Safe methods only read, unless the address says otherwise.
 pub fn of_request<'a>(
     method: &str,
     url: &str,
     headers: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Option<Risk> {
+    // An address that commits does so under any method, and is asked every time.
+    if commits(url) {
+        return of_goto(url);
+    }
     if ["GET", "HEAD", "OPTIONS"]
         .iter()
         .any(|m| method.eq_ignore_ascii_case(m))
     {
         return None;
+    }
+    // A delete is a commit before it is anything else: a yes "until stopped" for a page or for files must never
+    // cover it.
+    if method.eq_ignore_ascii_case("DELETE") {
+        return Some(match sensitive_address(url) {
+            Some(kind) => risk(Class::Commit, format!("a request that deletes ({kind} address)")),
+            None => risk(Class::Commit, "a request that deletes"),
+        });
     }
     if let Some(kind) = sensitive_address(url) {
         return Some(risk(Class::SensitivePage, format!("{kind} address")));
@@ -147,6 +206,7 @@ pub fn of_request<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use periscope_driver::Control;
 
     fn node(ty: &str, autocomplete: &str, value: &str) -> Node {
         Node {
@@ -225,14 +285,13 @@ mod tests {
     #[test]
     fn a_request_asks_only_when_it_changes_something_sensitive_or_sends_a_file() {
         let none = std::iter::empty::<(&str, &str)>;
+        let delete = of_request("get", "https://shop.example/account/delete", none());
+        assert_eq!(delete.map(|r| r.class), Some(Class::Commit));
         assert_eq!(of_request("get", "https://bank.example/", none()), None);
         assert_eq!(of_request("POST", "https://api.example/x", none()), None);
-        assert_eq!(
-            of_request("post", "https://bank.example/transfer", none())
-                .unwrap()
-                .class,
-            Class::SensitivePage
-        );
+        for (url, class) in [("https://bank.example/accounts", Class::SensitivePage), ("https://bank.example/transfer", Class::Commit)] {
+            assert_eq!(of_request("post", url, none()).unwrap().class, class, "{url}");
+        }
         assert_eq!(
             of_request(
                 "PUT",
@@ -243,6 +302,38 @@ mod tests {
             .class,
             Class::Upload
         );
+    }
+
+    #[test]
+    fn a_delete_and_a_write_to_an_address_that_commits_are_commits_before_any_other_reason() {
+        let multipart = [("Content-Type", "multipart/form-data; boundary=x")];
+        for (method, url) in [
+            ("DELETE", "https://shop.test/account"),
+            ("delete", "https://bank.test/api/account"),
+            ("POST", "https://shop.test/account/delete?confirm=1"),
+            ("PUT", "https://bank.test/api/transfer"),
+            ("PATCH", "https://shop.test/pay"),
+        ] {
+            for headers in [Vec::new(), multipart.to_vec()] {
+                let class = of_request(method, url, headers).map(|r| r.class);
+                assert_eq!(class, Some(Class::Commit), "{method} {url}");
+            }
+        }
+        assert_eq!(of_request("POST", "https://shop.test/api/preferences", Vec::new()).map(|r| r.class), None);
+    }
+
+    #[test]
+    fn a_control_is_judged_by_what_is_inside_it_too() {
+        let icon = Node { role: "link".into(), says: vec!["Delete account".into()], ..Node::default() };
+        let part = Node {
+            role: "img".into(),
+            within: vec![Control { role: "menuitem".into(), says: vec!["bin".into(), "Delete invoice".into()], ..Control::default() }],
+            ..Node::default()
+        };
+        for node in [&icon, &part] {
+            let found = of_step("https://shop.test/list", &[], &[], std::slice::from_ref(node), &[node], &[]);
+            assert_eq!(found.map(|r| r.class), Some(Class::Commit), "{node:?}");
+        }
     }
 
     #[test]
@@ -279,4 +370,51 @@ mod tests {
             assert_eq!(sensitive_address(url), None, "{url}");
         }
     }
+    #[test]
+    fn a_step_asks_for_what_its_button_option_or_link_says_as_well_as_for_its_page() {
+        let shop = "https://shop.example/cart";
+        let named = |role: &str, tag: &str, name: &str| Node {
+            role: role.into(),
+            tag: tag.into(),
+            name: name.into(),
+            ..Node::default()
+        };
+        let step = |node: &Node, values: &[&str]| of_step(shop, &[], &[], std::slice::from_ref(node), &[node], values);
+        assert_eq!(step(&named("button", "button", "Next"), &[]), None);
+        for name in ["Delete account", "Pay now", "Deleting…", "Оплатити", ""] {
+            assert_eq!(step(&named("button", "button", name), &[]).map(|r| r.class), Some(Class::Commit), "{name:?}");
+        }
+        for href in ["/account/delete?confirm=1", "https://other.example/x?action=unsubscribe", "/x/checkout%3Aconfirm"] {
+            let link = Node { href: Some(href.into()), ..named("link", "a", "here") };
+            assert_eq!(step(&link, &[]).map(|r| r.class), Some(Class::Commit), "{href}");
+        }
+        let by_label = Node { depth: 1, value: Some("2".into()), ..named("option", "option", "Delete all") };
+        let choice = Node { reference: Some("e1".into()), ..named("combobox", "select", "Action") };
+        let chosen = of_step(shop, &[], &[], &[choice.clone(), by_label], &[&choice], &["2"]);
+        assert_eq!(chosen.map(|r| r.class), Some(Class::Commit));
+        assert_eq!(step(&named("textbox", "input", "Order number"), &["12"]), None, "typing commits nothing");
+        // A commit comes before the page's own reason, which the person is still told; a chosen file still asks.
+        let pay = named("button", "button", "Pay");
+        let on_a_bank = of_step("https://bank.example/", &[], &[], std::slice::from_ref(&pay), &[&pay], &[]);
+        assert_eq!(on_a_bank, Some(risk(Class::Commit, format!("{COMMITS} (bank page)"))));
+        let next = named("button", "button", "Next");
+        let sending = of_step(shop, &[], &["cv.pdf".into()], std::slice::from_ref(&next), &[&next], &[]);
+        assert_eq!(sending.map(|r| r.class), Some(Class::Upload));
+    }
+
+    #[test]
+    fn an_address_asks_for_the_words_in_it() {
+        for url in [
+            "https://shop.example/account/delete?confirm=1",
+            "https://shop.example/x?do=unsubscribe",
+            "https://shop.example/app#/order/send",
+            "https://shop.example/checkout:confirm",
+        ] {
+            assert_eq!(of_goto(url).map(|r| r.class), Some(Class::Commit), "{url}");
+        }
+        for url in ["https://shop.example/", "https://shop.example/orders", "https://shop.example/blog/posts/1"] {
+            assert_eq!(of_goto(url), None, "{url}");
+        }
+    }
+
 }

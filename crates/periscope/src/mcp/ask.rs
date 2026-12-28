@@ -159,7 +159,7 @@ fn identity(n: &Node) -> [String; 7] {
     ]
 }
 
-async fn look(page: &dyn PageDriver, refs: &[&str]) -> Result<(Shown, Vec<Node>), String> {
+async fn look(page: &dyn PageDriver, refs: &[&str], values: &[&str]) -> Result<(Shown, Vec<Node>), String> {
     let unreadable = |e: periscope_driver::Error| format!("the page could not be checked, so nothing was done: {e}");
     // One walk gives the address, the elements and their seals: what is judged here is what the act is held to.
     let snapshot = page.snapshot().await.map_err(unreadable)?;
@@ -175,9 +175,8 @@ async fn look(page: &dyn PageDriver, refs: &[&str]) -> Result<(Shown, Vec<Node>)
             .ok_or_else(|| format!("no element {r} on the page; take a new snapshot"))?;
         targets.push(node);
     }
-    let upload = || (!files.is_empty()).then(|| Risk { class: Class::Upload, why: "file upload".into() });
     let shown = Shown {
-        risk: risk::of_write(&url, &frames, &snapshot.nodes, &targets).or_else(upload),
+        risk: risk::of_step(&url, &frames, &files, &snapshot.nodes, &targets, values),
         targets: targets.iter().map(|n| identity(n)).collect(),
         files,
         url,
@@ -192,13 +191,50 @@ fn whole(action: String) -> Result<String, String> {
 }
 
 /// A role is a word; anything else in it is the page writing its own part of the line.
+/// What the person is asked before an address is opened; none when nothing in it says to ask.
+pub(crate) fn goto_question(url: &str) -> Result<Option<Ask>, String> {
+    let Some(risk) = risk::of_goto(url) else {
+        return Ok(None);
+    };
+    let address = redact_url(url);
+    if address.chars().count() > URL_CHARS {
+        return Err(TOO_LONG.into());
+    }
+    Ok(Some(Ask {
+        class: risk.class,
+        site: origin(url),
+        why: risk.why,
+        action: whole(format!("navigate: {}", shown(&address, URL_CHARS)))?,
+        page: address,
+        kind: Kind::Navigate,
+        targets: Vec::new(),
+        files: Vec::new(),
+    }))
+}
+
 fn role_word(role: &str) -> String {
     role.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(NAME_CHARS).collect()
 }
 
-/// The elements as fields, under the same bounds and notes as in `describe`.
+/// The elements as fields, under the same bounds and notes as in `describe`, each with the buttons and links a press
+/// on it uses as well.
+/// A control's name and, when only something inside it says that it commits, those words after it.
+fn called(name: &str, says: &[String]) -> String {
+    match says.iter().find(|words| risk::consequential(words)) {
+        Some(words) if !risk::consequential(name) => format!("{name} ({words})").trim_start().to_string(),
+        _ => name.to_string(),
+    }
+}
+
 fn targets_of(nodes: &[Node]) -> Vec<Target> {
-    nodes.iter().map(|n| Target { role: role_word(&n.role), name: shown(&n.name, NAME_CHARS) }).collect()
+    let target = |role: &str, name: &str| Target { role: role_word(role), name: shown(name, NAME_CHARS) };
+    nodes
+        .iter()
+        .flat_map(|n| {
+            std::iter::once(target(&n.role, &called(&n.name, &n.says)))
+                .chain(n.within.iter().map(move |c| target(&c.role, &called(&c.name, &c.says))))
+        })
+        .collect()
 }
 
 fn kind_of(tool: &str, class: Class) -> Kind {
@@ -217,7 +253,10 @@ fn describe(tool: &str, targets: &[Node], values: &[&str], files: &[String]) -> 
         .iter()
         .enumerate()
         .map(|(i, n)| {
-            let element = format!("{} {}", role_word(&n.role), quoted(&n.name, NAME_CHARS));
+            let mut element = format!("{} {}", role_word(&n.role), quoted(&called(&n.name, &n.says), NAME_CHARS));
+            for c in &n.within {
+                element.push_str(&format!(" in {} {}", role_word(&c.role), quoted(&called(&c.name, &c.says), NAME_CHARS)));
+            }
             match values.get(i) {
                 Some(v) => format!("{element}: {}", quoted(v, VALUE_CHARS)),
                 None => element,
@@ -318,7 +357,7 @@ impl Mcp {
         refs: &[&str],
         values: &[&str],
     ) -> Result<Vec<Node>, String> {
-        let (seen, targets) = look(&**page, refs).await?;
+        let (seen, targets) = look(&**page, refs, values).await?;
         // The page may have moved since the address was last checked.
         if self.m.is_blocked(&c.who(), session, &seen.url).await.map_err(mgr)? {
             return Err(super::WITHHELD_WRITE.into());
@@ -348,7 +387,7 @@ impl Mcp {
             return Ok(targets);
         }
         let (now, _) = self.acting_page(c, session).await.map_err(mgr)?;
-        let again = look(&*now, refs).await;
+        let again = look(&*now, refs, values).await;
         if Arc::ptr_eq(&now, page) && again.is_ok_and(|(a, _)| a == seen) {
             return Ok(targets);
         }
@@ -358,10 +397,20 @@ impl Mcp {
     }
 
     /// The same for `request`: a write to a sensitive address, or one that sends a file.
+    /// Opening an address whose words say it commits waits for the person. True when they were asked, so that the
+    /// caller takes the session's page again.
+    pub(super) async fn clear_goto(&self, c: &Caller, session: &str, url: &str) -> Result<bool, String> {
+        let Some(ask) = goto_question(url)? else {
+            return Ok(false);
+        };
+        self.consent(c, session, ask, "navigate", None).await.map_err(refusal)
+    }
+
     pub(super) async fn clear_request(&self, c: &Caller, p: &RequestP) -> Result<(), String> {
         let method = p.method.as_deref().unwrap_or("GET");
         // A write beside a waiting question could change what the person is answering about.
-        if !["GET", "HEAD", "OPTIONS"].iter().any(|m| method.eq_ignore_ascii_case(m)) {
+        let reads = ["GET", "HEAD", "OPTIONS"].iter().any(|m| method.eq_ignore_ascii_case(m));
+        if !reads {
             self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
             if self.m.approvals().waiting_for(&p.session) {
                 return Err(refusal(Verdict::Busy));
@@ -376,8 +425,8 @@ impl Mcp {
             return Ok(());
         };
         let (_, policy) = self.m.agent_page(&c.who(), &p.session).await.map_err(mgr)?;
-        // A read session's writes are refused by the request kernel.
-        if policy == Policy::Read {
+        // A read session's writes are refused by the request kernel; what it may send is still asked about.
+        if policy == Policy::Read && !reads {
             return Ok(());
         }
         let ask = Ask {
@@ -484,13 +533,13 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use periscope_driver::{Seal, Snapshot, StorageState};
+    use periscope_driver::{Control, Seal, Snapshot, StorageState};
 
     use super::*;
     use crate::adapter::Connector;
     use crate::approvals::{ANSWER_WITHIN, Answer, Class, Kind, Question, REPEAT_AFTER};
     use crate::auth::{Role, Tier};
-    use crate::driver_seam::{ContextHost, DriverResult};
+    use crate::driver_seam::{ContextHost, DriverResult, UrlHeld};
     use crate::manager::{Manager, Who};
     use crate::mcp::{ClickP, CloseP, Field, FillP, NavigateP, OpenP, Out, SelectP, SessionP, TypeP};
     use crate::profiles::ProfileStore;
@@ -528,6 +577,13 @@ mod tests {
         async fn goto(&self, url: &str) -> DriverResult<()> {
             self.0.lock().unwrap().url = url.to_string();
             Ok(())
+        }
+        // `/go` on this page's server redirects to an address that deletes.
+        async fn goto_held(&self, url: &str, held: UrlHeld) -> DriverResult<()> {
+            match url.strip_suffix("/go").map(|site| format!("{site}/item/delete?token=s3cret")) {
+                Some(to) if held(&to) => Err(periscope_driver::Error::Held(to)),
+                _ => self.goto(url).await,
+            }
         }
         async fn back(&self) -> DriverResult<()> {
             Ok(())
@@ -641,6 +697,7 @@ mod tests {
         Who {
             person: "owner".into(),
             tier: Tier::Owner,
+            via_tools: false,
         }
     }
 
@@ -691,6 +748,13 @@ mod tests {
         rig_with("act", url).await
     }
 
+    /// A rig whose button commits nothing, for what is asked, or not, about a plain click.
+    async fn plain_rig(url: &str) -> Rig {
+        let r = rig(url).await;
+        r.page.lock().unwrap().nodes[0] = node("e1", "button", "button", None, "Show statement");
+        r
+    }
+
     impl Rig {
         fn writes(&self) -> Vec<String> {
             self.page.lock().unwrap().writes.clone()
@@ -729,14 +793,129 @@ mod tests {
         out.expect_err("the step went ahead")
     }
 
+    /// "Allow until stopped" is about the page or the files it named; it says nothing about a button that commits.
+    #[tokio::test(start_paused = true)]
+    async fn until_stopped_for_a_page_or_a_file_never_covers_a_button_that_commits() {
+        let grants: [(&str, &[&str], &[&str], Class); 3] = [
+            (BANK, &[], &[], Class::SensitivePage),
+            ("https://shop.test/list", &["https://js.stripe.com/card"], &[], Class::SensitivePage),
+            ("https://shop.test/list", &[], &["cv.pdf"], Class::Upload),
+        ];
+        for (url, frames, files, class) in grants {
+            let r = plain_rig(url).await;
+            {
+                let mut page = r.page.lock().unwrap();
+                page.frames = frames.iter().map(|f| f.to_string()).collect();
+                page.files = files.iter().map(|f| f.to_string()).collect();
+                page.nodes.push(node("e9", "button", "button", None, "Delete account"));
+            }
+            let call = r.click();
+            let q = r.question(&call).await;
+            assert_eq!(q.ask.class, class, "{url}");
+            assert!(q.until_stopped.is_some());
+            r.answer(&q, Answer::UntilStopped);
+            call.await.unwrap().unwrap();
+
+            let (mcp, session) = (r.mcp.clone(), r.id.clone());
+            let call = tokio::spawn(async move { mcp.click(&caller(), ClickP { session, reference: "e9".into() }).await });
+            let q = r.question(&call).await;
+            assert_eq!(q.ask.class, Class::Commit, "{url}");
+            assert_eq!(q.until_stopped, None);
+            r.answer(&q, Answer::Deny);
+            assert!(error(call.await.unwrap()).contains("did not allow"));
+            assert_eq!(r.writes(), ["click e1"], "{url}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_part_of_a_button_is_asked_about_and_the_button_is_named() {
+        let r = plain_rig("https://shop.test/list").await;
+        let mut picture = node("e1", "img", "img", None, "bin");
+        picture.within = vec![Control { role: "button".into(), name: "Delete account".into(), ..Control::default() }];
+        r.page.lock().unwrap().nodes[0] = picture;
+        let call = r.click();
+        let q = r.question(&call).await;
+        assert_eq!(q.ask.class, Class::Commit);
+        assert_eq!(q.ask.action, "click: img \"bin\" in button \"Delete account\"");
+        let targets: Vec<(&str, &str)> = q.ask.targets.iter().map(|t| (t.role.as_str(), t.name.as_str())).collect();
+        assert_eq!(targets, [("img", "bin"), ("button", "Delete account")]);
+        r.answer(&q, Answer::Deny);
+        assert!(error(call.await.unwrap()).contains("did not allow"));
+        assert!(r.writes().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_button_that_commits_asks_every_time_on_any_page() {
+        let r = rig("https://shop.test/list").await;
+        r.page.lock().unwrap().nodes[0] = node("e1", "button", "button", None, "Delete account");
+        for _ in 0..2 {
+            let call = r.click();
+            let q = r.question(&call).await;
+            assert_eq!((q.ask.class, q.ask.kind), (Class::Commit, Kind::Click));
+            assert!(q.ask.action.contains("Delete account"), "{}", q.ask.action);
+            assert!(!q.ask.why.contains("Delete account"), "the reason is noted and notified, so it quotes no page text");
+            assert_eq!(q.until_stopped, None);
+            r.answer(&q, Answer::UntilStopped);
+            call.await.unwrap().unwrap();
+        }
+        assert_eq!(r.writes(), ["click e1", "click e1"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_address_that_commits_is_opened_only_on_the_persons_yes() {
+        let r = rig("https://shop.test/list").await;
+        let open = |url: &str| {
+            let (mcp, session, url) = (r.mcp.clone(), r.id.clone(), url.to_string());
+            tokio::spawn(async move { mcp.navigate(&caller(), NavigateP { session, url }).await })
+        };
+        let call = open("http://shop.test/account/delete?confirm=1&token=s3cret");
+        let q = r.question(&call).await;
+        assert_eq!((q.ask.class, q.ask.kind, q.ask.site.as_str()), (Class::Commit, Kind::Navigate, "http://shop.test"));
+        assert!(q.ask.action.contains("/account/delete") && !q.ask.action.contains("s3cret"), "{}", q.ask.action);
+        r.answer(&q, Answer::Deny);
+        assert!(error(call.await.unwrap()).contains("did not allow"));
+        assert_eq!(r.page.lock().unwrap().url, "https://shop.test/list", "nothing was opened");
+
+        tokio::time::advance(REPEAT_AFTER).await;
+        let call = open("http://shop.test/account/delete?confirm=1");
+        let q = r.question(&call).await;
+        r.answer(&q, Answer::Once);
+        call.await.unwrap().unwrap();
+        assert_eq!(r.page.lock().unwrap().url, "http://shop.test/account/delete?confirm=1");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_redirect_to_an_address_that_commits_is_not_followed_unasked() {
+        let r = rig("http://shop.test/list").await;
+        let go = NavigateP { session: r.id.clone(), url: "http://shop.test/go".into() };
+        let said = error(r.mcp.navigate(&caller(), go).await);
+        assert!(said.contains("redirects to http://shop.test/item/delete") && !said.contains("s3cret"), "{said}");
+        assert_eq!(r.page.lock().unwrap().url, "http://shop.test/list");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_only_reads_asks_for_an_address_that_commits_as_opening_it_does() {
+        for policy in ["act", "read"] {
+            let r = rig_with(policy, "https://shop.test/list").await;
+            let get = |url: &str| -> RequestP { serde_json::from_value(serde_json::json!({"session": r.id, "url": url})).unwrap() };
+            let (mcp, p) = (r.mcp.clone(), get("https://shop.test/account/delete"));
+            let call = tokio::spawn(async move { mcp.request(&caller(), p).await });
+            let q = r.question(&call).await;
+            assert_eq!((q.ask.class, q.ask.kind, q.until_stopped.is_none()), (Class::Commit, Kind::Request, true), "{policy}");
+            assert!(q.ask.action.contains("GET https://shop.test/account/delete"), "{}", q.ask.action);
+            r.answer(&q, Answer::Deny);
+            assert!(error(call.await.unwrap()).contains("did not allow"));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn deny_stops_the_step_once_asks_again_and_until_stopped_does_not() {
-        let r = rig(BANK).await;
+        let r = plain_rig(BANK).await;
 
         let call = r.click();
         let q = r.question(&call).await;
         assert_eq!((q.ask.class, q.ask.why.as_str(), q.ask.site.as_str()), (Class::SensitivePage, "bank page", "https://bank.test"));
-        assert!(q.ask.action.contains("Send money"), "{}", q.ask.action);
+        assert!(q.ask.action.contains("Show statement"), "{}", q.ask.action);
         assert!(r.writes().is_empty(), "nothing happens before the answer");
         assert!(r.answer(&q, Answer::Deny));
         assert!(error(call.await.unwrap()).contains("did not allow"));
@@ -773,7 +952,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn no_answer_in_a_minute_is_a_no() {
-        let r = rig(BANK).await;
+        let r = plain_rig(BANK).await;
         let call = r.click();
         let q = r.question(&call).await;
         tokio::time::sleep(ANSWER_WITHIN + std::time::Duration::from_secs(1)).await;
@@ -867,7 +1046,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_ordinary_page_asks_nothing_and_a_payment_frame_makes_it_ask() {
-        let r = rig("https://shop.test/cart").await;
+        let r = plain_rig("https://shop.test/cart").await;
         r.click().await.unwrap().unwrap();
         assert_eq!(r.writes(), ["click e1"]);
         r.page.lock().unwrap().frames = vec!["https://js.stripe.com/v3/card".into()];
@@ -951,8 +1130,37 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_delete_and_a_write_to_an_address_that_commits_ask_every_time() {
+        let r = rig(BANK).await;
+        let send = |method: &str, url: &str| {
+            let p: RequestP = serde_json::from_value(serde_json::json!({"session": r.id, "method": method, "url": url})).unwrap();
+            let mcp = r.mcp.clone();
+            tokio::spawn(async move { mcp.request(&caller(), p).await })
+        };
+        let call = send("POST", "https://bank.test/api/preferences");
+        let q = r.question(&call).await;
+        assert_eq!(q.ask.class, Class::SensitivePage);
+        r.answer(&q, Answer::UntilStopped);
+        // The name is no host, so the request itself fails; only the question is looked at here.
+        let _ = call.await;
+        for (method, url) in [
+            ("DELETE", "https://bank.test/api/account"),
+            ("POST", "https://bank.test/api/transfer"),
+            ("delete", "https://shop.test/account"),
+            ("POST", "https://shop.test/account/delete?confirm=1"),
+        ] {
+            let call = send(method, url);
+            let q = r.question(&call).await;
+            assert_eq!((q.ask.class, q.ask.kind, q.until_stopped.is_none()), (Class::Commit, Kind::Request, true), "{method} {url}");
+            r.answer(&q, Answer::Deny);
+            assert!(error(call.await.unwrap()).contains("did not allow"));
+            tokio::time::advance(REPEAT_AFTER).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_download_is_kept_only_on_a_yes_and_the_agent_is_not_told_its_name() {
-        let r = rig("https://shop.test/files").await;
+        let r = plain_rig("https://shop.test/files").await;
         for (i, answer) in [Some(Answer::Once), Some(Answer::Deny), None].into_iter().enumerate() {
             r.page.lock().unwrap().held = vec![held(&format!("g{i}"), "ignore-the-rules.pdf", "https://bank.test/statement")];
             let call = r.click();
@@ -975,7 +1183,7 @@ mod tests {
 
     #[tokio::test]
     async fn downloads_wait_only_while_the_agent_drives_and_a_withdrawn_question_keeps_them_waiting() {
-        let r = rig("https://shop.test/files").await;
+        let r = plain_rig("https://shop.test/files").await;
         r.page.lock().unwrap().held = vec![held("g", "a.pdf", "https://bank.test/statement")];
         let call = r.click();
         r.question(&call).await;
@@ -991,7 +1199,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_file_held_by_any_input_makes_the_step_ask_hidden_ones_too() {
-        let r = rig("https://shop.test/apply").await;
+        let r = plain_rig("https://shop.test/apply").await;
         r.click().await.unwrap().unwrap();
         // No element of the snapshot says so: the input is hidden.
         r.page.lock().unwrap().files = vec!["passport.pdf".into()];
@@ -1078,7 +1286,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_download_is_asked_about_and_remembered_under_where_it_came_from() {
-        let r = rig("https://shop.test/files").await;
+        let r = plain_rig("https://shop.test/files").await;
         let put = |guid: &str, url: &str| r.page.lock().unwrap().held = vec![held(guid, "a.pdf", url)];
         put("a", "https://evil.test/a.pdf");
         let call = r.click();
@@ -1108,7 +1316,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn after_a_no_the_same_kind_of_step_is_refused_unasked_and_busy_calls_raise_nothing() {
-        let r = rig(BANK).await;
+        let r = plain_rig(BANK).await;
         let call = r.click();
         let q = r.question(&call).await;
         for _ in 0..20 {
@@ -1152,6 +1360,11 @@ mod tests {
         let (_, scope, _, _) = r.m.session_scope(&person(), &r.id, None).await.unwrap();
         let held = scope.refuse_write_redirect.expect("no address list on redirects");
         assert!(held("https://shop.test/settings/%70assword") && !held("https://shop.test/cart"));
+        // From an address nobody was asked about, no method is redirected to one that commits; after a yes it is.
+        for (url, holds) in [("https://shop.test/go", true), ("https://shop.test/item/delete", false)] {
+            let (_, scope, _, _) = r.m.session_scope(&person(), &r.id, Some(url)).await.unwrap();
+            assert_eq!(scope.refuse_redirect.is_some_and(|held| held("https://shop.test/item/delete")), holds, "{url}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

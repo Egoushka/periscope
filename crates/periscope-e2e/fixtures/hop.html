@@ -1,0 +1,16 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>fixture</title></head>
+<body>
+<form></form>
+<script>
+  // The button arrives after the page was first looked at, so the look that finds it is the step's own. The page
+  // then leaves for `to` a moment later: between that look and the click.
+  const q = new URLSearchParams(location.search);
+  setTimeout(() => {
+    const button = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Next' });
+    new MutationObserver(() => setTimeout(() => location.replace(q.get('to')), Number(q.get('after'))))
+      .observe(button, { attributes: true, attributeFilter: ['data-periscope-ref'] });
+    document.querySelector('form').append(button);
+  }, Number(q.get('late') || 100));
+</script>
+</body></html>

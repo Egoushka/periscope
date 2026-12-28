@@ -9,6 +9,9 @@ use crate::safety::{self, Policy, Write};
 
 pub type DriverResult<T> = std::result::Result<T, Error>;
 
+/// Which addresses a held navigation does not request.
+pub type UrlHeld = fn(&str) -> bool;
+
 #[async_trait]
 pub trait PageDriver: Send + Sync {
     async fn goto(&self, url: &str) -> DriverResult<()>;
@@ -36,7 +39,7 @@ pub trait PageDriver: Send + Sync {
         Ok(None)
     }
     /// Submits the form of this element, as Enter in a field does.
-    async fn submit(&self, _reference: &str) -> DriverResult<()> {
+    async fn submit(&self, _reference: &str, _seal: &Seal) -> DriverResult<()> {
         Err(Error::Unsupported("this engine cannot submit a form".into()))
     }
     /// The ref of the element at a viewport point, for recording what a person clicks.
@@ -77,6 +80,15 @@ pub trait PageDriver: Send + Sync {
         Err(Error::Unsupported(
             "this engine cannot show a page as another device; open the session on chromium".into(),
         ))
+    }
+    /// `goto` that does not request an address `held` names when a redirect leads there: [`Error::Held`]. An engine
+    /// that cannot hold a request just goes.
+    async fn goto_held(&self, url: &str, _held: UrlHeld) -> DriverResult<()> {
+        self.goto(url).await
+    }
+    /// `render_page` held the same way.
+    async fn render_page_held(&self, url: &str, _held: UrlHeld) -> DriverResult<RenderedPage> {
+        self.render_page(url).await
     }
     /// Refuses every request the policy forbids, at the network level; errors when the engine cannot (the session must not open).
     async fn set_net_policy(&self, _policy: std::sync::Arc<NetPolicy>) -> DriverResult<()> {

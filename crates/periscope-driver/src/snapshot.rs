@@ -43,9 +43,32 @@ pub struct Node {
     pub redacted: bool,
     /// True when a redacted field holds a value; never the value or its length.
     pub filled: bool,
+    /// The buttons and links around the element, or behind its label, that a press on it uses too. Not shown.
+    #[serde(skip_serializing)]
+    pub within: Vec<Control>,
+    /// For a button or a link, the words in it that its name may leave out: its text, and the alt, aria-label and
+    /// title of everything inside. Not shown.
+    #[serde(skip_serializing)]
+    pub says: Vec<String>,
+    /// For an element of a form, the button that Enter presses from it, wherever that button stands.
+    #[serde(skip_serializing)]
+    pub enter: Option<Control>,
     /// What this element was when the snapshot was taken, for [`crate::Page::click_sealed`] and its like. Not shown.
     #[serde(skip_serializing)]
     pub seal: Seal,
+}
+
+/// A button or a link, as far as a press is judged by it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Control {
+    pub role: String,
+    pub name: String,
+    pub tag: String,
+    /// Where a link leads, resolved against its document.
+    pub href: Option<String>,
+    /// As [`Node::says`].
+    pub says: Vec<String>,
 }
 
 /// Where an element lies in the picture of the page: CSS pixels of the visible area, which `view_width` by

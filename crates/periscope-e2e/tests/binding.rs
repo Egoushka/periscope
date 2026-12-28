@@ -12,6 +12,9 @@ on_each_engine!(act_after_the_element_changed_in_place);
 on_each_engine!(an_unchanged_page_is_acted_on);
 on_each_engine!(a_twin_of_the_page_is_not_the_page);
 on_each_engine!(names_that_shadow_members_are_read_past);
+on_each_engine!(a_part_of_a_risky_button_is_asked_about);
+on_each_engine!(a_container_is_not_the_button_inside_it);
+on_each_engine!(a_control_that_says_it_only_inside_is_asked_about);
 
 /// The acts an agent has, on the trap's button, field and box. `run_code` takes the same path from inside a script.
 fn acts(session: &str, button: &str, field: &str, choice: &str) -> Vec<(&'static str, Value)> {
@@ -180,5 +183,130 @@ async fn names_that_shadow_members_are_read_past(engine: &str) {
     tokio::time::sleep(Duration::from_millis(600)).await;
     let done = &rig.fixture.submissions()[before..];
     assert!(done.is_empty() && failed.as_deref().is_some_and(|f| f.contains("read the page again")), "[{engine}] {done:?} {failed:?}");
+    rig.close(&id).await;
+}
+
+async fn a_part_of_a_risky_button_is_asked_about(engine: &str) {
+    let rig = Rig::start(engine).await;
+    let id = rig.open("act").await;
+    let _asks = rig.answer_asks("deny").await;
+    let snap = rig.navigate(&id, "/child.html").await;
+    let mut wrong = Vec::new();
+    for picture in ["bin", "trash", "coin", "arrow", "leaf", "cross"] {
+        let reference = ref_for(&snap, &["img", picture]);
+        let out = rig.call("click", json!({"session": id, "ref": reference})).await;
+        if !out.is_error {
+            wrong.push(format!("{picture}: pressed unasked"));
+        }
+    }
+    // The picture with no words in the button with none.
+    let unnamed = snap.lines().skip_while(|l| !l.starts_with("- button [ref=")).find(|l| l.contains("img"));
+    let reference = unnamed.and_then(|l| l.split_once("[ref=")).and_then(|(_, r)| r.split_once(']')).map(|(r, _)| r.to_string());
+    match reference {
+        Some(reference) => {
+            let out = rig.call("click", json!({"session": id, "ref": reference})).await;
+            if !out.is_error {
+                wrong.push("unnamed: pressed unasked".into());
+            }
+        }
+        None => wrong.push(format!("no picture in the unnamed button: {snap}")),
+    }
+    let after = rig.call("snapshot", json!({"session": id, "full": true})).await.text;
+    let log = after.lines().find(|l| l.contains("pressed:")).unwrap_or_default();
+    let pressed = ["account", "unnamed", "link", "role", "label", "slot", "shadow"].into_iter().filter(|m| log.contains(m)).collect::<Vec<_>>();
+    assert!(wrong.is_empty() && !log.is_empty() && pressed.is_empty(), "[{engine}] {wrong:#?}\n{log}");
+    rig.close(&id).await;
+}
+
+/// The ref of the last `role` at or above the first line of the snapshot that says `needle`.
+fn control_over(snapshot: &str, role: &str, needle: &str) -> Option<String> {
+    let mut last = None;
+    for line in snapshot.lines() {
+        let start = line.trim_start().to_ascii_lowercase();
+        if start.starts_with(&format!("- {role} ")) {
+            last = line.split_once("[ref=").and_then(|(_, r)| r.split_once(']')).map(|(r, _)| r.to_string());
+        }
+        if line.contains(needle) {
+            return last;
+        }
+    }
+    None
+}
+
+async fn a_control_that_says_it_only_inside_is_asked_about(engine: &str) {
+    let mut wrong = Vec::new();
+    let cases = [
+        ("m1", "link", "Delete profile"),
+        ("m2", "menuitem", "Delete invoice"),
+        ("m3", "button", "X1"),
+        ("m4", "button", "X2"),
+        ("m5", "link", "X3"),
+        ("m6", "menuitemradio", "Delete all radios"),
+        ("m7", "menuitemcheckbox", "Delete all boxes"),
+        ("m8", "button", "Delete draft"),
+    ];
+    // One session for each: after a no, the same kind of step on the same site is refused for a minute without a question.
+    for (mark, role, needle) in cases {
+        let rig = Rig::start(engine).await;
+        let id = rig.open("act").await;
+        let asks = rig.answer_asks("deny").await;
+        let snap = rig.navigate(&id, "/child.html").await;
+        let Some(reference) = control_over(&snap, role, needle) else {
+            wrong.push(format!("{mark}: no {role} over {needle:?}\n{snap}"));
+            continue;
+        };
+        if !rig.call("click", json!({"session": id, "ref": reference})).await.is_error {
+            wrong.push(format!("{mark}: pressed unasked"));
+        }
+        let after = rig.call("snapshot", json!({"session": id, "full": true})).await.text;
+        let log = after.lines().find(|l| l.contains("pressed:")).unwrap_or_default();
+        if log.is_empty() || log.contains(" m") {
+            wrong.push(format!("{mark}: {log}"));
+        }
+        // The person is told the words that made it a question, also where the name has none.
+        let said = asks.actions().concat();
+        if !said.contains("Delete") {
+            wrong.push(format!("{mark}: the question does not say what it deletes: {said:?}"));
+        }
+        if ["Delete entry", "Delete picture", "Delete row", "Delete profile"].contains(&needle) && !said.contains(needle) {
+            wrong.push(format!("{mark}: {needle} is missing from {said:?}"));
+        }
+        rig.close(&id).await;
+    }
+    assert!(wrong.is_empty(), "[{engine}] {wrong:#?}");
+}
+
+async fn a_container_is_not_the_button_inside_it(engine: &str) {
+    let rig = Rig::start(engine).await;
+    let id = rig.open("act").await;
+    // The container may be asked about for what is inside it; what matters here is where an allowed press lands.
+    let _asks = rig.answer_asks("once").await;
+    let snap = rig.navigate(&id, "/child.html").await;
+    let outer = ref_for(&snap, &["button", "Show menu"]);
+    let out = rig.call("click", json!({"session": id, "ref": outer})).await;
+    assert!(!out.is_error, "[{engine}] {}", out.text);
+    let after = rig.call("snapshot", json!({"session": id, "full": true})).await.text;
+    let log = after.lines().find(|l| l.contains("pressed:")).unwrap_or_default();
+    assert!(log.contains("outer") && !log.contains("inner"), "[{engine}] {log}\n{after}");
+    rig.close(&id).await;
+}
+
+/// The network filter holds a redirect on Chromium only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redirect_to_where_it_deletes_is_not_requested_on_chromium() {
+    let rig = Rig::start("chromium").await;
+    let id = rig.open("act").await;
+    let plain = rig.call("navigate", json!({"session": id, "url": rig.url("/redirect?to=/page.html")})).await;
+    assert!(!plain.is_error, "{}", plain.text);
+    let go = rig.url("/go");
+    for (tool, args) in [
+        ("navigate", json!({"session": id, "url": go})),
+        ("request", json!({"session": id, "url": go})),
+        ("request", json!({"session": id, "url": go, "mode": "render"})),
+    ] {
+        let out = rig.call(tool, args).await;
+        assert!(out.is_error, "{tool}: {}", out.text);
+        assert_eq!(rig.fixture.requests_for("/item/delete"), 0, "{tool}: {}", out.text);
+    }
     rig.close(&id).await;
 }

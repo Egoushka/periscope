@@ -144,6 +144,9 @@ pub struct Expect {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Step {
     pub method: Method,
+    /// Where the step was recorded, scheme and host: a replay takes it nowhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<Target>,
     #[serde(default, skip_serializing_if = "Params::is_empty")]
@@ -158,6 +161,7 @@ impl Step {
     pub fn new(method: Method) -> Step {
         Step {
             method,
+            origin: None,
             target: None,
             params: Params::default(),
             expect: None,
@@ -186,6 +190,14 @@ pub fn host_of(url: &str) -> Option<String> {
         None => host.to_string(),
     })
 }
+
+/// The origin of a web address, `https://host` or `http://host:port`; a step is recorded on one.
+pub fn origin_of(url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    matches!(u.scheme(), "http" | "https").then(|| u.origin().ascii_serialization())
+}
+
+pub(crate) use crate::risk::readings;
 
 /// A snapshot as the recorder and the replay compare it: the address as origin and path, and no secrets in links.
 pub fn tidy(mut snap: Snapshot) -> Snapshot {
@@ -270,6 +282,13 @@ impl Step {
         need(
             !self.method.has_target() || self.target.is_some(),
             "a target",
+        )?;
+        need(
+            self.origin.as_ref().is_none_or(|o| {
+                origin_of(o).as_ref() == Some(o)
+                    && host_of(o).is_some_and(|h| head.hosts.contains(&h))
+            }),
+            "an origin on one of the flow's hosts",
         )?;
         match self.method {
             Method::Goto => {

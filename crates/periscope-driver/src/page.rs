@@ -142,6 +142,9 @@ pub(crate) struct PageState {
     pub closed: bool,
     /// URLs the request filter refused, until the owner of the page drains them.
     pub blocked: Vec<String>,
+    /// One predicate per held navigation under way, and the address the last one stopped.
+    pub holds: Vec<fn(&str) -> bool>,
+    pub held: Option<String>,
     /// Child target sessions (workers, out-of-process frames) auto-attached from this page.
     pub child_sessions: HashSet<String>,
     /// Worker targets attached to this page: target id -> URL.
@@ -494,6 +497,29 @@ impl Page {
     /// Navigates and waits for the load event (or `document.readyState == complete`).
     pub async fn goto(&self, url: &str) -> Result<()> {
         self.goto_with_response(url).await.map(|_| ())
+    }
+
+    /// `goto`, except that a redirect of the document to an address `held` names is not requested: the navigation
+    /// fails with [`Error::Held`]. It works through the request filter, so only where one is installed.
+    pub async fn goto_held(&self, url: &str, held: fn(&str) -> bool) -> Result<Option<NavigationResponse>> {
+        // Released on drop, so a call that is cancelled holds nothing afterwards.
+        struct Hold<'a>(&'a Page);
+        impl Drop for Hold<'_> {
+            fn drop(&mut self) {
+                self.0.inner.state.lock().unwrap().holds.pop();
+            }
+        }
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            state.held = None;
+            state.holds.push(held);
+        }
+        let _hold = Hold(self);
+        let went = self.goto_with_response(url).await;
+        match self.inner.state.lock().unwrap().held.take() {
+            Some(to) => Err(Error::Held(to)),
+            None => went,
+        }
     }
 
     /// Like `goto`, and returns the main document response when the engine reported one.
@@ -913,6 +939,11 @@ impl Page {
         self.walker("act", &[json!(reference), json!(seal), json!(kind), json!(value), json!(layout)]).await.map(|_| ())
     }
 
+    /// Submits the form of the element, unless it is no longer the one `seal` names.
+    pub async fn submit_sealed(&self, reference: &str, seal: &Seal) -> Result<()> {
+        self.act(reference, seal, "submit", "").await
+    }
+
     /// `form.requestSubmit()` on the form of (or the element itself, if it is) a form.
     pub async fn submit(&self, reference: &str) -> Result<()> {
         self.walker("domSubmit", &[json!(reference)]).await.map(|_| ())
@@ -1264,6 +1295,10 @@ impl Page {
                     Ok(ev) if ev.method == "Fetch.requestPaused" && ev.session_id.as_deref() == Some(page.inner.session.as_str()) => {
                         let (Some(id), Some(url)) = (ev.params["requestId"].as_str(), ev.params["request"]["url"].as_str()) else { continue };
                         if allow(url) {
+                            if page.holds_redirect(&ev.params, url).await {
+                                let _ = page.cdp("Fetch.failRequest", json!({"requestId": id, "errorReason": "BlockedByClient"})).await;
+                                continue;
+                            }
                             let _ = page.cdp("Fetch.continueRequest", json!({"requestId": id})).await;
                         } else {
                             page.inner.state.lock().unwrap().blocked.push(url.to_string());
@@ -1280,6 +1315,23 @@ impl Page {
             }
         });
         Ok(())
+    }
+
+    /// Whether this paused request is a redirect of the page's own document that a held navigation stops; notes where.
+    async fn holds_redirect(&self, paused: &Value, url: &str) -> bool {
+        if paused["redirectedRequestId"].as_str().is_none() || paused["resourceType"].as_str() != Some("Document") {
+            return false;
+        }
+        let holds = self.inner.state.lock().unwrap().holds.clone();
+        if !holds.iter().any(|held| held(url)) {
+            return false;
+        }
+        // A frame's own redirect goes where the frame goes; the page stays.
+        if self.main_frame_id().await.is_ok_and(|main| paused["frameId"].as_str() != Some(main.as_str())) {
+            return false;
+        }
+        self.inner.state.lock().unwrap().held = Some(url.to_string());
+        true
     }
 
     /// URLs refused by the request filter since the last call.

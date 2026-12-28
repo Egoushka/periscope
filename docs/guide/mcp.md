@@ -78,7 +78,7 @@ Each picture is a second load of that address, with the screen, pixel ratio, tou
 
 ### Steps the person is asked about
 
-A write on a bank, payment, password-manager or account-security page, an upload and a download wait for the person to answer in the web UI. You cannot answer. No answer in a minute is a no. While a question waits, your other writes, `navigate` and `back` in that session are refused. After a no, do not repeat the call (the same kind of step on that site is refused unasked for a minute, a new session or not); use `handoff` if the person has to do it. The person sees every field, so keep steps small: one too long to show whole is refused. See [the contract](../contract.md#asking-the-person-approvals).
+A write on a bank, payment, password-manager or account-security page, an upload, a download, a button or choice that pays, sends or deletes, and `navigate` or `request` to an address that says so wait for the person to answer in the web UI. You cannot answer. No answer in a minute is a no. While a question waits, your other writes, `navigate` and `back` in that session are refused. After a no, do not repeat the call (the same kind of step on that site is refused unasked for a minute, a new session or not); use `handoff` if the person has to do it. The person sees every field, so keep steps small: one too long to show whole is refused. See [the contract](../contract.md#asking-the-person-approvals).
 
 If `click`, `type`, `select` or `fill_form` answers `not done: the page changed after eN was checked`, the act did not go through as checked. A Chromium `click` can also answer `the click on eN may have happened`: the press was sent and nothing says what became of it. After either, take a new snapshot and look before you repeat the step, because a handler of the page may already have run. See [the contract](../contract.md#acting-on-what-was-checked).
 
@@ -101,6 +101,18 @@ The last expression is the result. The first call that fails ends the script. Se
 ### When the person stops the agents
 
 The person can stop all their agents in one step. Every call then fails with `not done: the agents are stopped`, and a call that was waiting returns the same. Do not retry: only the person can let agents back, and your old sessions stay theirs until they hand one back.
+
+### flow_record, flow_list, flow_run
+
+A flow is a sequence of steps recorded once and replayed without a model. Act token or owner token, with that token's rights.
+
+`flow_record(session, action, name?)`: `start` with a name, use the tools as usual, then `stop` to save or `discard`. What a person does in the session is not part of an agent's recording, and a page withheld from the agent is not read for it. A name in use is refused. Passwords and card fields are never recorded.
+
+`flow_list()` shows each flow's name, sites, step count and variables. Recorded values are not listed.
+
+`flow_run(session, name, params?)` replays in your session, with its policy, network rules and refusals. `params` gives the variables values; one marked `(required)` needs one. Each step runs on the origin it was recorded on (`https` is not replayed over `http`), finds its element by role and name and checks its result. The first mismatch stops the run and returns the step number and the page: nothing is guessed. A step that needs the person (a password, a card, a button that pays, sends or deletes, any step on a page approvals call sensitive) hands the session over, as `handoff` does, and waits; a `goto` to such an address asks them first. A click that "may have happened" stops the run: look before you run it again. Stop all ends a run and nothing resumes it; so does a person taking the session over unasked. Running a flow shows you, on the page, the non-secret values it was recorded with. Every such hand-off is private: what the person does there stays withheld from you afterwards.
+
+A person records a flow from a take-over and runs it from the web UI (`POST /api/flows/{name}/run` with their browser sign-in). The file format and the replay rules are in [the spec](../specs/2026-12-25-flows.md).
 
 ## Refusals you can expect
 

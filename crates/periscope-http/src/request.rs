@@ -324,6 +324,8 @@ pub struct RequestScope {
     pub writes_stay_on_origin: bool,
     /// Addresses a write may not be redirected to, inside one origin too: the caller would have asked about them.
     pub refuse_write_redirect: Option<fn(&str) -> bool>,
+    /// Addresses no redirect may lead to, whatever the method: the caller asks about them when they are named.
+    pub refuse_redirect: Option<fn(&str) -> bool>,
 }
 
 impl Default for RequestScope {
@@ -335,6 +337,7 @@ impl Default for RequestScope {
             credentials: HashMap::new(),
             writes_stay_on_origin: false,
             refuse_write_redirect: None,
+            refuse_redirect: None,
         }
     }
 }
@@ -348,6 +351,7 @@ impl RequestScope {
             credentials: HashMap::new(),
             writes_stay_on_origin: false,
             refuse_write_redirect: None,
+            refuse_redirect: None,
         }
     }
 
@@ -1124,7 +1128,18 @@ impl Kernel {
         user_agent: &str,
         limits: &RequestLimits,
     ) -> Result<FetchedPage, RequestError> {
-        let scope = RequestScope::default();
+        self.fetch_page_held(url, user_agent, limits, None).await
+    }
+
+    /// `fetch_page` that does not follow a redirect to an address `held` names.
+    pub async fn fetch_page_held(
+        &self,
+        url: Url,
+        user_agent: &str,
+        limits: &RequestLimits,
+        held: Option<fn(&str) -> bool>,
+    ) -> Result<FetchedPage, RequestError> {
+        let scope = RequestScope { refuse_redirect: held, ..RequestScope::default() };
         let headers = [("user-agent".to_string(), user_agent.to_string())];
         let fetch = self.fetch_raw(url, "GET", None, &headers, &scope, None, None, limits);
         let raw = tokio::time::timeout(limits.timeout, fetch)
@@ -1261,6 +1276,11 @@ impl Kernel {
                     current_headers.retain(|(n, _)| n != "content-type" && n != "content-length");
                 }
                 let writes = !matches!(current_method.as_str(), "GET" | "HEAD" | "OPTIONS");
+                if scope.refuse_redirect.is_some_and(|held| held(next.as_str())) {
+                    return Err(RequestError::Refused(
+                        "a redirect leads to an address the person is asked about; go to that address yourself".into(),
+                    ));
+                }
                 if writes && scope.refuse_write_redirect.is_some_and(|held| held(next.as_str())) {
                     return Err(RequestError::Refused(
                         "a redirect would send this write to an address the person is asked about; send it to that address yourself".into(),
@@ -3300,6 +3320,19 @@ mod tests {
             assert!(matches!(out, Err(RequestError::Refused(_))), "{status}: {:?}", out.map(|r| r.status));
             assert_eq!(got.lock().unwrap().len(), 1, "{status}: the held address heard nothing");
         }
+    }
+
+    #[tokio::test]
+    async fn a_read_is_not_redirected_to_an_address_the_caller_holds_back() {
+        let k = Kernel::with_resolver(NetGuard::default().with_exempt("a.evil.test"), loopback_dns().await);
+        let limits = RequestLimits::default();
+        let mut scope = RequestScope::default();
+        scope.refuse_redirect = Some(|u| u.ends_with("/held"));
+        let (port, got) = canned("302 Found\r\nLocation: /held\r\n".into()).await;
+        let url = Url::parse(&format!("http://a.evil.test:{port}/")).unwrap();
+        let out = k.fetch_raw(url, "GET", None, &[], &scope, None, None, &limits).await;
+        assert!(matches!(out, Err(RequestError::Refused(_))), "{:?}", out.map(|r| r.status));
+        assert_eq!(got.lock().unwrap().len(), 1, "the held address heard nothing");
     }
 
     #[tokio::test]

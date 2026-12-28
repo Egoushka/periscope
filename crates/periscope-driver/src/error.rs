@@ -11,6 +11,8 @@ pub enum Error {
     PageChanged(String),
     /// The press for this ref was sent and nothing says what became of it: the click may have happened.
     ClickUnconfirmed(String),
+    /// A navigation stopped before it requested this address, which a redirect named. Never printed.
+    Held(String),
     /// The browser answered with a protocol error.
     Protocol { code: Option<i64>, message: String },
     /// A wait or a protocol call ran past its timeout.
@@ -32,6 +34,7 @@ impl fmt::Display for Error {
             Error::ElementNotFound(r) => write!(f, "element not found: {r}"),
             Error::PageChanged(r) => write!(f, "not done: the page changed after {r} was checked; read the page again"),
             Error::ClickUnconfirmed(r) => write!(f, "the click on {r} may have happened: read the page again before you repeat it"),
+            Error::Held(_) => write!(f, "not requested: a redirect leads to an address that is held"),
             Error::Protocol { code: Some(c), message } => write!(f, "protocol error {c}: {message}"),
             Error::Protocol { code: None, message } => write!(f, "protocol error: {message}"),
             Error::Timeout(m) => write!(f, "timeout: {m}"),
